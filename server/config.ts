@@ -1,0 +1,146 @@
+import fs from "node:fs";
+import path from "node:path";
+
+export const ROOT = path.resolve(import.meta.dirname, "..");
+
+/** Minimal .env loader (no dependency). Values already present in process.env win. */
+function loadDotEnv(): void {
+  const file = path.join(ROOT, ".env");
+  if (!fs.existsSync(file)) return;
+  const text = fs.readFileSync(file, "utf8");
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line || line.startsWith("#")) continue;
+    const eq = line.indexOf("=");
+    if (eq <= 0) continue;
+    const key = line.slice(0, eq).trim();
+    let val = line.slice(eq + 1).trim();
+    if (
+      (val.startsWith('"') && val.endsWith('"')) ||
+      (val.startsWith("'") && val.endsWith("'"))
+    ) {
+      val = val.slice(1, -1);
+    }
+    if (process.env[key] === undefined) process.env[key] = val;
+  }
+}
+
+loadDotEnv();
+
+export type VoiceProviderName = "openai" | "mock";
+
+export interface AppConfig {
+  port: number;
+  host: string;
+  openaiApiKey: string;
+  openaiBaseUrl: string;
+  realtimeUrl: string;
+  realtimeModel: string;
+  transcribeModel: string;
+  transcribeLanguages: string[];
+  coachModel: string;
+  voice: string;
+  speed: number;
+  providerPreference: string;
+}
+
+export function loadConfig(): AppConfig {
+  const key = (process.env.OPENAI_API_KEY || "").trim();
+  return {
+    port: Number(process.env.PORT || 8787),
+    host: "127.0.0.1",
+    openaiApiKey: key,
+    openaiBaseUrl: (process.env.OPENAI_BASE_URL || "https://api.openai.com/v1").replace(/\/$/, ""),
+    realtimeUrl: (process.env.OPENAI_REALTIME_URL || "wss://api.openai.com/v1/realtime").replace(/\/$/, ""),
+    realtimeModel: process.env.REALTIME_MODEL || "gpt-realtime-2.1-mini",
+    transcribeModel: process.env.TRANSCRIBE_MODEL || "gpt-transcribe",
+    transcribeLanguages: (process.env.TRANSCRIBE_LANGUAGES ?? "en,es,zh")
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean),
+    coachModel: process.env.COACH_MODEL || "gpt-4o-mini",
+    voice: process.env.VOICE || "marin",
+    speed: Number(process.env.VOICE_SPEED || 1.0),
+    providerPreference: (process.env.VOICE_PROVIDER || "auto").toLowerCase(),
+  };
+}
+
+export function resolveProvider(cfg: AppConfig): VoiceProviderName {
+  if (cfg.providerPreference === "mock") return "mock";
+  if (cfg.providerPreference === "openai") return cfg.openaiApiKey ? "openai" : "mock";
+  return cfg.openaiApiKey ? "openai" : "mock";
+}
+
+/** Per-1M-token prices (USD) on the OpenAI standard tier. Update if prices change. */
+export interface ModelPrice {
+  audioIn: number;
+  audioOut: number;
+  cachedAudioIn: number;
+  textIn: number;
+  textOut: number;
+}
+
+export const REALTIME_PRICES: Record<string, ModelPrice> = {
+  "gpt-realtime-2.1": { audioIn: 32, audioOut: 64, cachedAudioIn: 0.4, textIn: 4, textOut: 24 },
+  "gpt-realtime-2.1-mini": { audioIn: 10, audioOut: 20, cachedAudioIn: 0.3, textIn: 0.6, textOut: 2.4 },
+  "gpt-realtime-2": { audioIn: 32, audioOut: 64, cachedAudioIn: 0.4, textIn: 4, textOut: 24 },
+  "gpt-realtime-mini": { audioIn: 10, audioOut: 20, cachedAudioIn: 0.3, textIn: 0.6, textOut: 2.4 },
+};
+
+export function realtimePrice(model: string): ModelPrice {
+  return REALTIME_PRICES[model] || REALTIME_PRICES["gpt-realtime-2.1-mini"];
+}
+
+export const TRANSCRIBE_USD_PER_MIN = 0.0045; // gpt-transcribe
+
+export const COACH_PRICES: Record<string, { in: number; out: number }> = {
+  "gpt-4o-mini": { in: 0.15, out: 0.6 },
+  "gpt-5.4-mini": { in: 0.75, out: 4.5 },
+  "gpt-4.1-mini": { in: 0.4, out: 1.6 },
+  "gpt-5.6-luna": { in: 0.2, out: 1.2 },
+  "gpt-5.4-nano": { in: 0.2, out: 1.25 },
+};
+
+export function coachPrice(model: string): { in: number; out: number } {
+  return COACH_PRICES[model] || { in: 0.15, out: 0.6 };
+}
+
+export function estimateRealtimeCost(
+  model: string,
+  usage: {
+    input_tokens?: number;
+    output_tokens?: number;
+    input_token_details?: Record<string, unknown>;
+    output_token_details?: Record<string, unknown>;
+  } | null | undefined,
+): number {
+  if (!usage) return 0;
+  const p = realtimePrice(model);
+  const inDet = (usage.input_token_details || {}) as Record<string, any>;
+  const outDet = (usage.output_token_details || {}) as Record<string, any>;
+  const totalIn = usage.input_tokens || 0;
+  const totalOut = usage.output_tokens || 0;
+  const audioIn = Number(inDet.audio_tokens) || 0;
+  // cached_tokens is the combined (text + audio) cached total; prefer the audio breakdown when present.
+  const cachedDetails = (inDet.cached_tokens_details || {}) as Record<string, any>;
+  const cachedAudio = Math.min(
+    audioIn,
+    Number(cachedDetails.audio_tokens ?? inDet.cached_tokens) || 0,
+  );
+  const textIn = Number(inDet.text_tokens) || Math.max(0, totalIn - audioIn);
+  const audioOut = Number(outDet.audio_tokens) || 0;
+  const textOut = Number(outDet.text_tokens) || Math.max(0, totalOut - audioOut);
+  const uncachedAudioIn = Math.max(0, audioIn - cachedAudio);
+  const usd =
+    (uncachedAudioIn * p.audioIn +
+      cachedAudio * p.cachedAudioIn +
+      textIn * p.textIn +
+      audioOut * p.audioOut +
+      textOut * p.textOut) /
+    1_000_000;
+  return usd;
+}
+
+export function estimateTranscribeCost(audioMs: number): number {
+  return (audioMs / 60000) * TRANSCRIBE_USD_PER_MIN;
+}

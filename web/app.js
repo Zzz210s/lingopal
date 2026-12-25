@@ -1,0 +1,1102 @@
+// LingoPal · AI 口语陪练 前端（零构建原生 ES module）
+const $ = (id) => document.getElementById(id);
+
+const state = {
+  meta: null,
+  settings: null,
+  ws: null,
+  session: null,
+  provider: "mock",
+  mock: false,
+  starting: false,
+  ended: false,
+  wsOpen: false,
+  startedAt: 0,
+  limitSec: 900,
+  timerId: null,
+  costUsd: 0,
+  audio: null,
+  audioReady: false,
+  micReady: false,
+  audioError: null,
+  micMuted: false,
+  assistantPlaying: false,
+  userSpeaking: false,
+  bargeChunks: 0,
+  bargeGuardAt: 0,
+  drafts: [],
+  draftSeq: 0,
+  turnCount: 0,
+  turnTexts: new Map(),
+  currentAudioItemId: null,
+  saveTimer: null,
+};
+
+const transcriptEl = $("transcript");
+const coachListEl = $("coachList");
+const liveCaptionEl = $("liveCaption");
+
+/* ============================ 小工具 ============================ */
+function esc(s) {
+  return String(s ?? "")
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;");
+}
+function flagOf(lang) { return lang === "es" ? "ES" : "EN"; }
+function langName(code) {
+  const l = state.meta?.langs?.find((x) => x.code === code);
+  return l ? (code === "es" ? "Español" : "English") : code;
+}
+function variantLabel(lang, code) {
+  const l = state.meta?.langs?.find((x) => x.code === lang);
+  return l?.variants?.find((v) => v.code === code)?.label || code;
+}
+function scenarioLabel(id) {
+  return state.meta?.scenarios?.find((s) => s.id === id)?.labelZh || id;
+}
+function modeLabel(m) { return m === "scaffold" ? "支架" : "沉浸"; }
+function fmtTime(sec) {
+  sec = Math.max(0, Math.round(sec));
+  const m = Math.floor(sec / 60), s = sec % 60;
+  return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+}
+function fmtDate(iso) {
+  try {
+    return new Date(iso).toLocaleString("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" });
+  } catch { return iso; }
+}
+function showToast(text, ms = 2200) {
+  const t = $("toast");
+  t.textContent = text;
+  t.classList.remove("hidden");
+  clearTimeout(showToast._t);
+  showToast._t = setTimeout(() => t.classList.add("hidden"), ms);
+}
+function showBanner(text, kind = "", sticky = false) {
+  const b = $("banner");
+  if (!text) { b.classList.add("hidden"); return; }
+  b.textContent = text;
+  b.className = `banner ${kind || ""}`;
+  clearTimeout(showBanner._t);
+  if (!sticky && kind !== "error") showBanner._t = setTimeout(() => b.classList.add("hidden"), 7000);
+}
+function hideBanner() { $("banner").classList.add("hidden"); }
+function showView(name) {
+  $("viewSetup").classList.toggle("hidden", name !== "setup");
+  $("viewSession").classList.toggle("hidden", name !== "session");
+  $("btnSetup").classList.toggle("hidden", name !== "session");
+}
+function fillSelect(sel, items, value) {
+  sel.innerHTML = items.map((it) => `<option value="${esc(it.value)}">${esc(it.label)}</option>`).join("");
+  if (value !== undefined && items.some((i) => String(i.value) === String(value))) sel.value = String(value);
+}
+
+/* ============================ 音频：base64 / PCM ============================ */
+function i16ToB64(i16) {
+  const bytes = new Uint8Array(i16.buffer, i16.byteOffset, i16.byteLength);
+  let bin = "";
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+  }
+  return btoa(bin);
+}
+function b64ToI16(b64) {
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return new Int16Array(bytes.buffer, 0, Math.floor(bytes.length / 2));
+}
+
+function ensurePlaybackCtx() {
+  if (state.audio) return state.audio;
+  const AC = window.AudioContext || window.webkitAudioContext;
+  const ctx = new AC({ sampleRate: 24000, latencyHint: "interactive" });
+  state.audio = {
+    ctx, stream: null, src: null, node: null, sink: null,
+    sources: new Set(),
+    chunks: [],
+    respId: null,
+    nextTime: 0,
+    playing: false,
+    pending: [],
+    pendingTimer: null,
+  };
+  state.audioReady = true;
+  ctx.resume().catch(() => {});
+  return state.audio;
+}
+
+async function attachMic() {
+  const a = ensurePlaybackCtx();
+  if (!navigator.mediaDevices?.getUserMedia) throw new Error("浏览器不支持麦克风采集");
+  if (!a.ctx.audioWorklet) throw new Error("浏览器不支持 AudioWorklet");
+  await a.ctx.audioWorklet.addModule("/pcm-worklet.js");
+  const stream = await navigator.mediaDevices.getUserMedia({
+    audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+  });
+  const src = a.ctx.createMediaStreamSource(stream);
+  const node = new AudioWorkletNode(a.ctx, "pcm-capture");
+  const sink = a.ctx.createGain();
+  sink.gain.value = 0;
+  src.connect(node);
+  node.connect(sink);
+  sink.connect(a.ctx.destination);
+  node.port.onmessage = (ev) => onMicBuffer(ev.data);
+  a.stream = stream;
+  a.src = src;
+  a.node = node;
+  a.sink = sink;
+  await a.ctx.resume().catch(() => {});
+  state.micReady = true;
+  state.audioError = null;
+  refreshMic();
+}
+
+/** 播放上下文与麦克风采集解耦：没有麦克风权限也能听 AI 回复（可打字）。 */
+async function setupAudio() {
+  ensurePlaybackCtx();
+  try {
+    await attachMic();
+  } catch (err) {
+    state.micReady = false;
+    state.audioError = err?.message || String(err) || "麦克风不可用";
+    refreshMic();
+    throw err;
+  }
+}
+
+function teardownAudio() {
+  const a = state.audio;
+  state.audio = null;
+  state.audioReady = false;
+  state.micReady = false;
+  state.micMuted = false;
+  state.assistantPlaying = false;
+  if (!a) { refreshMic(); return; }
+  try {
+    if (a.pendingTimer) clearTimeout(a.pendingTimer);
+    for (const s of a.sources) { try { s.onended = null; s.stop(); } catch { /* ignore */ } }
+    a.sources.clear();
+    a.node?.disconnect();
+    a.src?.disconnect();
+    for (const tr of a.stream?.getTracks?.() || []) tr.stop();
+    a.ctx?.close?.();
+  } catch { /* ignore */ }
+  refreshMic();
+}
+
+function onMicBuffer(ab) {
+  const i16 = new Int16Array(ab);
+  let sum = 0;
+  for (let i = 0; i < i16.length; i++) { const v = i16[i] / 32768; sum += v * v; }
+  const rms = Math.sqrt(sum / i16.length);
+  updateMicLevel(rms);
+  if (state.ws && state.ws.readyState === 1 && !state.micMuted) {
+    state.ws.send(JSON.stringify({ type: "audio", b64: i16ToB64(i16) }));
+  }
+  // 本地打断兜底：AI 还在播报时，检测到持续人声 → 主动取消并截断
+  if (state.audio?.playing && !state.micMuted && rms > 0.055) {
+    state.bargeChunks += 1;
+    if (state.bargeChunks >= 9 && Date.now() - state.bargeGuardAt > 600) triggerLocalInterrupt();
+  } else {
+    state.bargeChunks = 0;
+  }
+}
+
+function updateMicLevel(rms) {
+  const lvl = Math.min(1, rms * 6);
+  $("btnMic").style.setProperty("--level", lvl.toFixed(3));
+}
+
+function playPcm(b64, rid) {
+  const a = state.audio;
+  if (!a) return;
+  if (a.ctx.state !== "running") {
+    a.pending.push([b64, rid]);
+    a.ctx.resume().catch(() => {});
+    if (!a.pendingTimer) {
+      const tryFlush = () => {
+        a.pendingTimer = null;
+        if (a.ctx.state === "running" && a.pending.length) {
+          const p = a.pending;
+          a.pending = [];
+          for (const [b, r] of p) playPcm(b, r);
+        } else if (a.pending.length) {
+          a.pendingTimer = setTimeout(tryFlush, 120);
+        }
+      };
+      a.pendingTimer = setTimeout(tryFlush, 120);
+    }
+    return;
+  }
+  const i16 = b64ToI16(b64);
+  if (!i16.length) return;
+  if (rid && rid !== a.respId) { a.respId = rid; a.chunks = []; }
+  const buf = a.ctx.createBuffer(1, i16.length, 24000);
+  const ch = buf.getChannelData(0);
+  for (let i = 0; i < i16.length; i++) ch[i] = i16[i] / 32768;
+  const src = a.ctx.createBufferSource();
+  src.buffer = buf;
+  src.connect(a.ctx.destination);
+  const now = a.ctx.currentTime;
+  const at = Math.max(now + 0.02, a.nextTime || 0);
+  a.playing = true;
+  src.start(at);
+  const dur = buf.duration;
+  a.nextTime = at + dur;
+  a.chunks.push({ start: at, end: at + dur });
+  a.sources.add(src);
+  src.onended = () => {
+    a.sources.delete(src);
+    if (a.sources.size === 0 && a.playing) {
+      a.playing = false;
+      a.nextTime = 0;
+      state.assistantPlaying = false;
+      refreshMic();
+    }
+  };
+  state.assistantPlaying = true;
+  refreshMic();
+}
+
+/** 停止所有已排程的播报，返回已播放的毫秒数（按 chunk 实际开始/结束时间累加，用于 conversation.item.truncate） */
+function flushPlayback() {
+  const a = state.audio;
+  let playedMs = 0;
+  if (a && a.playing) {
+    const T = a.ctx.currentTime;
+    for (const c of a.chunks) {
+      const s = Math.max(0, Math.min(T, c.end) - c.start);
+      if (s > 0) playedMs += s * 1000;
+    }
+    for (const s of a.sources) {
+      s.onended = null;
+      try { s.stop(); } catch { /* ignore */ }
+    }
+    a.sources.clear();
+    a.chunks = [];
+    a.playing = false;
+    a.nextTime = 0;
+  }
+  state.assistantPlaying = false;
+  refreshMic();
+  return playedMs;
+}
+
+function sendInterrupt(itemId, playedMs) {
+  if (state.ws?.readyState !== 1) return;
+  const payload = { type: "interrupt" };
+  if (itemId && playedMs > 0) payload.itemId = itemId;
+  if (playedMs > 0) payload.audioEndMs = Math.max(1, Math.round(playedMs));
+  state.ws.send(JSON.stringify(payload));
+}
+
+function triggerLocalInterrupt() {
+  state.bargeGuardAt = Date.now();
+  state.bargeChunks = 0;
+  const a = state.audio;
+  if (!a || !a.playing) return;
+  const playedMs = flushPlayback();
+  const itemId = state.currentAudioItemId || state.drafts.find((d) => d.assistantItemId)?.assistantItemId || undefined;
+  sendInterrupt(itemId, playedMs);
+  const d = state.drafts.find((x) => x.responseId && !x.done);
+  if (d) d.interrupted = true;
+}
+
+/* ============================ 麦克风 / 状态 ============================ */
+function refreshMic() {
+  const btn = $("btnMic");
+  const hint = $("micHint");
+  btn.classList.toggle("muted", !!state.micMuted);
+  btn.classList.toggle("speaking", !!state.assistantPlaying);
+  btn.classList.toggle("listening", !!state.userSpeaking);
+  btn.disabled = !state.micReady || state.mock;
+  if (state.mock) { hint.textContent = "模拟模式 · 请用输入框打字"; return; }
+  if (!state.micReady) { hint.textContent = state.audioError ? "麦克风不可用（可打字）" : "正在准备麦克风…"; return; }
+  if (state.micMuted) hint.textContent = "已静音 · 点击恢复";
+  else if (state.userSpeaking) hint.textContent = "正在听你说…";
+  else if (state.assistantPlaying) hint.textContent = "AI 在说 · 直接开口可打断";
+  else hint.textContent = "点一下静音 · 直接开口说话";
+}
+
+/* ============================ 草稿 / 气泡渲染 ============================ */
+function newDraft(init = {}) {
+  const d = {
+    seq: ++state.draftSeq,
+    userItemId: null,
+    userText: "",
+    userEl: null,
+    userTextEl: null,
+    responseId: null,
+    assistantItemId: null,
+    assistantText: "",
+    assistantEl: null,
+    assistantTextEl: null,
+    done: false,
+    saved: false,
+    interrupted: false,
+    typed: false,
+    turnEl: null,
+    ...init,
+  };
+  state.drafts.push(d);
+  return d;
+}
+function findDraftByUserItem(itemId) {
+  for (let i = state.drafts.length - 1; i >= 0; i--) if (state.drafts[i].userItemId === itemId) return state.drafts[i];
+  return undefined;
+}
+function findDraftByResponse(rid) {
+  for (let i = state.drafts.length - 1; i >= 0; i--) if (state.drafts[i].responseId === rid) return state.drafts[i];
+  return undefined;
+}
+function clearEmptyHint() {
+  transcriptEl.querySelector(".empty")?.remove();
+}
+function ensureTurnEl(d) {
+  if (!d.turnEl) {
+    clearEmptyHint();
+    d.turnEl = document.createElement("div");
+    d.turnEl.className = "turn";
+    transcriptEl.appendChild(d.turnEl);
+  }
+  return d.turnEl;
+}
+function appendUserBubble(d, text) {
+  ensureTurnEl(d);
+  if (!d.userEl) {
+    d.userEl = document.createElement("div");
+    d.userEl.className = "bubble user partial";
+    d.userEl.innerHTML = '<span class="who">你</span><span class="txt"></span>';
+    d.turnEl.appendChild(d.userEl);
+    d.userTextEl = d.userEl.querySelector(".txt");
+  }
+  d.userTextEl.textContent = text || "…";
+  scrollTranscript();
+}
+function ensureAssistantBubble(d, text) {
+  ensureTurnEl(d);
+  if (!d.assistantEl) {
+    d.assistantEl = document.createElement("div");
+    d.assistantEl.className = "bubble assistant partial";
+    d.assistantEl.innerHTML = '<span class="who">AI 陪练</span><span class="txt"></span>';
+    d.turnEl.appendChild(d.assistantEl);
+    d.assistantTextEl = d.assistantEl.querySelector(".txt");
+  }
+  d.assistantTextEl.textContent = text || "…";
+  scrollTranscript();
+}
+function scrollTranscript() {
+  transcriptEl.scrollTop = transcriptEl.scrollHeight;
+}
+function updateLiveCaption(text) {
+  if (!text) { liveCaptionEl.classList.add("hidden"); liveCaptionEl.innerHTML = ""; return; }
+  liveCaptionEl.classList.remove("hidden");
+  liveCaptionEl.innerHTML = `<b>实时字幕</b> · ${esc(text)}`;
+}
+
+/* ============================ 教练卡片 ============================ */
+const TYPE_LABEL = { grammar: "语法", vocab: "用词", word_order: "语序", pronunciation_hint: "读音" };
+function coachCardHtml(report, opts = {}) {
+  const { youText, turnLabel, pending } = opts;
+  const parts = [];
+  if (turnLabel) parts.push(`<div class="head"><span>${esc(turnLabel)}</span><span>${pending ? "分析中…" : "教练"}</span></div>`);
+  if (youText) parts.push(`<div class="you">你说：${esc(youText)}</div>`);
+  if (pending) { parts.push(`<div class="pending">教练正在批改这一轮…</div>`); return parts.join(""); }
+  const corr = (report.corrections || []).slice(0, 2);
+  if (corr.length === 0) {
+    parts.push(`<div class="ok">✓ 这一轮表达清楚，没有需要纠正的地方。</div>`);
+  } else {
+    for (const c of corr) {
+      parts.push(
+        `<div class="corr"><div class="line"><span class="orig">${esc(c.original)}</span> → <span class="fix">${esc(c.corrected)}</span>${c.type ? `<span class="tag">${esc(TYPE_LABEL[c.type] || c.type)}</span>` : ""}</div>${c.explanation_zh ? `<div class="zh">${esc(c.explanation_zh)}</div>` : ""}</div>`,
+      );
+    }
+  }
+  if (report.translation_zh) parts.push(`<div class="trans">中文意思：${esc(report.translation_zh)}</div>`);
+  const vocab = (report.new_vocab || []).slice(0, 3);
+  if (vocab.length) {
+    parts.push(`<div class="vocab">${vocab.map((v) => `<span class="chip">${esc(v.term)}${v.pos ? " · " + esc(v.pos) : ""} · ${esc(v.meaning_zh)}</span>`).join("")}</div>`);
+  }
+  if (report.next_hint_zh) parts.push(`<div class="hint-line">${esc(report.next_hint_zh)}</div>`);
+  return parts.join("");
+}
+function coachCardEl(report, opts) {
+  const el = document.createElement("article");
+  el.className = "coach-card";
+  el.innerHTML = coachCardHtml(report, opts);
+  return el;
+}
+
+function onCoach(turnId, report) {
+  coachListEl.querySelector(".empty")?.remove();
+  const info = state.turnTexts.get(turnId);
+  const el = coachCardEl(report, {
+    turnLabel: info?.n ? `第 ${info.n} 轮反馈` : "反馈",
+    youText: info?.userText,
+  });
+  el.dataset.turn = String(turnId ?? "");
+  // replace pending placeholder if any
+  const pendingEl = coachListEl.querySelector(`.coach-card.pending[data-turn="${turnId}"]`);
+  if (pendingEl) pendingEl.replaceWith(el);
+  else coachListEl.prepend(el);
+  while (coachListEl.querySelectorAll(".coach-card").length > 4) coachListEl.lastElementChild.remove();
+}
+function onCoachError(turnId, message) {
+  const pendingEl = coachListEl.querySelector(`.coach-card.pending[data-turn="${turnId}"]`);
+  const el = document.createElement("article");
+  el.className = "coach-card";
+  el.dataset.turn = String(turnId ?? "");
+  el.innerHTML = `<div class="head"><span>教练</span></div><div class="pending">纠错暂不可用：${esc(message)}</div>`;
+  if (pendingEl) pendingEl.replaceWith(el);
+  else coachListEl.prepend(el);
+}
+
+/* ============================ 服务端消息 ============================ */
+function handleServerMessage(msg) {
+  switch (msg.type) {
+    case "ready": return onReady(msg);
+    case "notice": return showBanner(msg.message || "", "");
+    case "speech_started": {
+      state.userSpeaking = true;
+      // 用户开口（含打断）：立刻停播并通知服务端 cancel + truncate，返回已播毫秒数
+      const playedMs = flushPlayback();
+      const aid = playedMs > 0
+        ? state.currentAudioItemId || state.drafts.find((x) => x.assistantItemId)?.assistantItemId
+        : undefined;
+      sendInterrupt(aid, playedMs);
+      const d = findDraftByUserItem(msg.itemId) || newDraft({ userItemId: msg.itemId });
+      appendUserBubble(d, "");
+      updateLiveCaption("正在听你说…");
+      state.bargeGuardAt = Date.now();
+      refreshMic();
+      return;
+    }
+    case "speech_stopped": {
+      state.userSpeaking = false;
+      refreshMic();
+      return;
+    }
+    case "user_transcript_delta": {
+      const d = findDraftByUserItem(msg.itemId);
+      if (d) { d.userText = (d.userText || "") + msg.delta; appendUserBubble(d, d.userText); updateLiveCaption(d.userText); }
+      return;
+    }
+    case "user_transcript": {
+      const d = findDraftByUserItem(msg.itemId);
+      if (d) { d.userText = msg.text; appendUserBubble(d, msg.text); updateLiveCaption(msg.text || ""); }
+      return;
+    }
+    case "transcript_failed": {
+      const d = findDraftByUserItem(msg.itemId);
+      if (d) { d.userText = "（未能识别）"; appendUserBubble(d, d.userText); }
+      updateLiveCaption("");
+      return;
+    }
+    case "response_started": {
+      let d = findDraftByResponse(msg.responseId);
+      if (!d) {
+        d = state.drafts.find((x) => !x.done && !x.responseId && (x.userItemId || x.typed)) || newDraft();
+        d.responseId = msg.responseId;
+      }
+      state.userSpeaking = false;
+      updateLiveCaption("");
+      ensureAssistantBubble(d, "");
+      state.liveDraftResponse = d;
+      refreshMic();
+      return;
+    }
+    case "audio.delta": {
+      const d = findDraftByResponse(msg.responseId);
+      if (d) d.assistantItemId = msg.itemId;
+      state.currentAudioItemId = msg.itemId;
+      playPcm(msg.b64, msg.responseId);
+      return;
+    }
+    case "assistant_transcript_delta": {
+      let d = findDraftByResponse(msg.responseId);
+      if (!d) d = newDraft({ responseId: msg.responseId });
+      d.assistantText = (d.assistantText || "") + msg.delta;
+      ensureAssistantBubble(d, d.assistantText);
+      return;
+    }
+    case "assistant_transcript_done": {
+      const d = findDraftByResponse(msg.responseId);
+      if (d && msg.text) { d.assistantText = msg.text; ensureAssistantBubble(d, msg.text); }
+      return;
+    }
+    case "response_done": {
+      const d = findDraftByResponse(msg.responseId);
+      if (d) {
+        d.done = true;
+        if (msg.interrupted) d.interrupted = true;
+        if (d.assistantEl) {
+          d.assistantEl.classList.remove("partial");
+          if (d.interrupted) d.assistantEl.classList.add("interrupted");
+        }
+        if (msg.status !== "completed" && !d.assistantText && d.assistantEl) {
+          d.assistantEl.remove();
+          d.assistantEl = null;
+        }
+      }
+      return;
+    }
+    case "turn_saved": return onTurnSaved(msg);
+    case "coach": return onCoach(msg.turnId, msg.data);
+    case "coach_error": return onCoachError(msg.turnId, msg.message);
+    case "usage": return onUsage(msg);
+    case "time_up": return onTimeUp();
+    case "upstream_closed": return onUpstreamClosed(msg);
+    case "error": {
+      showBanner((msg.message || "发生错误") + (msg.code ? ` (${msg.code})` : ""), "error", true);
+      showToast(msg.message || "发生错误");
+      return;
+    }
+    default: return;
+  }
+}
+
+function onTurnSaved(msg) {
+  let d = state.drafts.find((x) => !x.saved && x.done);
+  if (!d) d = state.drafts.find((x) => !x.saved);
+  if (!d) d = newDraft();
+  d.saved = true;
+  ensureTurnEl(d);
+  if (msg.userText) {
+    if (d.userEl) { d.userTextEl.textContent = msg.userText; d.userEl.classList.remove("partial"); }
+    else appendUserBubble(d, msg.userText), d.userEl?.classList.remove("partial");
+    d.userText = msg.userText;
+  }
+  if (msg.assistantText) {
+    ensureAssistantBubble(d, msg.assistantText);
+    d.assistantEl.classList.remove("partial");
+    if (d.interrupted || msg.interrupted) d.assistantEl.classList.add("interrupted");
+    d.assistantText = msg.assistantText;
+  } else if (d.assistantEl && !d.assistantText) {
+    d.assistantEl.remove();
+    d.assistantEl = null;
+  }
+  const tid = msg.userTurnId ?? msg.assistantTurnId;
+  if (tid && d.turnEl) d.turnEl.dataset.turn = String(tid);
+  if (msg.userTurnId) state.turnCount += 1;
+  if (tid) {
+    state.turnTexts.set(tid, {
+      userText: msg.userText,
+      assistantText: msg.assistantText,
+      n: msg.userTurnId ? state.turnCount : null,
+    });
+  }
+  // pending coach placeholder（后端立即返回 mock 教练，真实模式为异步）
+  if (msg.userText && msg.userText !== "（未能识别）" && tid && !state.mock) {
+    coachListEl.querySelector(".empty")?.remove();
+    const holder = document.createElement("article");
+    holder.className = "coach-card pending";
+    holder.dataset.turn = String(tid);
+    holder.innerHTML = coachCardHtml(null, { turnLabel: `第 ${state.turnCount} 轮反馈`, youText: msg.userText, pending: true });
+    coachListEl.prepend(holder);
+    while (coachListEl.querySelectorAll(".coach-card").length > 5) coachListEl.lastElementChild.remove();
+  }
+  scrollTranscript();
+  if (state.drafts.length > 24) state.drafts.splice(0, state.drafts.length - 24);
+}
+
+function updateUsagePill(minutes, costUsd, budgetExceeded) {
+  const pill = $("usagePill");
+  pill.textContent = `今日 ${Number(minutes || 0).toFixed(1)} 分钟 · ≈ $${Number(costUsd || 0).toFixed(4)}`;
+  pill.classList.toggle("warn", !!budgetExceeded);
+  pill.classList.toggle("bad", !!budgetExceeded);
+}
+function onUsage(msg) {
+  state.costUsd = msg.costUsd || 0;
+  $("sessCost").textContent = `≈ $${state.costUsd.toFixed(4)}`;
+  updateUsagePill(msg.todayMinutes, msg.todayCostUsd, msg.budgetExceeded);
+  if (msg.budgetExceeded) showBanner("已超过今日预算上限：建议结束本次练习（可在记录里查看费用）。", "", true);
+}
+
+function onReady(msg) {
+  state.limitSec = msg.sessionLimitSec || 900;
+  state.startedAt = Date.now();
+  state.mock = !!msg.mock;
+  const title = `${langName(msg.targetLang)} · ${scenarioLabel(msg.scenario)} · ${msg.level} · ${modeLabel(msg.mode)}`;
+  $("sessTitle").textContent = `${flagOf(msg.targetLang)}  ${title}`;
+  $("sessSub").textContent = `${variantLabel(msg.targetLang, msg.variant)} · 音色 ${msg.voice} · 模型 ${msg.model}`;
+  clearInterval(state.timerId);
+  state.timerId = setInterval(tickTimer, 500);
+  tickTimer();
+  refreshMic();
+  transcriptEl.querySelector(".empty")?.remove();
+  if (msg.mock) {
+    showBanner("模拟模式：未配置 OPENAI_API_KEY，当前仅文字对话演示（无语音、无纠错）。在项目根 .env 填入 Key 并重启即可启用完整功能。", "", true);
+  }
+}
+function tickTimer() {
+  const elapsed = (Date.now() - state.startedAt) / 1000;
+  const remain = state.limitSec - elapsed;
+  $("timer").textContent = fmtTime(remain);
+  $("timer").classList.toggle("warn", remain < 60);
+}
+
+function onTimeUp() {
+  showBanner("本次练习时间到，记录已保存。", "ok", true);
+  endSession("time_up");
+}
+function onUpstreamClosed(msg) {
+  if (state.ended) return;
+  showBanner(`语音连接已断开${msg.code ? ` (${msg.code})` : ""}${msg.reason ? "：" + msg.reason : ""}`, "error", true);
+  endSession("upstream");
+}
+
+/* ============================ 会话生命周期 ============================ */
+function resetSessionUI() {
+  transcriptEl.innerHTML = '<p class="empty">正在连接口语陪练…</p>';
+  coachListEl.innerHTML = '<p class="empty">对话开始后，这里会出现逐轮纠错、中文翻译和生词。</p>';
+  updateLiveCaption("");
+  $("endPanel").classList.add("hidden");
+  $("endPanel").innerHTML = "";
+  $("controls").classList.remove("hidden");
+  $("typeInput").disabled = false;
+  $("sessCost").textContent = "≈ $0.0000";
+  $("timer").textContent = fmtTime(state.limitSec || 900);
+  state.drafts = [];
+  state.draftSeq = 0;
+  state.turnCount = 0;
+  state.turnTexts.clear();
+  state.costUsd = 0;
+  state.assistantPlaying = false;
+  state.userSpeaking = false;
+  state.currentAudioItemId = null;
+  state.bargeChunks = 0;
+  state.bargeGuardAt = 0;
+  state.micMuted = false;
+  refreshMic();
+}
+
+async function startSession() {
+  if (state.starting) return;
+  state.starting = true;
+  const btn = $("btnStart");
+  btn.disabled = true;
+  btn.textContent = "准备中…";
+  hideBanner();
+  try {
+    const payload = collectSettings();
+    const res = await fetch("/api/sessions", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) throw new Error(`创建会话失败（${res.status}）`);
+    const data = await res.json();
+    state.session = data.session;
+    state.provider = data.provider;
+    state.mock = data.mock;
+    state.ended = false;
+    state.limitSec = Number(payload.sessionMinutes) * 60;
+    resetSessionUI();
+    showView("session");
+
+    // 先准备好本地播放/采集，再连 WS：避免开场白的音频帧在前端还没就绪时被丢掉。
+    if (!data.mock) {
+      state.audioError = null;
+      try {
+        await setupAudio();
+      } catch (err) {
+        state.audioError = err?.message || String(err);
+        state.micReady = false;
+        refreshMic();
+        showBanner(`麦克风不可用：${state.audioError}。仍可在下方用输入框打字练习。`, "error", true);
+      }
+    } else {
+      refreshMic();
+    }
+    connectWs(data.session.id);
+  } catch (e) {
+    showBanner("启动失败：" + (e?.message || e), "error", true);
+  } finally {
+    state.starting = false;
+    btn.disabled = false;
+    btn.textContent = "开始对话";
+  }
+}
+
+function connectWs(sessionId) {
+  const proto = location.protocol === "https:" ? "wss" : "ws";
+  let ws;
+  try {
+    ws = new WebSocket(`${proto}://${location.host}/ws/voice?sessionId=${encodeURIComponent(sessionId)}`);
+  } catch (e) {
+    showBanner("无法建立连接：" + (e?.message || e), "error", true);
+    return;
+  }
+  state.ws = ws;
+  ws.onopen = () => {
+    state.wsOpen = true;
+    try { ws.send(JSON.stringify({ type: "start" })); } catch { /* ignore */ }
+  };
+  ws.onmessage = (ev) => {
+    let msg;
+    try { msg = JSON.parse(ev.data); } catch { return; }
+    if (msg && typeof msg === "object") handleServerMessage(msg);
+  };
+  ws.onerror = () => {
+    if (!state.ended) showBanner("与本地后端的 WebSocket 连接出错（后端是否已停止？）", "error", true);
+  };
+  ws.onclose = () => {
+    state.wsOpen = false;
+    if (state.ws === ws) state.ws = null;
+    if (!state.ended && state.session) {
+      showBanner("与后端的连接已关闭。", "error", true);
+      endSession("closed");
+    }
+  };
+}
+
+function closeWs() {
+  const ws = state.ws;
+  state.ws = null;
+  state.wsOpen = false;
+  if (ws) {
+    ws.onopen = ws.onmessage = ws.onerror = ws.onclose = null;
+    try { ws.close(); } catch { /* ignore */ }
+  }
+}
+
+function endSession(reason) {
+  if (state.ended) return;
+  state.ended = true;
+  clearInterval(state.timerId);
+  state.timerId = null;
+  if (reason === "user" && state.ws?.readyState === 1) {
+    try { state.ws.send(JSON.stringify({ type: "stop" })); } catch { /* ignore */ }
+  }
+  setTimeout(() => closeWs(), 250);
+  teardownAudio();
+  updateLiveCaption("");
+  showEndPanel(reason);
+  refreshTodayUsageLater();
+}
+
+function showEndPanel(reason) {
+  const el = $("endPanel");
+  const mins = state.startedAt ? Math.max(0.1, (Date.now() - state.startedAt) / 60000) : 0;
+  const title = reason === "time_up" ? "练习时间到" : reason === "upstream" ? "语音连接已断开" : reason === "closed" ? "连接已关闭" : "本次练习已结束";
+  el.innerHTML = `
+    <h3>${esc(title)}</h3>
+    <p>时长约 ${mins.toFixed(1)} 分钟 · 已保存 ${state.turnCount} 轮 · 本次费用 ≈ $${state.costUsd.toFixed(4)}</p>
+    <p>对话记录与纠错已保存到本机，可在“练习记录”中回看。</p>
+    <div class="actions">
+      <button class="primary" id="btnEndHome" type="button">返回设置</button>
+      <button class="ghost" id="btnEndHistory" type="button">查看本次记录</button>
+    </div>`;
+  el.classList.remove("hidden");
+  $("controls").classList.add("hidden");
+  $("btnEndHome").addEventListener("click", backToSetup);
+  $("btnEndHistory").addEventListener("click", async () => {
+    if (state.session) await openDetail(state.session.id);
+  });
+}
+
+function backToSetup() {
+  closeWs();
+  teardownAudio();
+  clearInterval(state.timerId);
+  state.timerId = null;
+  state.session = null;
+  state.ended = false;
+  hideBanner();
+  showView("setup");
+  refreshMeta({ quiet: true });
+}
+
+async function refreshMeta(opts = {}) {
+  try {
+    const res = await fetch("/api/meta");
+    if (!res.ok) return;
+    const meta = await res.json();
+    state.meta = meta;
+    updateUsagePill(meta.today.minutes, meta.today.costUsd, false);
+    renderProviderInfo();
+    if (!opts.quiet) renderSetup();
+  } catch { /* ignore */ }
+}
+function refreshTodayUsageLater() {
+  setTimeout(() => refreshMeta({ quiet: true }), 600);
+}
+
+function stopByUser() {
+  if (state.ended) return;
+  endSession("user");
+}
+
+/* ============================ 设置页 ============================ */
+function renderProviderInfo() {
+  const el = $("providerInfo");
+  const m = state.meta;
+  if (!m) return;
+  if (m.provider === "mock") {
+    el.innerHTML = '引擎：<b>模拟模式</b>（未检测到 <code>OPENAI_API_KEY</code>，仅文字演示；在 <code>.env</code> 填入后重启即可启用语音与纠错）';
+  } else {
+    el.innerHTML = `引擎：<b>OpenAI Realtime</b> · 模型 ${esc(m.model)} · 转写 ${esc(m.transcribeModel)} · 教练 ${esc(m.coachModel)} · <span style="color:var(--accent)">轮到才说，不打断</span>`;
+  }
+}
+function renderSetup() {
+  const m = state.meta;
+  const s = state.settings;
+  if (!m || !s) return;
+  renderProviderInfo();
+  // language segmented control
+  for (const b of $("segLang").querySelectorAll("button")) b.classList.toggle("active", b.dataset.lang === s.targetLang);
+  renderVariants(s.targetLang, s.variant);
+  fillSelect($("selLevel"), m.levels.map((l) => ({ value: l, label: l })), s.level);
+  fillSelect($("selScenario"), m.scenarios.map((x) => ({ value: x.id, label: x.labelZh })), s.scenario);
+  fillSelect($("selMode"), [{ value: "immersion", label: "沉浸（全目标语）" }, { value: "scaffold", label: "支架（少量中文提示）" }], s.mode);
+  fillSelect($("selVoice"), m.voices.map((v) => ({ value: v.id, label: v.label })), s.voice);
+  fillSelect($("selMinutes"), [5, 10, 15, 20, 30].map((n) => ({ value: String(n), label: `${n} 分钟` })), String(s.sessionMinutes));
+  $("rngSpeed").value = String(s.speed);
+  $("speedVal").textContent = `${Number(s.speed).toFixed(2).replace(/0$/, "")}×`;
+  updateScenarioHint();
+}
+function renderVariants(lang, preferred) {
+  const l = state.meta.langs.find((x) => x.code === lang);
+  const items = (l?.variants || []).map((v) => ({ value: v.code, label: v.label }));
+  const val = items.some((i) => i.value === preferred) ? preferred : l?.defaultVariant;
+  fillSelect($("selVariant"), items, val);
+}
+function updateScenarioHint() {
+  const sc = state.meta?.scenarios?.find((x) => x.id === $("selScenario").value);
+  $("scenarioHint").textContent = sc ? `${sc.openerZh}（${sc.hintEn}）` : "";
+}
+function collectSettings() {
+  return {
+    targetLang: state.settings.targetLang,
+    variant: $("selVariant").value,
+    level: $("selLevel").value,
+    scenario: $("selScenario").value,
+    mode: $("selMode").value,
+    voice: $("selVoice").value,
+    speed: Number($("rngSpeed").value),
+    sessionMinutes: Number($("selMinutes").value),
+    dailyMinutes: state.settings.dailyMinutes,
+    dailyBudgetUsd: state.settings.dailyBudgetUsd,
+  };
+}
+function persistSettingsDebounced() {
+  clearTimeout(state.saveTimer);
+  state.saveTimer = setTimeout(async () => {
+    const payload = collectSettings();
+    state.settings = { ...state.settings, ...payload };
+    try {
+      const res = await fetch("/api/settings", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      if (res.ok) state.settings = await res.json();
+    } catch { /* ignore */ }
+  }, 400);
+}
+
+/* ============================ 对话输入 ============================ */
+function sendTypedText(text) {
+  const t = String(text || "").trim();
+  if (!t) return;
+  if (state.ended) { showToast("会话已结束"); return; }
+  if (!state.ws || state.ws.readyState !== 1) { showToast("连接尚未就绪，请稍候"); return; }
+  const playedMs = flushPlayback();
+  const aid = playedMs > 0
+    ? state.currentAudioItemId || state.drafts.find((x) => x.assistantItemId)?.assistantItemId
+    : undefined;
+  sendInterrupt(aid, playedMs);
+  const d = newDraft({ typed: true, userItemId: `typed-${Date.now()}`, userText: t, done: false });
+  appendUserBubble(d, t);
+  state.ws.send(JSON.stringify({ type: "user_text", text: t.slice(0, 500) }));
+}
+
+/* ============================ 记录 / 生词本 ============================ */
+async function openHistory() {
+  const dlg = $("dlgHistory");
+  const list = $("historyList");
+  list.innerHTML = '<p class="empty">加载中…</p>';
+  if (!dlg.open) dlg.showModal();
+  try {
+    const res = await fetch("/api/sessions?limit=100");
+    const { sessions } = await res.json();
+    if (!sessions.length) { list.innerHTML = '<p class="empty">还没有练习记录。</p>'; return; }
+    list.innerHTML = sessions
+      .map((s) => {
+        const title = `${langName(s.target_lang)} · ${variantLabel(s.target_lang, s.variant)} · ${s.level} · ${scenarioLabel(s.scenario)}`;
+        const meta = `${fmtDate(s.started_at)} · ${s.turn_count} 轮 · $${Number(s.cost_usd || 0).toFixed(4)}${s.status === "ended" ? "" : " · " + esc(s.status)}`;
+        return `<div class="hist-item" data-id="${esc(s.id)}">
+          <div><div><b>${esc(title)}</b></div><div class="meta">${esc(meta)}</div><div class="prev">${esc(s.preview || "（无文字）")}</div></div>
+          <div class="meta">${esc(modeLabel(s.mode))} ▸</div>
+        </div>`;
+      })
+      .join("");
+    for (const el of list.querySelectorAll(".hist-item")) {
+      el.addEventListener("click", () => openDetail(el.dataset.id));
+    }
+  } catch (e) {
+    list.innerHTML = `<p class="empty">加载失败：${esc(e?.message || e)}</p>`;
+  }
+}
+
+async function openDetail(id) {
+  const dlg = $("dlgDetail");
+  const body = $("detailBody");
+  $("detailTitle").textContent = "会话详情";
+  body.innerHTML = '<p class="empty">加载中…</p>';
+  if (!dlg.open) dlg.showModal();
+  try {
+    const res = await fetch(`/api/sessions/${encodeURIComponent(id)}`);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const d = await res.json();
+    $("detailTitle").textContent = `${langName(d.target_lang)} · ${variantLabel(d.target_lang, d.variant)} · ${d.level} · ${scenarioLabel(d.scenario)} · ${fmtDate(d.started_at)}`;
+    const blocks = [];
+    let cur = null;
+    for (const t of d.turns || []) {
+      if (t.role === "user") {
+        cur = { user: t, assistant: null, coach: t.coach || null };
+        blocks.push(cur);
+      } else if (cur && !cur.assistant) {
+        cur.assistant = t;
+      } else {
+        cur = { user: null, assistant: t, coach: null };
+        blocks.push(cur);
+      }
+    }
+    const head = `<p class="hint">费用 ≈ $${Number(d.cost_usd || 0).toFixed(4)} · 状态 ${esc(d.status)} · 模型 ${esc(d.model)} · 音色 ${esc(d.voice)}</p>`;
+    if (!blocks.length) { body.innerHTML = head + '<p class="empty">该会话没有文字记录。</p>'; return; }
+    body.innerHTML =
+      head +
+      blocks
+        .map((b) => {
+          const parts = [];
+          if (b.user) parts.push(`<div class="d-user"><span class="who">你${b.user.interrupted ? " · 被打断" : ""}</span>${esc(b.user.text)}</div>`);
+          if (b.assistant) parts.push(`<div class="d-assistant"><span class="who">AI 陪练${b.assistant.interrupted ? " · 被打断" : ""}</span>${esc(b.assistant.text || "（无文字）")}</div>`);
+          if (b.coach) parts.push(`<div class="d-coach">${coachCardHtml(b.coach, { youText: b.user?.text, turnLabel: "教练反馈" })}</div>`);
+          return `<div class="detail-turn">${parts.join("")}</div>`;
+        })
+        .join("");
+  } catch (e) {
+    body.innerHTML = `<p class="empty">加载失败：${esc(e?.message || e)}</p>`;
+  }
+}
+
+async function openVocab() {
+  const dlg = $("dlgVocab");
+  const list = $("vocabList");
+  list.innerHTML = '<p class="empty">加载中…</p>';
+  if (!dlg.open) dlg.showModal();
+  try {
+    const res = await fetch("/api/vocab");
+    const { vocab } = await res.json();
+    if (!vocab.length) { list.innerHTML = '<p class="empty">生词本还是空的。对话中出现的新词会自动收集到这里。</p>'; return; }
+    list.innerHTML = vocab
+      .map(
+        (v) => `<div class="vocab-row"><span class="term">${esc(v.term)}</span><span class="pos">${esc(v.pos || "")} · ${esc(v.lang)}</span><span>${esc(v.meaning_zh || "")}</span>${v.example ? `<span class="ex">例：${esc(v.example)}</span>` : ""}</div>`,
+      )
+      .join("");
+  } catch (e) {
+    list.innerHTML = `<p class="empty">加载失败：${esc(e?.message || e)}</p>`;
+  }
+}
+
+/* ============================ 事件绑定 / 初始化 ============================ */
+function bindSetupControls() {
+  $("segLang").addEventListener("click", (ev) => {
+    const b = ev.target.closest("button[data-lang]");
+    if (!b) return;
+    const lang = b.dataset.lang;
+    state.settings.targetLang = lang;
+    for (const x of $("segLang").querySelectorAll("button")) x.classList.toggle("active", x === b);
+    const def = state.meta.langs.find((x) => x.code === lang)?.defaultVariant;
+    renderVariants(lang, def);
+    persistSettingsDebounced();
+  });
+  $("selVariant").addEventListener("change", persistSettingsDebounced);
+  $("selLevel").addEventListener("change", persistSettingsDebounced);
+  $("selScenario").addEventListener("change", () => { updateScenarioHint(); persistSettingsDebounced(); });
+  $("selMode").addEventListener("change", persistSettingsDebounced);
+  $("selVoice").addEventListener("change", persistSettingsDebounced);
+  $("selMinutes").addEventListener("change", persistSettingsDebounced);
+  $("rngSpeed").addEventListener("input", () => {
+    $("speedVal").textContent = `${Number($("rngSpeed").value).toFixed(2).replace(/0$/, "")}×`;
+    persistSettingsDebounced();
+  });
+  $("btnStart").addEventListener("click", startSession);
+}
+
+function bindSessionControls() {
+  $("btnStop").addEventListener("click", stopByUser);
+  $("btnSetup").addEventListener("click", () => {
+    if (!state.ended && state.session) stopByUser();
+    else backToSetup();
+  });
+  $("btnMic").addEventListener("click", () => {
+    if (!state.micReady || state.mock) return;
+    state.micMuted = !state.micMuted;
+    if (state.micMuted) { state.bargeChunks = 0; }
+    refreshMic();
+  });
+  $("typeForm").addEventListener("submit", (ev) => {
+    ev.preventDefault();
+    const input = $("typeInput");
+    const text = input.value;
+    sendTypedText(text);
+    input.value = "";
+    input.focus();
+  });
+  $("btnHistory").addEventListener("click", openHistory);
+  $("btnVocab").addEventListener("click", openVocab);
+  $("btnCloseHistory").addEventListener("click", () => $("dlgHistory").close());
+  $("btnCloseVocab").addEventListener("click", () => $("dlgVocab").close());
+  $("btnCloseDetail").addEventListener("click", () => $("dlgDetail").close());
+  $("btnClearSessions").addEventListener("click", async () => {
+    if (!confirm("确定清空所有会话、对话与纠错记录吗？（生词本与设置保留，不可恢复）")) return;
+    try {
+      await fetch("/api/data/clear", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ scope: "sessions" }),
+      });
+      showToast("已清空会话记录");
+      refreshTodayUsageLater();
+      openHistory();
+    } catch (e) { showToast("清空失败：" + (e?.message || e)); }
+  });
+  window.addEventListener("beforeunload", () => {
+    try {
+      if (state.ws?.readyState === 1) state.ws.send(JSON.stringify({ type: "stop" }));
+    } catch { /* ignore */ }
+  });
+  document.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape") {
+      const open = document.querySelector("dialog[open]");
+      if (open) open.close();
+    }
+  });
+}
+
+async function init() {
+  bindSetupControls();
+  bindSessionControls();
+  try {
+    const res = await fetch("/api/meta");
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    state.meta = await res.json();
+    state.settings = { ...state.meta.settings };
+  } catch (e) {
+    showBanner("无法连接本机后端（" + (e?.message || e) + "）。请确认 `npm start` 正在运行，并用 http://127.0.0.1:8787 打开。", "error", true);
+    return;
+  }
+  renderSetup();
+  updateUsagePill(state.meta.today.minutes, state.meta.today.costUsd, false);
+  if (state.meta.provider === "mock") {
+    showBanner("未检测到 OPENAI_API_KEY：当前为「模拟模式」，可体验文字对话流程；在项目根目录 .env 填入 OPENAI_API_KEY 并重启后，即可启用真实语音与逐轮纠错。", "", true);
+  }
+}
+
+init();

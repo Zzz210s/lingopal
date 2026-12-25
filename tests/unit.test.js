@@ -1,0 +1,167 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+
+import { buildInstructions, LANGS, SCENARIOS, LEVELS, COACH_SCHEMA } from "../server/prompt.ts";
+import {
+  estimateRealtimeCost,
+  estimateTranscribeCost,
+  loadConfig,
+  resolveProvider,
+  realtimePrice,
+  coachPrice,
+  TRANSCRIBE_USD_PER_MIN,
+} from "../server/config.ts";
+import { parseCoachReport } from "../server/coach.ts";
+
+test("prompt: Spanish Castilian instructions include variant hints and learner level", () => {
+  const text = buildInstructions({
+    targetLang: "es",
+    variant: "es-ES",
+    level: "A2",
+    scenario: "cafe",
+    mode: "immersion",
+  });
+  assert.match(text, /Spain|Castilian|España/i);
+  assert.match(text, /A2/);
+  assert.match(text, /café|coffee|restaurant/i);
+  assert.match(text, /1–2|1-2|two short/i);
+});
+
+test("prompt: English scaffold mode mentions Chinese hints", () => {
+  const text = buildInstructions({
+    targetLang: "en",
+    variant: "en-US",
+    level: "B1",
+    scenario: "job_interview",
+    mode: "scaffold",
+  });
+  assert.match(text, /American English|en-US|US/i);
+  assert.match(text, /B1/);
+  assert.match(text, /中文|Chinese/);
+  assert.match(text, /interview/i);
+});
+
+test("prompt: catalogue integrity", () => {
+  assert.deepEqual(Object.keys(LANGS).sort(), ["en", "es"]);
+  assert.equal(LANGS.es.defaultVariant, "es-ES");
+  assert.ok(LANGS.es.variants.some((v) => v.code === "es-ES"));
+  assert.ok(LANGS.en.variants.some((v) => v.code === "en-US"));
+  assert.ok(SCENARIOS.length >= 8);
+  assert.ok(SCENARIOS.some((s) => s.id === "cafe"));
+  assert.deepEqual(LEVELS, ["A1", "A2", "B1", "B2", "C1", "C2"]);
+  assert.equal(COACH_SCHEMA.type, "object");
+  assert.equal(COACH_SCHEMA.additionalProperties, false);
+  assert.ok(COACH_SCHEMA.required.includes("corrections"));
+  assert.equal(COACH_SCHEMA.properties.corrections.maxItems, 2);
+  assert.equal(COACH_SCHEMA.properties.new_vocab.maxItems, 3);
+});
+
+test("config: realtime cost from token usage (mini)", () => {
+  const usd = estimateRealtimeCost("gpt-realtime-2.1-mini", {
+    input_tokens: 2_000_000,
+    output_tokens: 1_000_000,
+    input_token_details: { audio_tokens: 1_500_000, text_tokens: 500_000, cached_tokens: 200_000 },
+    output_token_details: { audio_tokens: 900_000, text_tokens: 100_000 },
+  });
+  // audioIn uncached 1.3M*10/1M + cached 0.2M*0.3/1M + textIn 0.5M*0.6/1M
+  // + audioOut 0.9M*20/1M + textOut 0.1M*2.4/1M
+  const expected = 1.3 * 10 + 0.2 * 0.3 + 0.5 * 0.6 + 0.9 * 20 + 0.1 * 2.4;
+  assert.ok(Math.abs(usd - expected) < 1e-9, `${usd} vs ${expected}`);
+  assert.equal(estimateRealtimeCost("gpt-realtime-2.1-mini", null), 0);
+  assert.equal(realtimePrice("unknown-model").audioIn, 10);
+});
+
+test("config: transcription cost per minute", () => {
+  assert.ok(Math.abs(estimateTranscribeCost(60_000) - TRANSCRIBE_USD_PER_MIN) < 1e-12);
+  assert.ok(Math.abs(estimateTranscribeCost(15_000) - 0.001125) < 1e-9);
+  assert.equal(estimateTranscribeCost(0), 0);
+});
+
+test("config: provider resolution follows key & preference", () => {
+  const saved = { ...process.env };
+  try {
+    process.env.VOICE_PROVIDER = "auto";
+    process.env.OPENAI_API_KEY = "";
+    assert.equal(resolveProvider(loadConfig()), "mock");
+    process.env.OPENAI_API_KEY = "sk-test";
+    assert.equal(resolveProvider(loadConfig()), "openai");
+    process.env.VOICE_PROVIDER = "mock";
+    assert.equal(resolveProvider(loadConfig()), "mock");
+  } finally {
+    for (const k of ["VOICE_PROVIDER", "OPENAI_API_KEY"]) {
+      if (saved[k] === undefined) delete process.env[k];
+      else process.env[k] = saved[k];
+    }
+  }
+});
+
+test("config: coach price by model", () => {
+  assert.deepEqual(coachPrice("gpt-4o-mini"), { in: 0.15, out: 0.6 });
+  assert.deepEqual(coachPrice("nope"), { in: 0.15, out: 0.6 });
+});
+
+test("coach: parseCoachReport strips excessive corrections/vocab and tolerates fences", () => {
+  const raw = {
+    corrections: [
+      { original: "a", corrected: "b", type: "grammar", explanation_zh: "x" },
+      { original: "c", corrected: "d", type: "vocab", explanation_zh: "y" },
+      { original: "e", corrected: "f", type: "word_order", explanation_zh: "z" },
+    ],
+    translation_zh: "中文",
+    new_vocab: [
+      { term: "t1", pos: "n.", meaning_zh: "m1", example: "ex" },
+      { term: "t2", pos: "v.", meaning_zh: "m2", example: "ex" },
+      { term: "t3", pos: "adj.", meaning_zh: "m3", example: "ex" },
+      { term: "t4", pos: "adv.", meaning_zh: "m4", example: "ex" },
+    ],
+    next_hint_zh: "继续",
+  };
+  const r = parseCoachReport(raw);
+  assert.equal(r.corrections.length, 2);
+  assert.equal(r.new_vocab.length, 3);
+  assert.equal(r.translation_zh, "中文");
+  assert.equal(r.next_hint_zh, "继续");
+
+  const fenced = parseCoachReport('```json\n{"corrections":[],"translation_zh":"嗯","new_vocab":[],"next_hint_zh":"好"}\n```');
+  assert.ok(fenced);
+  assert.equal(fenced.corrections.length, 0);
+  assert.equal(fenced.translation_zh, "嗯");
+
+  assert.equal(parseCoachReport("not json at all"), null);
+  assert.equal(parseCoachReport(null), null);
+});
+
+test("config: realtime cost honours cached_tokens_details.audio_tokens", () => {
+  const usage = {
+    input_tokens: 2000,
+    output_tokens: 1000,
+    input_token_details: {
+      audio_tokens: 1000,
+      text_tokens: 1000,
+      cached_tokens: 400,
+      cached_tokens_details: { audio_tokens: 300 },
+    },
+    output_token_details: { audio_tokens: 800, text_tokens: 200 },
+  };
+  // (1000-300)*32 + 300*0.4 + 1000*4 + 800*64 + 200*24 = 82520 -> $0.08252
+  const cost = estimateRealtimeCost("gpt-realtime-2.1", usage);
+  assert.ok(Math.abs(cost - 0.08252) < 1e-9, `expected 0.08252, got ${cost}`);
+});
+
+test("db: settings patch coerces variant on language switch and rejects unknown scenario", async () => {
+  const { defaultSettings, validateSettingsPatch } = await import("../server/db.ts");
+  const base = defaultSettings("marin", 1);
+
+  const switched = validateSettingsPatch({ targetLang: "en", variant: "es-MX", scenario: "nope" }, base);
+  assert.equal(switched.targetLang, "en");
+  assert.equal(switched.variant, "en-US", "variant from another language falls back to default");
+  assert.equal(switched.scenario, "free_talk");
+
+  const valid = validateSettingsPatch({ targetLang: "es", variant: "es-419", scenario: "hotel" }, base);
+  assert.equal(valid.variant, "es-419");
+  assert.equal(valid.scenario, "hotel");
+
+  const enGb = validateSettingsPatch({ targetLang: "en", variant: "en-GB" }, valid);
+  assert.equal(enGb.variant, "en-GB");
+  assert.equal(enGb.scenario, "hotel", "untouched fields persist");
+});

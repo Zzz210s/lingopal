@@ -1,0 +1,180 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>LingoPal · AI 口语陪练</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo">L</span>
+      <div>
+        <b>LingoPal</b>
+        <small>AI 口语陪练 · 英语 / 西班牙语</small>
+      </div>
+    </div>
+    <div class="top-actions">
+      <span id="usagePill" class="pill" title="今日已用时长 / 费用估算">今日 —</span>
+      <button id="btnVocab" class="ghost">生词本</button>
+      <button id="btnHistory" class="ghost">练习记录</button>
+      <button id="btnSetup" class="ghost hidden">返回设置</button>
+    </div>
+  </header>
+
+  <div id="banner" class="banner hidden"></div>
+
+  <main class="wrap">
+    <!-- ========== 设置页 ========== -->
+    <section id="viewSetup" class="view">
+      <div class="hero">
+        <h1>开口练，<span class="accent">AI 陪你聊</span></h1>
+        <p class="sub">实时语音对话 · 轮末侧栏纠错（每轮 ≤2 条）+ 口头自然重述 · 不打断你说话</p>
+      </div>
+
+      <div class="setup-grid">
+        <div class="card span2">
+          <label class="lbl">练习语言</label>
+          <div class="seg" id="segLang">
+            <button type="button" data-lang="en">English</button>
+            <button type="button" data-lang="es">Español</button>
+          </div>
+          <div class="row">
+            <div class="field">
+              <label class="lbl" for="selVariant">口音 / 变体</label>
+              <select id="selVariant"></select>
+            </div>
+            <div class="field">
+              <label class="lbl" for="selLevel">我的水平</label>
+              <select id="selLevel"></select>
+            </div>
+            <div class="field">
+              <label class="lbl" for="selMode">教学模式</label>
+              <select id="selMode">
+                <option value="immersion">沉浸（全目标语）</option>
+                <option value="scaffold">支架（少量中文提示）</option>
+              </select>
+            </div>
+          </div>
+        </div>
+
+        <div class="card span2">
+          <label class="lbl" for="selScenario">场景</label>
+          <select id="selScenario"></select>
+          <p id="scenarioHint" class="hint"></p>
+        </div>
+
+        <div class="card span2">
+          <div class="row">
+            <div class="field">
+              <label class="lbl" for="selVoice">AI 音色</label>
+              <select id="selVoice"></select>
+            </div>
+            <div class="field">
+              <label class="lbl" for="rngSpeed">语速 <span id="speedVal">1.0×</span></label>
+              <input id="rngSpeed" type="range" min="0.7" max="1.3" step="0.05" value="1">
+            </div>
+            <div class="field">
+              <label class="lbl" for="selMinutes">单次时长</label>
+              <select id="selMinutes">
+                <option value="5">5 分钟</option>
+                <option value="10">10 分钟</option>
+                <option value="15">15 分钟</option>
+                <option value="20">20 分钟</option>
+                <option value="30">30 分钟</option>
+              </select>
+            </div>
+          </div>
+        </div>
+
+        <div class="card span4 start-card">
+          <div id="providerInfo" class="start-info">检测中…</div>
+          <button id="btnStart" class="primary big">开始对话</button>
+        </div>
+      </div>
+
+      <p class="footnote">
+        音频经本机后端转发 OpenAI Realtime，不保存原始录音；只保存对话文本、纠错与费用估算。
+        建议使用 Chrome / Edge 桌面版并戴耳机。按 <kbd>Ctrl+C</kbd> 可停止后端服务。
+      </p>
+    </section>
+
+    <!-- ========== 会话页 ========== -->
+    <section id="viewSession" class="view hidden">
+      <div class="session-head card">
+        <div class="sess-meta">
+          <span id="sessTitle" class="sess-title">—</span>
+          <span id="sessSub" class="sess-sub"></span>
+        </div>
+        <div class="sess-right">
+          <span id="timer" class="pill">--:--</span>
+          <span id="sessCost" class="pill">≈ $0.0000</span>
+          <button id="btnStop" class="danger">结束会话</button>
+        </div>
+      </div>
+
+      <div class="session-body">
+        <div class="stage card">
+          <div id="transcript" class="transcript" aria-live="polite"></div>
+          <div id="liveCaption" class="live-caption hidden"></div>
+
+          <div id="controls" class="controls">
+            <div class="mic-wrap">
+              <button id="btnMic" class="mic" title="静音 / 取消静音（对着 AI 说话即可打断它）">
+                <span class="mic-icon">🎤</span>
+                <span class="ring"></span>
+              </button>
+              <div id="micHint" class="mic-hint">正在连接…</div>
+            </div>
+            <form id="typeForm" class="type-form" autocomplete="off">
+              <input id="typeInput" type="text" maxlength="500" placeholder="也可以打字说（用目标语言）…">
+              <button class="ghost" type="submit">发送</button>
+            </form>
+          </div>
+
+          <div id="endPanel" class="end-panel hidden"></div>
+        </div>
+
+        <aside class="coach-panel card">
+          <h3>教练反馈 <small>每轮 ≤2 条 · 不打断对话</small></h3>
+          <div id="coachList" class="coach-list">
+            <p class="empty">对话开始后，这里会出现逐轮纠错、中文翻译和生词。</p>
+          </div>
+        </aside>
+      </div>
+    </section>
+  </main>
+
+  <dialog id="dlgHistory" class="dlg">
+    <div class="dlg-head">
+      <h3>练习记录</h3>
+      <div class="dlg-actions">
+        <a class="ghost" href="/api/export" download>导出 JSON</a>
+        <button class="ghost" id="btnClearSessions" type="button">清空会话</button>
+        <button class="ghost" id="btnCloseHistory" type="button">关闭</button>
+      </div>
+    </div>
+    <div id="historyList" class="dlg-body"></div>
+  </dialog>
+
+  <dialog id="dlgVocab" class="dlg">
+    <div class="dlg-head">
+      <h3>生词本</h3>
+      <button class="ghost" id="btnCloseVocab" type="button">关闭</button>
+    </div>
+    <div id="vocabList" class="dlg-body"></div>
+  </dialog>
+
+  <dialog id="dlgDetail" class="dlg wide">
+    <div class="dlg-head">
+      <h3 id="detailTitle">会话详情</h3>
+      <button class="ghost" id="btnCloseDetail" type="button">关闭</button>
+    </div>
+    <div id="detailBody" class="dlg-body"></div>
+  </dialog>
+
+  <div id="toast" class="toast hidden"></div>
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

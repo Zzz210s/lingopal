@@ -1,0 +1,532 @@
+import type { WebSocket } from "ws";
+import * as db from "./db.ts";
+import {
+  type AppConfig,
+  estimateRealtimeCost,
+  estimateTranscribeCost,
+  resolveProvider,
+} from "./config.ts";
+import { buildInstructions } from "./prompt.ts";
+import { OpenAIRealtimeAdapter } from "./adapters/openai.ts";
+import { MockAdapter } from "./adapters/mock.ts";
+import { runCoach, type CoachResult } from "./coach.ts";
+import type { AdapterEvent, VoiceAdapter } from "./adapters/types.ts";
+
+interface Draft {
+  seq: number;
+  userItemId?: string;
+  userText?: string;
+  typedText?: string;
+  assistantText: string;
+  responseId?: string;
+  assistantItemId?: string;
+  done: boolean;
+  interrupted: boolean;
+  responseStatus?: string;
+  audioMs: number;
+  finalized?: boolean;
+  waitTimer?: NodeJS.Timeout;
+  speechStartedAt?: number;
+  speechStoppedAt?: number;
+  createdAt: number;
+}
+
+const MOCK_COACH: CoachResult = {
+  report: {
+    corrections: [],
+    translation_zh: "（模拟模式：配置 OPENAI_API_KEY 后启用文字教练层）",
+    new_vocab: [],
+    next_hint_zh: "在 .env 填入 OPENAI_API_KEY 并重启，即可启用真实语音与纠错。",
+  },
+  costUsd: 0,
+};
+
+export function handleVoiceConnection(ws: WebSocket, sessionId: string, cfg: AppConfig): void {
+  const session = db.getSessionRow(sessionId);
+  if (!session) {
+    ws.send(JSON.stringify({ type: "error", message: "会话不存在" }));
+    ws.close(4404, "session not found");
+    return;
+  }
+  const settings = db.getSettings(db.defaultSettings(cfg.voice, cfg.speed));
+  const sessionLimitMs = Math.max(1, settings.sessionMinutes) * 60 * 1000;
+
+  let adapter: VoiceAdapter | null = null;
+  let started = false;
+  let closed = false;
+  let readyAt = 0;
+  let timer: NodeJS.Timeout | null = null;
+  let draftSeq = 0;
+  const drafts: Draft[] = [];
+  const pendingUserTexts = new Map<string, string>();
+  const recentTurns: { role: string; text: string }[] = [];
+  let costUsd = 0;
+  let speechAudioMs = 0;
+  let speechStartedAtMs = 0;
+  let transcribeDisabled = false;
+  let anyTranscript = false;
+
+  const send = (obj: Record<string, unknown>): void => {
+    if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(obj));
+  };
+
+  function sendUsage(): void {
+    const today = db.todayUsage();
+    send({
+      type: "usage",
+      costUsd: Math.round(costUsd * 1e6) / 1e6,
+      todayMinutes: Math.round(today.minutes * 10) / 10,
+      todayCostUsd: Math.round(today.costUsd * 1e4) / 1e4,
+      dailyBudgetUsd: settings.dailyBudgetUsd,
+      dailyMinutes: settings.dailyMinutes,
+      budgetExceeded: today.costUsd >= settings.dailyBudgetUsd,
+    });
+  }
+
+  function newDraft(init: Partial<Draft> = {}): Draft {
+    const d: Draft = {
+      seq: ++draftSeq,
+      assistantText: "",
+      done: false,
+      interrupted: false,
+      audioMs: 0,
+      createdAt: Date.now(),
+      ...init,
+    };
+    drafts.push(d);
+    return d;
+  }
+
+  function findDraftByUser(itemId: string): Draft | undefined {
+    for (let i = drafts.length - 1; i >= 0; i--) {
+      const d = drafts[i];
+      if (d.userItemId === itemId) return d;
+    }
+    return undefined;
+  }
+
+  function findDraftByResponse(responseId: string): Draft | undefined {
+    for (let i = drafts.length - 1; i >= 0; i--) {
+      const d = drafts[i];
+      if (d.responseId === responseId) return d;
+    }
+    return undefined;
+  }
+
+  function latestOpenDraft(): Draft | undefined {
+    for (let i = drafts.length - 1; i >= 0; i--) {
+      const d = drafts[i];
+      if (!d.finalized && !d.done) return d;
+    }
+    return undefined;
+  }
+
+  function addCost(usd: number): void {
+    if (!Number.isFinite(usd) || usd <= 0) return;
+    costUsd += usd;
+    db.addCost(sessionId, usd);
+  }
+
+  function maybeFinalize(d: Draft): void {
+    if (d.finalized || !d.done) return;
+    const hasUser = d.typedText !== undefined || d.userItemId !== undefined;
+    if (hasUser && d.userText === undefined && d.typedText === undefined) {
+      // When input transcription is disabled, no transcript will ever arrive.
+      if (transcribeDisabled) {
+        finalize(d);
+        return;
+      }
+      if (!d.waitTimer) {
+        d.waitTimer = setTimeout(() => {
+          finalize(d);
+        }, 12000);
+      }
+      return;
+    }
+    finalize(d);
+  }
+
+  function finalize(d: Draft): void {
+    if (d.finalized) return;
+    d.finalized = true;
+    if (d.waitTimer) clearTimeout(d.waitTimer);
+
+    const userText =
+      d.typedText ??
+      d.userText ??
+      (d.userItemId && !transcribeDisabled ? "（未能识别）" : undefined);
+    const assistantText = (d.assistantText || "").trim();
+    const idx = db.nextTurnIdx(sessionId);
+    let userTurnId: number | undefined;
+    let assistantTurnId: number | undefined;
+    let curIdx = idx;
+    if (userText !== undefined) {
+      userTurnId = db.addTurn(sessionId, curIdx++, "user", userText, false, d.audioMs);
+      recentTurns.push({ role: "user", text: userText });
+    }
+    if (assistantText || userText === undefined) {
+      assistantTurnId = db.addTurn(sessionId, curIdx++, "assistant", assistantText, d.interrupted, 0);
+      if (assistantText) recentTurns.push({ role: "assistant", text: assistantText });
+    }
+    while (recentTurns.length > 8) recentTurns.shift();
+
+    // transcription cost for the user audio of this turn (gpt-transcribe is per-minute)
+    if (session.provider === "openai" && d.audioMs > 0) {
+      addCost(estimateTranscribeCost(d.audioMs));
+    }
+
+    send({
+      type: "turn_saved",
+      turnId: userTurnId ?? assistantTurnId ?? null,
+      userTurnId: userTurnId ?? null,
+      assistantTurnId: assistantTurnId ?? null,
+      userText: userText ?? null,
+      assistantText,
+      interrupted: d.interrupted,
+    });
+    sendUsage();
+
+    const turnId = userTurnId ?? assistantTurnId;
+    if (userText !== undefined && userText !== "（未能识别）" && turnId) {
+      const ctx = recentTurns.slice(-6, -2);
+      if (session.provider === "mock") {
+        db.addCoach(sessionId, turnId, userText, MOCK_COACH.report);
+        setTimeout(() => {
+          if (!closed) send({ type: "coach", turnId: turnId!, data: MOCK_COACH.report });
+        }, 300);
+      } else {
+        runCoach(
+          {
+            targetLang: session.target_lang as "en" | "es",
+            variant: session.variant,
+            level: session.level,
+            scenario: session.scenario,
+            mode: session.mode,
+            learnerText: userText,
+            assistantText,
+            history: ctx,
+          },
+          cfg,
+        )
+          .then((res) => {
+            if (closed) return;
+            db.addCoach(sessionId, turnId, userText, res.report);
+            for (const v of res.report.new_vocab) {
+              db.addVocab(v.term, session.target_lang, v.pos, v.meaning_zh, v.example);
+            }
+            addCost(res.costUsd);
+            send({ type: "coach", turnId, data: res.report });
+            sendUsage();
+          })
+          .catch((err: unknown) => {
+            if (closed) return;
+            send({ type: "coach_error", turnId, message: err instanceof Error ? err.message : String(err) });
+          });
+      }
+    }
+  }
+
+  function onAdapterEvent(ev: AdapterEvent): void {
+    if (closed) return;
+    switch (ev.type) {
+      case "ready": {
+        readyAt = Date.now();
+        send({
+          type: "ready",
+          mock: ev.mock,
+          model: ev.model,
+          voice: ev.voice,
+          sessionId,
+          targetLang: session.target_lang,
+          variant: session.variant,
+          level: session.level,
+          scenario: session.scenario,
+          mode: session.mode,
+          sessionLimitSec: Math.round(sessionLimitMs / 1000),
+        });
+        timer = setTimeout(() => {
+          if (closed) return;
+          send({ type: "time_up" });
+          try { adapter?.close(); } catch { /* ignore */ }
+          db.endSession(sessionId, "ended");
+        }, sessionLimitMs);
+        sendUsage();
+        try { adapter?.begin(); } catch { /* ignore */ }
+        return;
+      }
+      case "speech_started": {
+        // A previous utterance that finished but never got a response: save it as a user-only turn.
+        for (const old of drafts) {
+          if (old.finalized || old.done || old.responseId) continue;
+          if (old.userItemId && old.userItemId !== ev.itemId && old.speechStoppedAt) {
+            old.done = true;
+            finalize(old);
+          }
+        }
+        // Barge-in: any in-flight assistant response is being interrupted.
+        for (const x of drafts) {
+          if (x.responseId && !x.done && !x.finalized) x.interrupted = true;
+        }
+        let d = ev.itemId ? findDraftByUser(ev.itemId) : undefined;
+        if (!d || d.finalized) {
+          d = newDraft({ userItemId: ev.itemId || undefined, speechStartedAt: Date.now() });
+        }
+        d.speechStartedAt = Date.now();
+        if (ev.itemId && pendingUserTexts.has(ev.itemId)) {
+          d.userText = pendingUserTexts.get(ev.itemId);
+          pendingUserTexts.delete(ev.itemId);
+        }
+        speechStartedAtMs = Date.now();
+        speechAudioMs = 0;
+        send({ type: "speech_started", itemId: ev.itemId });
+        return;
+      }
+      case "speech_stopped": {
+        if (ev.itemId && pendingUserTexts.has(ev.itemId)) {
+          // Usually handled in speech_started; kept for adapters that emit transcripts first.
+        }
+        let d = ev.itemId ? findDraftByUser(ev.itemId) : undefined;
+        if (d && d.finalized) {
+          send({ type: "speech_stopped", itemId: ev.itemId });
+          return;
+        }
+        if (!d) d = newDraft({ userItemId: ev.itemId || undefined });
+        if (ev.itemId && pendingUserTexts.has(ev.itemId)) {
+          d.userText = pendingUserTexts.get(ev.itemId);
+          pendingUserTexts.delete(ev.itemId);
+        }
+        d.audioMs = speechAudioMs;
+        d.speechStoppedAt = Date.now();
+        speechAudioMs = 0;
+        speechStartedAtMs = 0;
+        send({ type: "speech_stopped", itemId: ev.itemId });
+        maybeFinalize(d);
+        return;
+      }
+      case "user_transcript_delta": {
+        const d = findDraftByUser(ev.itemId);
+        if (d) anyTranscript = true;
+        send({ type: "user_transcript_delta", itemId: ev.itemId, delta: ev.delta });
+        return;
+      }
+      case "user_transcript": {
+        anyTranscript = true;
+        const d = findDraftByUser(ev.itemId);
+        if (d) {
+          d.userText = ev.text;
+        } else {
+          pendingUserTexts.set(ev.itemId, ev.text);
+        }
+        send({ type: "user_transcript", itemId: ev.itemId, text: ev.text });
+        if (d) maybeFinalize(d);
+        return;
+      }
+      case "transcript_failed": {
+        send({ type: "transcript_failed", itemId: ev.itemId, message: ev.message });
+        const d = findDraftByUser(ev.itemId);
+        if (d) {
+          d.userText = "（未能识别）";
+          maybeFinalize(d);
+        }
+        return;
+      }
+      case "response_started": {
+        let d = ev.responseId ? findDraftByResponse(ev.responseId) : undefined;
+        if (!d) {
+          // Prefer the most recent draft with user input but no response yet.
+          for (let i = drafts.length - 1; i >= 0; i--) {
+            const x = drafts[i];
+            if (!x.finalized && !x.done && !x.responseId && (x.userItemId || x.typedText !== undefined)) {
+              d = x;
+              break;
+            }
+          }
+          if (!d) d = latestOpenDraft() || newDraft();
+          if (ev.responseId) d.responseId = ev.responseId;
+        }
+        send({ type: "response_started", responseId: ev.responseId });
+        return;
+      }
+      case "audio_delta": {
+        let d = findDraftByResponse(ev.responseId);
+        if (d && !d.assistantItemId) d.assistantItemId = ev.itemId;
+        send({ type: "audio.delta", responseId: ev.responseId, itemId: ev.itemId, b64: ev.b64 });
+        return;
+      }
+      case "assistant_transcript_delta": {
+        let d = findDraftByResponse(ev.responseId);
+        if (!d) {
+          d = newDraft({ responseId: ev.responseId });
+        }
+        d.assistantText += ev.delta;
+        if (!d.assistantItemId) d.assistantItemId = ev.itemId;
+        send({
+          type: "assistant_transcript_delta",
+          responseId: ev.responseId,
+          itemId: ev.itemId,
+          delta: ev.delta,
+        });
+        return;
+      }
+      case "assistant_transcript_done": {
+        let d = findDraftByResponse(ev.responseId);
+        if (!d) d = newDraft({ responseId: ev.responseId });
+        if (ev.text && ev.text.trim()) d.assistantText = ev.text;
+        send({ type: "assistant_transcript_done", responseId: ev.responseId, itemId: ev.itemId, text: ev.text });
+        return;
+      }
+      case "response_done": {
+        let d = findDraftByResponse(ev.responseId);
+        if (!d) {
+          d = latestOpenDraft();
+          if (d) d.responseId = ev.responseId;
+          else d = newDraft({ responseId: ev.responseId });
+          d.responseId = ev.responseId;
+        }
+        d.done = true;
+        d.responseStatus = ev.status;
+        if (ev.transcript && ev.transcript.trim().length > d.assistantText.length) {
+          d.assistantText = ev.transcript;
+        }
+        if (ev.status !== "completed") d.interrupted = true;
+        if (session.provider === "openai") {
+          addCost(estimateRealtimeCost(session.model, ev.usage as any));
+        }
+        send({
+          type: "response_done",
+          responseId: ev.responseId,
+          status: ev.status,
+          interrupted: d.interrupted,
+        });
+        sendUsage();
+        maybeFinalize(d);
+        return;
+      }
+      case "transcription_disabled": {
+        transcribeDisabled = true;
+        for (const d of drafts) {
+          if (d.done && !d.finalized) maybeFinalize(d);
+        }
+        return;
+      }
+      case "notice": {
+        send({ type: "notice", message: ev.message });
+        return;
+      }
+      case "error": {
+        send({ type: "error", message: ev.message, code: ev.code });
+        return;
+      }
+      case "closed": {
+        if (closed) return;
+        send({ type: "upstream_closed", code: ev.code, reason: ev.reason });
+        return;
+      }
+    }
+  }
+
+  function startUpstream(): void {
+    if (started) return;
+    started = true;
+    const provider = resolveProvider(cfg);
+    const instructions = buildInstructions({
+      targetLang: session.target_lang as "en" | "es",
+      variant: session.variant,
+      level: session.level,
+      scenario: session.scenario,
+      mode: session.mode as "immersion" | "scaffold",
+    });
+    const opts = {
+      settings: {
+        targetLang: session.target_lang as "en" | "es",
+        variant: session.variant,
+        level: session.level,
+        scenario: session.scenario,
+        mode: session.mode as "immersion" | "scaffold",
+        voice: session.voice,
+        speed: session.speed,
+        sessionMinutes: settings.sessionMinutes,
+        dailyMinutes: settings.dailyMinutes,
+        dailyBudgetUsd: settings.dailyBudgetUsd,
+      },
+      instructions,
+      model: session.model,
+      voice: session.voice,
+      speed: session.speed,
+      transcribeModel: cfg.transcribeModel,
+      transcribeLanguages: cfg.transcribeLanguages,
+      onEvent: onAdapterEvent,
+    };
+    if (provider === "mock") {
+      adapter = new MockAdapter(opts);
+      send({ type: "notice", message: "未配置 OPENAI_API_KEY：当前为模拟模式（仅文字可用，无真实语音与纠错）。" });
+    } else {
+      adapter = new OpenAIRealtimeAdapter({ ...opts, apiKey: cfg.openaiApiKey, realtimeUrl: cfg.realtimeUrl });
+    }
+    adapter.connect();
+  }
+
+  ws.on("message", (data) => {
+    let msg: any;
+    try {
+      msg = JSON.parse(data.toString());
+    } catch {
+      return;
+    }
+    if (!msg || typeof msg !== "object") return;
+    switch (msg.type) {
+      case "start":
+        startUpstream();
+        return;
+      case "audio": {
+        if (!adapter || typeof msg.b64 !== "string" || !msg.b64) return;
+        const bytes = Math.floor((msg.b64.length * 3) / 4);
+        const ms = (bytes / 48000) * 1000;
+        if (speechStartedAtMs) speechAudioMs += ms;
+        adapter.sendAudio(msg.b64);
+        return;
+      }
+      case "user_text": {
+        const text = String(msg.text || "").trim().slice(0, 1000);
+        if (!text) return;
+        if (!started) startUpstream();
+        newDraft({ typedText: text, userText: text });
+        send({ type: "user_text_ack", text });
+        adapter?.sendUserText(text);
+        return;
+      }
+      case "interrupt": {
+        const open = latestOpenDraft();
+        const itemId = typeof msg.itemId === "string" ? msg.itemId : open?.assistantItemId;
+        const audioEndMs = typeof msg.audioEndMs === "number" ? msg.audioEndMs : undefined;
+        if (open && !open.done) open.interrupted = true;
+        adapter?.interrupt({ itemId, audioEndMs });
+        return;
+      }
+      case "stop": {
+        try { adapter?.close(); } catch { /* ignore */ }
+        db.endSession(sessionId, "ended");
+        ws.close(1000, "stopped by user");
+        return;
+      }
+      case "ping":
+        send({ type: "pong" });
+        return;
+      default:
+        return;
+    }
+  });
+
+  ws.on("close", () => {
+    closed = true;
+    if (timer) clearTimeout(timer);
+    for (const d of drafts) if (d.waitTimer) clearTimeout(d.waitTimer);
+    try { adapter?.close(); } catch { /* ignore */ }
+    db.endSession(sessionId, "ended");
+    void readyAt;
+    void anyTranscript;
+  });
+  ws.on("error", () => {
+    /* close handler cleans up */
+  });
+}
