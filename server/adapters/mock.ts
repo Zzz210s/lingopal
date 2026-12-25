@@ -88,6 +88,10 @@ export class MockAdapter implements VoiceAdapter {
     /* nothing playing in mock mode */
   }
 
+  updateInstructions(_instructions: string): void {
+    /* mock mode has no upstream session */
+  }
+
   close(): void {
     this.closed = true;
     for (const t of this.timers) clearTimeout(t);

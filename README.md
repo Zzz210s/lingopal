@@ -1,205 +1,280 @@
-# LingoPal — 本地 AI 口语陪练（英语 / 西班牙语）
+# LingoPal · 本地 AI 口语陪练（英语 / 西班牙语）
 
-一个跑在你自己电脑上的小型 Web 应用：在浏览器里和 AI **语音对话**练习英语/西班牙语，
-每轮说完后右侧给出 **≤2 条纠错 + 自然重述（recast）+ 少量生词**，AI 在对话中**先示范正确说法、不打断你**。
-对话记录与生词本存在本机 SQLite（`data/app.db`），**不保存任何原始音频**。
+一个**本地运行**的实时语音口语陪练 Web 应用：浏览器开麦 → 你的电脑后端 → AI 实时语音对话。
+AI 以你选择的**评价体系与等级**（英语：IELTS / 剑桥；西班牙语：DELE）为准扮演陪练，
+**保证对话质量与等级真实匹配**；每轮结束在侧栏给出 ≤2 条纠错 + 1 条口头自然重述（不打断），
+对话中若上传了学习文档，AI 会自动覆盖文档内知识点并在结束时给出评估与覆盖度。
 
-- 引擎：OpenAI Realtime（GA，WebSocket 服务端中继），默认模型 `gpt-realtime-2.1-mini`
-- 输入转写（字幕 + 教练层）：`gpt-transcribe`（$0.0045/分钟，按通话音频时长计）
-- 轮末教练层：`gpt-4o-mini`（/v1/responses 结构化 JSON，约 $0.0002/轮）
-- 前端：原生 ES Modules + CSS（零构建、零前端依赖），浏览器只连本机 `127.0.0.1:8787`
-- API Key 只留在本机后端（`.env`），不会下发到浏览器
-
-> 没有 API Key 也能启动：自动进入 **模拟模式（mock）**，仅文字可用（用来熟悉界面/测试流程，不产生任何费用）。
+> 设计评审文档：`PROPOSAL.md`（v0.2 基础方案）、`PROPOSAL-v0.3.md`（v0.4 评价体系 + 文档巩固方案）。
 
 ---
 
 ## 1. 快速开始
 
-前置：**Node.js ≥ 24**（使用内置 `node:sqlite` 与 TypeScript 类型擦除；本机实测 v26.15.x 可直接 `node server/index.ts`）。
+**环境要求**：Windows 10/11（或 macOS/Linux）、Node.js ≥ 22.18（本机 v26 验证）、一个现代浏览器（Chrome / Edge / Safari 新版，支持 WebSocket 与 AudioWorklet）。
 
 ```powershell
 cd D:\_APP\_program-LingoPal
 npm install
-# 复制 .env.example 为 .env，并填入你的 OPENAI_API_KEY
-notepad .env
+# 填入 OPENAI_API_KEY 后：
 npm start
-# 打开 http://127.0.0.1:8787 （建议 Chrome / Edge 最新版）
+# 浏览器打开 http://127.0.0.1:8787
 ```
 
-`.env` 最少只需一行：
+也可以双击桌面 `LingoPal.cmd`（自动检测服务是否已在运行，未运行则启动并打开浏览器）。
 
-```
-OPENAI_API_KEY=sk-...
-```
+### 环境变量（`.env`，可选）
 
-其余可选变量见下表（默认值即推荐值）：
+`npm start` 会自动读取项目根目录的 `.env`；系统环境变量优先于 `.env`。模板见 `.env.example`。
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
-| `OPENAI_API_KEY` | 空 | 留空 → mock 模拟模式 |
-| `VOICE_PROVIDER` | `auto` | `auto` / `openai` / `mock`（强制模拟） |
-| `REALTIME_MODEL` | `gpt-realtime-2.1-mini` | 或 `gpt-realtime-2.1`（更强，约 3 倍价格） |
-| `TRANSCRIBE_MODEL` | `gpt-transcribe` | 输入转写模型；如账号不可用会自动降级（见排错） |
-| `TRANSCRIBE_LANGUAGES` | `en,es,zh` | 允许语种提示；设为空则不提示（自动识别） |
-| `COACH_MODEL` | `gpt-4o-mini` | 轮末文字教练层 |
-| `VOICE` | `marin` | 音色（marin / cedar 质量最佳；另有 alloy ash ballad coral echo sage shimmer verse） |
+| `OPENAI_API_KEY` | 无 | **必填**；留空则自动进入模拟模式（仅文字，无语音/纠错/评估） |
+| `VOICE_PROVIDER` | `auto` | `auto` 有 key 用 `openai`，否则 `mock`；可强制 `mock` 或 `openai` |
+| `REALTIME_MODEL` | `gpt-realtime-2.1-mini` | 实时语音模型；可换 `gpt-realtime-2.1`（更贵、更聪明） |
+| `TRANSCRIBE_MODEL` | `gpt-transcribe` | 用户语音转写模型（`gpt-live-transcribe` 更快但无 VAD；`gpt-realtime-whisper` 支持 delay） |
+| `TRANSCRIBE_LANGUAGES` | `en,es,zh` | 转写提示语言列表；留空则只用模型自动识别 |
+| `COACH_MODEL` | `gpt-4o-mini` | 文字教练模型（纠错 + 重述） |
+| `ASSESS_MODEL` | `gpt-5.4-mini` | 水平评估 / 定级模型（评估质量的关键） |
+| `EXTRACT_MODEL` | `gpt-5.4-mini` | 文档知识点抽取模型 |
+| `VOICE` | `marin` | 音色：`alloy ash ballad coral echo sage shimmer verse marin cedar`（推荐 `marin` / `cedar`） |
 | `VOICE_SPEED` | `1.0` | 0.25–1.5 |
-| `PORT` | `8787` | 只绑定 `127.0.0.1` |
-| `OPENAI_REALTIME_URL` | `wss://api.openai.com/v1/realtime` | 走代理/中转时修改 |
-| `OPENAI_BASE_URL` | `https://api.openai.com/v1` | 教练层 `/responses` 用 |
+| `PORT` | `8787` | 只监听 `127.0.0.1`（或 `::1`），不对外暴露 |
+| `OPENAI_BASE_URL` | `https://api.openai.com/v1` | 兼容代理地址（教练 / 评估 / 抽取走这里） |
+| `OPENAI_REALTIME_URL` | `wss://api.openai.com/v1/realtime` | 兼容代理地址（语音走这里） |
+| `LINGOPAL_DB` | `<项目>/data/app.db` | SQLite 数据库文件（测试用） |
+
+> **费用提醒**：实时语音按 token 计费（`gpt-realtime-2.1-mini` 约 $0.009/分钟音频往返，`gpt-realtime-2.1` 约 $0.03/分钟），另有转写约 $0.0045/分钟与教练/评估的小额费用。顶栏"今日"实时显示估算花费；在设置页可设**每日时长/预算**，到达后只提醒不强制中断。
 
 ---
 
 ## 2. 怎么用
 
-1. **设置页**：目标语言（英语 / 西班牙语）→ 变体（`es-ES` 默认，可切 `es-419` / `es-MX` / `en-US` / `en-GB`）→ 等级（A1–C2）
-   → 模式（`immersion` 沉浸 / `scaffold` 带中文提示）→ 场景（自由聊、咖啡点单、问路、购物、旅行、求职面试、看医生、酒店入住、闲聊）
-   → 音色 / 语速 / 单次时长（5–30 分钟）/ 每日预算（分钟 + 美元）。
-2. 点 **开始对话** → 浏览器请求麦克风权限 → AI 先说一段开场白。
-3. 直接说目标语言（英语或西班牙语）；页面显示实时字幕（你的话 + AI 的话）。
-4. **打断**：AI 说话时你直接开口，本地检测到人声会立刻发 `interrupt`（取消当前回复 + 截断已说话音）并让你先说。
-   也可以点麦克风按钮临时静音；不方便说话时用底部输入框**打字**（AI 会用语音回复你）。
-5. **每轮结束**：右侧（手机上在消息流末尾）出现一条反馈卡片：1–2 条纠错（原句 → 修正 + 中文解释 + 类型：语法/用词/语序/读音提示）、整句中文翻译、最多 3 个生词（自动进入生词本）、下一步小提示。
-   AI 的口头反馈遵循"自然重述（recast）"：先接话，再顺带示范正确说法，不打断对话节奏。
-6. 顶部：**历史**（查看过往会话、导出 JSON、清空记录）、**生词本**、**设置**。
-7. 时长到点会自动结束并保存；也可以随时点 **结束**。
+1. 点「设置」选择：
+   - **学习语言**：英语（English）或西班牙语（Español）
+   - **评价体系**：英语 → `IELTS` 或 `Cambridge`；西班牙语 → `DELE`
+   - **等级**：如 `IELTS 6.5`、`Cambridge B2`、`DELE A2`（点"定级自测"可让 AI 根据你的口头自我介绍推荐等级）
+   - 变体（en-US / en-GB、es-ES / es-419 / es-MX）、场景、模式（沉浸 / 脚手架）、单次时长、每日时长/预算
+   - 可选：从「学习文档」下拉选择已就绪的文档作为本次练习的知识点范围
+2. 点「开始练习」：允许麦克风后 AI 先开口打招呼，然后自由对话；**直接开口说话**即可，AI 检测到你说话会自动停止并回应。
+3. 每轮结束右侧出现「教练反馈」卡片（≤2 条纠错 + 中文翻译 + 新词 + 下一句提示）；口语里 AI 会把你的错误**自然重述**进它的回答，不打断你。
+4. 随时可打字：底部输入框输入英文/西班牙语后回车（作为"你的一句话"参与对话）。
+5. 点「结束」：显示本次**水平评估**（按所选体系的评分维度 + 是否达到所选等级 + 优势/下一步）与**文档知识点覆盖度**，并写入历史。
 
-> 模拟模式（无 Key）下麦克风不可用，请用输入框打字；教练层会返回占位卡片。
+### 评价体系与水平契约
+
+| 语言 | 体系 | 级别（共 19 个） | 评分维度（AI 评估依据） |
+|---|---|---|---|
+| 英语 | IELTS | 4.0 / 4.5 / 5.0 / 5.5 / 6.0 / 6.5 / 7.0 / 7.5 / 8.0 / 8.5 / 9.0 | 流利与连贯、词汇、语法多样与准确、发音（由转写推断，注明局限） |
+| 英语 | Cambridge | A2 Key / B1 Preliminary / B2 First / C1 Advanced / C2 Proficiency | 语法与词汇、语篇管理、发音、互动沟通 + 整体表现（0–5，3 分为本级通过） |
+| 西班牙语 | DELE | A1 / A2 / B1 / B2 / C1 / C2 | 连贯、流利、准确、范围（各 0–3，2 分为本级达标；整体 40% + 分析 60%） |
+
+**水平质量如何保证（五层）**：
+
+1. **水平契约注入系统提示**：每次会话把所选等级的官方"能做什么/不能做什么"（CEFR + 该体系该级别的任务复杂度、句法、词汇、语速、错误容忍度）写进实时模型指令，并明确"若学习者明显低于该级别，把语言收在本级边界内但保持自然；若高于则跟上其水平"。
+2. **轮末自查信号**：文字教练每轮返回 `level_signal`（on / above / below），低于本级时侧栏提示"下一轮可适当降低难度"。
+3. **会话结束正式评估**：用 `ASSESS_MODEL` 依据该体系官方评分维度对全部对话打分、给出 `estimated_level` 与是否通过所选等级（写入历史，可对比趋势）。
+4. **定级自测**：用目标语言说一段自我介绍，AI 按目标体系推荐等级（需真实 Key）。
+5. **质量评测脚本**：`npm run eval-levels` 用同一段考生答案分别按 3 个不同级别（IELTS 5.0/6.5/8.0、Cambridge B1/B2/C1、DELE A2/B2/C1）评估，校验"低水平答案不会在高级别通过、高水平答案不会在低级别被低估"，验证评分区分度（成本几分钱）。
+
+> 模型无法物理约束，以上是工程上能做的"硬约束 + 可审计"闭环：提示契约 → 逐轮信号 → 终局评分 → 定级 → 评测脚本。
+
+### 学习文档巩固
+
+- 支持上传 **`.txt` / `.md` / `.pdf` / `.docx`**（≤10MB，≤30 万字），后端抽取文本并切成片段，用 `EXTRACT_MODEL` 抽取**知识点**（vocabulary / grammar / phrase，含中文释义、例句、笔记；最多 400 条），抽取失败会重试，未配 Key 时文档标记为"抽取失败"并给出原因。
+- 会话开始时按优先级（未掌握 → 学习中 → 间隔复习到期）选出最多 8 条知识点（"知识点窗口"）注入实时模型指令；每轮教练返回 `kp_used` 后更新掌握度（**答对 2 次且跨 2 个会话**才算掌握，否则 1–2 天后复习），并自动刷新窗口（文档就绪前开始的会话会自动接入）。
+- 会话中侧栏显示文档覆盖度徽标（掌握 / 总数），结束时显示本次评估 + 覆盖度（已巩固 / 学习中 / 未涉及）。
 
 ---
 
 ## 3. 架构
 
 ```
-浏览器 (web/)                        本机 Node 服务 (server/, 仅 127.0.0.1:8787)                    OpenAI
-┌──────────────────────────┐        ┌───────────────────────────────────────────────┐      ┌────────────────────┐
-│ AudioWorklet 采集 24k PCM │  WS    │ hub.ts: 会话状态机 / 草稿(draft)归并 / 成本      │ WSS  │ Realtime API       │
-│ 排队播放 24k PCM          │◄──────►│   → adapters/openai.ts (session.update, 事件映射)│◄────►│ gpt-realtime-2.1-… │
-│ 原生 ES Modules UI        │ /ws/…  │   → adapters/mock.ts (无 Key 时的文字替身)        │      └────────────────────┘
-└──────────────────────────┘        │ coach.ts: /v1/responses (JSON Schema 反馈)       │─────► OpenAI /responses
-                                    │ db.ts: node:sqlite (data/app.db)                 │
-                                    └───────────────────────────────────────────────┘
+浏览器 (web/)                      本机后端 (server/, Node + TypeScript 直跑)
+┌───────────────────────┐        ┌──────────────────────────────────────────────┐
+│ index.html / styles.css│        │ index.ts  HTTP API + 静态文件 + WS 升级       │
+│ app.js  界面/状态机     │ HTTP   │ db.ts     SQLite（node:sqlite 内置）           │
+│ pcm-worklet.js 采 PCM  │──────▶│ hub.ts    每连接会话状态机：草稿/落库/教练/评估  │
+│ AudioContext 24k 播放  │  WS    │ adapters/ openai.ts（Realtime WS）| mock.ts    │
+└───────────────────────┘        │ coach.ts  文字教练 / 转写文本抽取              │
+                                 │ assess.ts 水平评估 / 定级（Responses API）     │
+                                 │ docs.ts   文档解析 / 切块 / 知识点抽取          │
+                                 │ prompt.ts 语言/体系/级别/场景目录 + 指令构建    │
+                                 │ config.ts 配置、价格表、费用估算               │
+                                 └───────────────────┬──────────────────────────┘
+                                                     │ WSS
+                                     OpenAI Realtime API（gpt-realtime-2.1-mini）
+                                     OpenAI Responses API（教练 / 评估 / 抽取）
 ```
 
-- **传输**：浏览器 ↔ 本机 = WebSocket（JSON 文本帧，音频是 base64 的 PCM16 24kHz 单声道，20ms 一包）；
-  本机 ↔ OpenAI = 服务端 WebSocket（`wss://api.openai.com/v1/realtime?model=…`，`Authorization: Bearer` 头）。
-  这样 API Key 不出本机，也不受浏览器 CORS 限制；也可改 `OPENAI_REALTIME_URL` 指向兼容中转。
-- **VAD / 轮次**：`session.update` 里 `turn_detection: { type: "semantic_vad", eagerness: "low", create_response: true, interrupt_response: true }`；
-  后端收到 `response.done` 且拿到该轮用户转写后，把 `用户` / `助手` 两行写入 SQLite，并异步调用教练层，把反馈作为 `coach` 消息推回。
-- **输入转写**：`audio.input.transcription = { model: "gpt-transcribe", languages: [...] }`，用 OpenAI 原生转写事件做用户字幕；
-  若该参数被账号/模型拒绝，会**自动降级重试**（先去掉 languages，再关闭转写），不阻塞语音对话。
-- **打断/截断**：收到本地或服务器 `speech_started` → 浏览器立刻停播当前回复；若正在播放 AI 音频，
-  发送 `{ type:"interrupt", itemId, audioEndMs }` → 后端 `response.cancel` +（有 itemId 时）`conversation.item.truncate`，
-  让模型上下文中只保留真正听到的部分。
-- **对话语言**：会话开始时通过 `session.update.instructions` 设定目标语言/变体/等级/场景/模式；`immersion` 全目标语（难句放慢+简单重述），`scaffold` 可在卡住时给一词中文提示。
-- **不保存原始音频**：音频只在内存中转发；数据库只存文本（会话、轮次、反馈、生词）。
-- **费用**：按 OpenAI 官方价目估算 —— Realtime 按 token 用量（`response.done.usage`）
-  + `gpt-transcribe` 按用户讲话音频时长（$0.0045/分钟）+ 教练层按文字 token。
-  右侧费用、顶部"今日"用量实时更新；超过每日预算会提示（不强制中断，可自行控制）。
+- **音频**：浏览器麦克风采集 24kHz 16-bit PCM 单声道 → base64 通过 WS 发后端 → 后端转发给 Realtime；模型输出 24kHz PCM → 前端用 `AudioBufferSourceNode` 排程无缝播放（客户端收到 `response.output_audio.delta` 即播，`response.output_audio_transcript.delta` 实时显示字幕）。
+- **本地打断**：前端按已播放时长估算 `audioEndMs`，检测到用户开口（RMS 阈值）立即停止播放并向 Realtime 发 `response.cancel` + `conversation.item.truncate`（`content_index:0`，`audio_end_ms` 为已播放毫秒数），后端把被打断的轮次标记为 `interrupted`。
+- **API Key 只在后端**：浏览器只连本机 WS/HTTP，不接触 Key；静态文件目录已做路径穿越防护；Host/Origin 校验防 DNS 重绑定。
+- **轮次落库**：Realtime 不提供历史 → 每轮结束后端用草稿对象组装 `{userText, assistantText}` 写入 SQLite；用户语音转写与 AI 输出转写均来自 Realtime 事件（服务端转写，前端只显示）。
 
-### 浏览器 ↔ 本机 WS 协议（`/ws/voice?sessionId=<id>`）
+### WebSocket 协议（`/ws/voice?sessionId=<id>`）
 
-客户端 → 服务端：`start` | `audio {b64}` | `user_text {text}` | `interrupt {itemId?, audioEndMs?}` | `stop` | `ping`
+**客户端 → 服务端**（JSON）：
 
-服务端 → 客户端：`ready {mock,model,voice,sessionId,targetLang,variant,level,scenario,mode,sessionLimitSec}` · `notice` · `error` · `speech_started` · `speech_stopped` ·
-`user_transcript_delta {itemId,delta}` · `user_transcript {itemId,text}` · `transcript_failed` ·
-`response_started {responseId}` · `audio.delta {responseId,itemId,b64}` · `assistant_transcript_delta` · `assistant_transcript_done` ·
-`response_done {status}` · `turn_saved {userTurnId,assistantTurnId,userText,assistantText,interrupted}` ·
-`coach {turnId,data}` · `coach_error {turnId,message}` · `usage {costUsd,todayMinutes,todayCostUsd,dailyBudgetUsd,dailyMinutes,budgetExceeded}` ·
-`time_up` · `upstream_closed {code,reason}` · `pong`
+| type | 字段 | 说明 |
+|---|---|---|
+| `start` | — | 开始会话（建立上游、下发 greeting） |
+| `audio` | `b64` | 追加用户麦克风 PCM（24kHz 16-bit 单声道 base64） |
+| `user_text` | `text` | 文字模式发送用户的一句话 |
+| `interrupt` | `itemId`, `audioEndMs` | 打断当前 AI 回复 |
+| `stop` | — | 主动结束（触发评估与结算） |
+| `ping` | — | 心跳 → `pong` |
 
-衡量"这一轮"的归并规则在 `server/hub.ts` 的 `Draft` 中：用户轮（语音 item 或打字）与其后的助手回复配成一对；
-服务器返回非 `completed`（被打断）时仍保存文本并标注 `interrupted`。
+**服务端 → 客户端**：
 
-### HTTP API
+| type | 关键字段 | 说明 |
+|---|---|---|
+| `notice` | `message` | 提示（如模拟模式说明） |
+| `ready` | `mock, model, voice, sessionId, targetLang, variant, level, evalSystem, scenario, mode, sessionLimitSec, docId, focus, docCoverage` | 会话就绪 |
+| `response_started` | `responseId` | AI 开始回复 |
+| `assistant_transcript_delta` / `assistant_transcript_done` | `text` / `responseId, itemId, text` | AI 字幕增量 / 定稿 |
+| `audio_delta` | `b64` | AI 音频（24kHz PCM16 单声道） |
+| `user_transcript_delta` / `user_transcript` / `transcript_failed` | `text` / `itemId, text` / `itemId` | 用户语音转写 |
+| `user_text_ack` | `text` | 文字消息已收到 |
+| `speech_started` / `speech_stopped` | `itemId` | 服务端 VAD 事件 |
+| `turn_saved` | `turnId, userTurnId, assistantTurnId, userText, assistantText, interrupted` | 一轮已落库 |
+| `coach` / `coach_error` | `turnId, data` / `turnId, message` | 教练反馈（含 `level_signal`, `kp_used`）/ 失败 |
+| `focus` | `kps[]` | 知识点窗口刷新 |
+| `doc_progress` | `doc` | 文档抽取进度 |
+| `usage` | `costUsd, todayMinutes, todayCostUsd, dailyBudgetUsd, dailyMinutes, budgetExceeded` | 用量与预算 |
+| `time_up` | — | 到达单次时长（随后自动结束并评估） |
+| `assessment` | `data, system, level, doc_coverage` | 水平评估结果 |
+| `assessment_skipped` / `assessment_error` | `reason` / `message` | 评估跳过（模拟模式等）/ 失败 |
+| `session_ended` | `reason, doc_coverage` | 会话结束（随后服务端关闭连接） |
+| `upstream_closed` / `error` | `message` / `message, code` | 上游断开 / 错误 |
 
-`GET /api/health` · `GET /api/meta` · `GET|PUT /api/settings` · `POST /api/sessions` · `GET /api/sessions` ·
-`GET /api/sessions/:id` · `POST /api/sessions/:id/end` · `GET /api/vocab` · `GET /api/export`（下载 JSON） ·
-`POST /api/data/clear {scope:"all"|"sessions"}`
+### HTTP API（仅 127.0.0.1）
 
-仅接受 `Host` / `Origin` 为 `127.0.0.1` 或 `localhost`；无鉴权（单机本地工具）。
+| 方法 & 路径 | 说明 |
+|---|---|
+| `GET /api/health` | `{ok, version, provider}` |
+| `GET /api/meta` | 前端启动数据：版本、引擎、模型、音色、语言/变体、体系与等级（含官方描述与维度）、场景、设置、今日用量、文档列表、已抽取知识点 |
+| `GET /api/settings` · `PUT /api/settings` | 读取 / 校验并保存设置（评价体系感知的等级校验与映射） |
+| `POST /api/sessions` | 保存设置并创建会话（body: settings 字段 + `voice`；若 `docId` 就绪则绑定）→ `{session, provider, mock}` |
+| `GET /api/sessions?limit=` | 历史列表（含轮数、平均分、评估概要） |
+| `GET /api/sessions/:id` | 会话详情（扁平 SessionRow + `turns[]`（含 coach）+ `assessment` + `doc_coverage`） |
+| `GET /api/docs` | 文档列表（含覆盖度、抽取进度） |
+| `POST /api/docs?name=&title=` | 上传原始字节（body 为文件内容，`Content-Type` 任意）→ `{doc, chunk_count}`；文本立即抽取，PDF/DOCX 后台抽取 |
+| `GET /api/docs/:id` | 文档详情（含 `coverage`, `chunk_count`, `kps`） |
+| `DELETE /api/docs/:id` | 删除文档及其知识点 |
+| `POST /api/docs/:id/retry` | 重试抽取 |
+| `POST /api/placement` | 定级自测（body: `{targetLang, evalSystem, text}`；需真实 Key）→ `{placement, costUsd}` |
+| `GET /api/vocab` | 词汇本 |
+| `GET /api/export` | 导出全部数据 JSON（含 `exported_at, settings, sessions, turns, coaches, vocab, docs, kp, assessments, placements`） |
+| `POST /api/data/clear` | `{scope:"sessions"}` 清会话与评估（保留词汇/文档）；`{scope:"all"}` 清空全部（含文档与知识点） |
+| `GET /ws/voice?sessionId=` | WebSocket 升级（`Sec-WebSocket-Protocol: lingopal` 可选） |
 
-### 数据（`data/app.db`，可用 `LINGOPAL_DB` 指定路径）
+### 数据表（SQLite，`data/app.db`）
 
-`sessions`（含 `cost_usd`、`provider`、`model`、`voice`、`status`）· `turns`（`role`、`text`、`interrupted`、`audio_ms`）·
-`coaches`（每条用户轮的反馈 JSON）· `vocab`（生词本，去重）· `settings`（界面设置持久化）。
+- `settings(key, value_json)` · `sessions(id, started_at, ended_at, target_lang, variant, level, eval_system, scenario, mode, voice, model, provider, doc_id, status, cost_usd, duration_ms)` · `turns(id, session_id, idx, role, text, interrupted, audio_ms, created_at)` · `coaches(id, session_id, turn_id, corrections_json, translation_zh, new_vocab_json, next_hint_zh, level_signal, kp_used_json, created_at)` · `vocab(term, lang, meaning_zh, example, first_seen, count)`
+- `docs(id, title, kind, filename, char_count, status, error, chunk_count, created_at, extracted_at)` · `doc_chunks(id, doc_id, idx, text)` · `kp(id, doc_id, term, kind, meaning_zh, example, note, created_at)` · `kp_state(kp_id, status, productions, correct, sessions_seen, last_seen, next_review)` · `assessments(id, session_id, system, level_code, payload_json, cost_usd, created_at)` · `placements(id, target_lang, system, transcript, payload_json, cost_usd, created_at)`
+- 旧库自动迁移（`ALTER TABLE ... ADD COLUMN`）。
 
 ---
 
-## 4. 费用估算（2026-12 OpenAI 标准价，USD）
+## 4. 费用估算（2026 年价格，按分钟/次估算）
 
-| 项目 | 单价 |
-|---|---|
-| `gpt-realtime-2.1-mini` 音频输入 / 输出 | $10 / $20 每 100 万 token（约 $0.015–0.03/分钟语音） |
-| `gpt-realtime-2.1` 音频输入 / 输出 | $32 / $64 每 100 万 token |
-| `gpt-transcribe` | $0.0045 / 分钟音频 |
-| `gpt-4o-mini` 教练层 | $0.15 / $0.60 每 100 万 token（每轮 ≈ $0.0002） |
+| 项目 | 模型 | 单价 | 说明 |
+|---|---|---|---|
+| 实时语音 | `gpt-realtime-2.1-mini` | 音频输入 $10/1M，输出 $20/1M | 约 $0.009/分钟（输入约 30 tok/s、输出约 25 tok/s 粗估，实际按 token） |
+| 实时语音 | `gpt-realtime-2.1` | 音频输入 $32/1M，输出 $64/1M | 约 $0.03/分钟；缓存输入 $0.40/1M |
+| 转写 | `gpt-transcribe` | $0.0045/分钟 | 按用户说话时长计 |
+| 教练（每轮） | `gpt-4o-mini` | $0.15/$0.60 每 1M | 约 $0.0005/轮 |
+| 评估（每次会话结束） | `gpt-5.4-mini` | $0.75/$4.50 每 1M | 约 $0.002–0.005/次 |
+| 文档抽取（每份） | `gpt-5.4-mini` | 同上 | 约 $0.005–0.03/份（视字数） |
 
-大致体感：用 mini 每天说 30 分钟 ≈ **$0.6–1.2**（对话 + 转写 + 教练层）。价格若有调整改 `server/config.ts` 顶部价目表即可。
-模拟模式（mock）**零费用**。
+> 顶栏"今日"按 `usage` 事件累计（Realtime 的 `input_token_details.audio_tokens/cached_tokens_details.audio_tokens/text_tokens` 与 `output_token_details`），**估算值**，最终以 OpenAI 账单为准。15 分钟语音对话 ≈ $0.20（mini 实时 + 转写 + 教练 + 评估）。
 
 ---
 
 ## 5. 测试
 
 ```powershell
-npm test
+npm test               # 单元 + 数据库 + 文档 + 端到端（mock 模式，不花 API 费用，约 5 秒）
+npm run eval-levels    # 真实 API 的评估质量自检（需 Key，约几分钱；验证不同级别区分度）
 ```
 
-共 14 个用例（node:test，无额外依赖）：
-
-- `tests/unit.test.js`：提示词（语言/变体/等级/场景/模式）、价目与成本估算（含 `cached_tokens_details.audio_tokens`）、provider 解析、设置校验（语言切换时变体回退/未知场景拒绝）、教练 JSON 解析（截断到 ≤2 纠错 / ≤3 生词、容错 markdown 围栏）。
-- `tests/db.test.js`：设置校验与持久化、会话/轮次/反馈/生词全生命周期、导出、清空（保留生词）。
-- `tests/e2e.test.js`：以 mock 引擎真实启动服务（临时端口 + 临时 SQLite），走 HTTP 会话创建 → WS `start` → 开场白 → 打字发一轮 → `turn_saved` + `coach` → `stop` → 复查会话详情与导出。
-
-真实引擎（OpenAI）因消耗额度未纳入自动测试；可用 `VOICE_PROVIDER=openai OPENAI_API_KEY=sk-… npm start` 手工验证，启动后会先输出一条 `notice`/`error` 说明连接状态。
+- `tests/unit.test.js`（10 个用例）：提示构建（含水平契约、西语变体、脚手架模式）、目录完整性、费用估算（含缓存音频 token）、provider 解析、教练价格、教练报告解析、设置校验等。
+- `tests/db.test.js`（4 个用例）：设置校验与跨体系等级映射、文档/知识点/掌握度规则/覆盖度、会话/评估/定级/导出/清空、等级归一化。
+- `tests/docs.test.js`（6 个用例）：等级归一化、评价体系元数据（含 IELTS 各级别通过线）、指令含水平契约与知识点、教练载荷与解析、评估解析与模拟评估（三体系）、文档类型识别/docx 解析/切块/知识点抽取解析与合并。
+- `tests/e2e.test.js`（1 个用例）：起真实 HTTP 服务（mock 引擎）跑完设置 → 上传文档 → 建会话 → WS 对话（问候、两轮文字对话、教练、ping）→ 结束（评估 + session_ended + 连接关闭）→ 详情/列表/导出 → 定级 400 → 清空。
 
 ---
 
-## 6. 与最初 `PROPOSAL.md` 的差异（已与使用者确认）
+## 6. 与 PROPOSAL 的差异
 
-| 项 | 最初提案 | 现在 |
-|---|---|---|
-| 引擎 | 对比 OpenAI / 豆包 / 通义 后可插拔 | **只用 OpenAI**（用户 2026-12-24 决策；`VoiceAdapter` 接口保留，仍可扩展） |
-| 形态 | 桌面端壳 / Electron 候选 | **本机浏览器 Web**（用户决策；零构建原生前端，避免打包链） |
-| 实时对话实现 | 尚未定 | **Realtime GA 服务端 WebSocket** + 客户端 AudioWorklet PCM 24k（不用 WebRTC，少一层推流复杂度） |
-| 教练层 | 轮末异步文字模型 | 同提案：`gpt-4o-mini`（`/v1/responses` + `json_schema` 严格模式） |
-| 反馈展示 | 侧栏 ≤2 条 + 口头 recast | 一致（右侧卡片；移动端折到消息流内） |
-| 语料库 / 等级体系 | 用户要求"可后天输入语料库" | 等级 A1–C2 + 10 个场景 + 变体现已内置；**自定义语料库导入**留作后续（`prompt.ts` 结构已支持） |
+| 方案 | 实现情况 |
+|---|---|
+| 实时语音引擎（OpenAI Realtime） | 已实现（`gpt-realtime-2.1-mini`，可切 `gpt-realtime-2.1`）；未实现 Gemini/Qwen/豆包/本地模型（`VoiceAdapter` 接口已预留） |
+| 文字教练层（轮末 ≤2 条纠错 + 口头 recast） | 已实现；`level_signal` / `kp_used` 扩展已实现 |
+| 评价体系 + 水平契约 + 评估 + 定级 + 评测脚本 | 已实现（IELTS / Cambridge / DELE） |
+| 文档上传与知识点巩固 | 已实现（txt/md/pdf/docx，≤10MB；知识点窗口 + 掌握度 + 覆盖度） |
+| 前端 | 零构建原生 HTML/CSS/ES Modules（方案曾写 Vite+React，为降低本地运行门槛改为零构建） |
+| 多用户 / 登录 / 云同步 | 未实现（本地方案，单用户） |
+| 自定义语料库（自由文本粘贴） | 已由文档上传覆盖（纯文本文件即可） |
+| SQLite / 导出 JSON / 每日预算 | 已实现（`node:sqlite` 内置，无需原生依赖） |
+
+---
 
 ## 7. 故障排查
 
-- **页面能开但对话连不上 / "上游连接"**：看终端日志；检查 `.env` 的 `OPENAI_API_KEY`（401）与网络；`OPENAI_REALTIME_URL` 默认 `wss://api.openai.com/v1/realtime`。
-- **提示"模型不可用"**：你的账号可能没有 `gpt-realtime-2.1-mini` 权限 → 把 `REALTIME_MODEL` 换成 `gpt-realtime-2.1` 或 `gpt-realtime-mini` 重试。
-- **没有字幕**：`gpt-transcribe` 不可用时会自动降级（通知栏会说明）；语音对话仍可用。可把 `TRANSCRIBE_MODEL` 换成 `gpt-4o-mini-transcribe` 尝试。
-- **麦克风没反应**：必须用 `http://127.0.0.1:8787` 或 `localhost` 打开（不要用局域网 IP），并允许浏览器麦克风权限；耳机可避免回声。
-- **AI 自说自话/被打断**：戴耳机或用页面上的静音按钮；本地打断阈值 0.055 RMS 连续 180ms。
+| 现象 | 处理 |
+|---|---|
+| 顶部提示"模拟模式" | `.env` 未填 `OPENAI_API_KEY` 或填错；填好后重启服务 |
+| 麦克风无反应 / 页面提示无法访问麦克风 | 浏览器地址需为 `http://127.0.0.1:8787`（不要用 `file://` 或局域网 IP）；检查 Windows 麦克风权限；用 Chrome/Edge 打开 |
+| 页面显示"未收到语音，请检查麦克风" | 检查系统默认输入设备；浏览器控制台是否有 AudioWorklet 报错（需 Chrome 66+） |
+| 服务启动报 `EADDRINUSE` | 端口被占用：`netstat -ano | findstr 8787` 找 PID 后 `taskkill /F /PID <pid>`，或改 `.env` 的 `PORT` |
+| 对话没声音 | 先点一下页面任意位置（浏览器自动播放策略）；检查输出音量与系统输出设备 |
+| 回答太长/不等你说完就抢话 | 已用 `semantic_vad` + `eagerness: low`；可调 `OPENAI_REALTIME_URL` 走其他兼容端点 |
+| 文档抽取失败 | 详情里看 `error`（如"未配置 OPENAI_API_KEY"）；修复后点"重试"；PDF 为扫描件无法提取文字 |
+| 评估/定级失败 | 看服务器窗口日志与界面提示（如模型无权访问 `ASSESS_MODEL`，可改成 `gpt-4o-mini` 或 `gpt-5.4-mini`） |
+| 控制台报 `response_cancel_not_active` 等 | 上游可忽略事件，后端已过滤，不影响使用 |
+| 想重置数据 | 删除 `data/app.db`（或设置页"清空会话/全部数据"） |
+| 想确认服务在跑 | 浏览器访问 `http://127.0.0.1:8787/api/health` 应返回 `{"ok":true,...}` |
+
+---
 
 ## 8. 目录结构
 
 ```
-D:\_APP\_program-LingoPal
-├─ package.json / .env.example / README.md / PROPOSAL.md
+D:\_APP\_program-LingoPal\
 ├─ server/
-│  ├─ index.ts          HTTP 静态服务 + API + WS 升级
-│  ├─ hub.ts            会话状态机、Draft 归并、成本、转写与教练触发
-│  ├─ config.ts         .env 加载、provider 解析、价目与成本估算
-│  ├─ db.ts             node:sqlite：settings/sessions/turns/coaches/vocab
-│  ├─ prompt.ts         提示词（变体、等级、场景、模式）、开场指令、教练 Schema
-│  ├─ coach.ts          轮末教练层（/v1/responses）
-│  └─ adapters/{types,openai,mock}.ts
+│  ├─ index.ts         HTTP 服务、静态文件、API 路由、WS 升级
+│  ├─ hub.ts           单会话状态机（草稿、落库、教练、评估、知识点窗口）
+│  ├─ adapters/
+│  │  ├─ types.ts      VoiceAdapter / AdapterEvent 类型
+│  │  ├─ openai.ts     OpenAI Realtime（WebSocket）适配器
+│  │  └─ mock.ts       离线模拟适配器（无 Key 演示）
+│  ├─ prompt.ts        语言/体系/等级/场景目录、指令构建、JSON Schema
+│  ├─ coach.ts         文字教练（Responses API，json_schema 输出）与报告解析
+│  ├─ assess.ts        水平评估 / 定级（Responses API）
+│  ├─ docs.ts          文档解析（txt/md/pdf/docx）、切块、知识点抽取
+│  ├─ db.ts            SQLite 封装与迁移
+│  └─ config.ts        .env 读取、配置、价格表、费用估算
 ├─ web/
-│  ├─ index.html / styles.css / app.js / pcm-worklet.js
-├─ tests/
-│  └─ unit.test.js / db.test.js / e2e.test.js
-└─ data/app.db          （运行时生成，已 gitignore）
+│  ├─ index.html       单页结构
+│  ├─ styles.css       样式
+│  ├─ pcm-worklet.js   麦克风 PCM 采集 AudioWorklet
+│  └─ app.js           界面逻辑、WS 协议、播放与打断
+├─ scripts/
+│  └─ eval-levels.mjs  评估质量自检（真实 API）
+├─ tests/              unit / db / docs / e2e（node:test）
+├─ data/               SQLite 数据库（自动创建，已 gitignore）
+├─ .env.example        环境变量模板
+├─ PROPOSAL.md         基础方案评审稿（v0.2）
+├─ PROPOSAL-v0.3.md    评价体系与文档巩固方案评审稿（v0.4）
+└─ README.md
 ```
+
+---
 
 ## 9. 后续可选
 
-- 自定义语料库/主题导入（粘贴对话示例或场景描述，写入 `scenario` 指令）与自定义等级权重
-- 会话小结（每次结束生成一段中文复盘 + 常见错误清单）
-- 更细的成本开关（如关闭教练层 / 关闭转写 / 只用文字）
-- 多引擎适配（豆包 / 通义 的 realtime 适配器，接口已备好 `VoiceAdapter`）
-- 打包为单文件启动器（双击启动并自动打开浏览器）
+- 接入其他实时语音引擎（Gemini Live / Qwen-Omni / 豆包 / 本地 Whisper+LLM）：实现 `VoiceAdapter` 即可。
+- 长期学习报告（周/月趋势、知识点复习提醒）、更多评价体系、口音/发音专项评分（需额外 ASR 音素级能力）。
+- 导出 Anki 词卡、文档上传后自动生成练习题、多设备同步。

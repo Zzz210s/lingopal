@@ -62,7 +62,573 @@ export const SCENARIOS: ScenarioInfo[] = [
   { id: "smalltalk", labelZh: "闲聊寒暄", hintEn: "Small talk: weather, weekend, hobbies, movies, food.", openerZh: "聊聊天气、周末、爱好和美食。" },
 ];
 
+/** Legacy CEFR list (kept for compatibility; levels are now exam-system codes). */
 export const LEVELS = ["A1", "A2", "B1", "B2", "C1", "C2"];
+
+export type EvalSystem = "ielts" | "cambridge" | "dele";
+export type Cefr = "A1" | "A2" | "B1" | "B2" | "C1" | "C2";
+
+export interface RubricCriterion {
+  key: string;
+  labelZh: string;
+  descriptorZh: string;
+}
+
+export interface TutorContract {
+  sentenceWords: [number, number];
+  grammarCeiling: string[];
+  grammarTargets: string[];
+  vocabBand: string;
+  pace: string;
+  questionStyle: string;
+  idiomUse: string;
+}
+
+export interface LevelProfile {
+  code: string;
+  system: EvalSystem;
+  cefr: Cefr;
+  label: string;
+  labelZh: string;
+  targetZh: string;
+  contract: TutorContract;
+  rubric: RubricCriterion[];
+  /** pass when the mean of scored criteria >= threshold (pronunciation excluded while null) */
+  passRule: { threshold: number; scaleMax: number; step: number };
+  nextUp: string;
+}
+
+export interface EvalSystemInfo {
+  id: EvalSystem;
+  lang: "en" | "es";
+  name: string;
+  nameZh: string;
+  scaleMax: number;
+  scaleStep: number;
+  passThreshold: number;
+  noteZh: string;
+  criteria: { key: string; labelZh: string }[];
+  levels: string[];
+}
+
+/* ------------------------------------------------------------------ */
+/* Rubric descriptors (official speaking criteria, summarised in zh)    */
+/* ------------------------------------------------------------------ */
+
+function ieltsRubric(band: number): RubricCriterion[] {
+  const fc =
+    band < 5.5
+      ? "能基本连贯地表达简单内容，但需要较多停顿和重复，连接词有限。"
+      : band < 6.5
+        ? "能连贯表达，有少量重复和犹豫，能用基本连接词组织内容。"
+        : band < 7.5
+          ? "表达流利连贯，偶尔犹豫，能使用多种连接词和话语标记。"
+          : "表达非常流利，几乎不费力，能自然使用话语标记与逻辑连接。";
+  const lr =
+    band < 5.5
+      ? "词汇量有限，能谈论熟悉话题，用词常有重复。"
+      : band < 6.5
+        ? "词汇足以讨论熟悉与不熟悉话题，能用简单同义改写，偶有用词不当。"
+        : band < 7.5
+          ? "词汇较丰富，能灵活使用部分习语和搭配，偶有选词错误。"
+          : "词汇丰富，能精确使用习语、搭配和语域变化。";
+  const gra =
+    band < 5.5
+      ? "能正确使用基本句型，复杂结构很少，错误较多但不影响理解。"
+      : band < 6.5
+        ? "混合使用简单与复杂结构，复杂结构有错误但不影响理解。"
+        : band < 7.5
+          ? "能灵活使用多种复杂结构，多数句子准确，偶有错误。"
+          : "能自然灵活使用复杂结构，绝大多数句子准确。";
+  return [
+    { key: "fluency_coherence", labelZh: "流利与连贯", descriptorZh: fc },
+    { key: "lexical_resource", labelZh: "词汇资源", descriptorZh: lr },
+    { key: "grammatical_range_accuracy", labelZh: "语法多样性与准确性", descriptorZh: gra },
+    { key: "pronunciation", labelZh: "发音", descriptorZh: "文本评估无法独立评分（以会话内重述提示为准）。" },
+  ];
+}
+
+const CAMBRIDGE_DESC: Record<Cefr, Record<string, string>> = {
+  A1: {
+    grammar_vocab: "能使用少量基础词汇与最简单的句型。",
+    discourse_management: "能用单词或短句回应。",
+    interactive_communication: "能进行非常简单的问答。",
+  },
+  A2: {
+    grammar_vocab: "掌握基础词汇与简单句型，错误较多但不影响理解。",
+    discourse_management: "能用简单连接词串联短句。",
+    interactive_communication: "能进行简单的问答与回应。",
+  },
+  B1: {
+    grammar_vocab: "能使用日常词汇与基本时态，偶有错误。",
+    discourse_management: "能有逻辑地组织内容，使用基本连接词。",
+    interactive_communication: "能主动发起并维持对话，回应较自然。",
+  },
+  B2: {
+    grammar_vocab: "词汇与语法范围较广，能使用复杂结构，错误不影响交流。",
+    discourse_management: "能连贯组织较长内容，使用多种连接手段。",
+    interactive_communication: "能积极互动，自然接话、提问与回应。",
+  },
+  C1: {
+    grammar_vocab: "词汇与语法丰富灵活，准确度高。",
+    discourse_management: "话语组织清晰流畅，逻辑与衔接自然。",
+    interactive_communication: "能自如互动，灵活控制话轮与话题。",
+  },
+  C2: {
+    grammar_vocab: "词汇与语法精确灵活，接近母语者。",
+    discourse_management: "话语结构灵活自然，衔接无痕。",
+    interactive_communication: "互动近乎母语者，能自如应对各种话轮。",
+  },
+};
+
+function cambridgeRubric(cefr: Cefr): RubricCriterion[] {
+  const d = CAMBRIDGE_DESC[cefr] || CAMBRIDGE_DESC.B1;
+  return [
+    { key: "grammar_vocab", labelZh: "语法与词汇", descriptorZh: d.grammar_vocab },
+    { key: "discourse_management", labelZh: "话语组织", descriptorZh: d.discourse_management },
+    { key: "pronunciation", labelZh: "发音", descriptorZh: "文本评估无法独立评分（以会话内重述提示为准）。" },
+    { key: "interactive_communication", labelZh: "互动交流", descriptorZh: d.interactive_communication },
+  ];
+}
+
+const DELE_DESC: Record<Cefr, Record<string, string>> = {
+  A1: {
+    coherencia: "能用简单词句表达基本意思。",
+    fluidez: "能说短句，停顿较多。",
+    correccion: "能使用极基础结构，错误较多。",
+    alcance: "词汇量很小，仅限生存表达。",
+  },
+  A2: {
+    coherencia: "能用简单连接词组织短句。",
+    fluidez: "能以较慢速度进行简短交流。",
+    correccion: "能正确使用基本结构，错误常见但不影响理解。",
+    alcance: "能谈论日常熟悉话题，词汇有限。",
+  },
+  B1: {
+    coherencia: "能连贯表达，使用常见连接词。",
+    fluidez: "能较流畅地完成熟悉话题的交流。",
+    correccion: "能使用常见时态，错误明显但不妨碍交流。",
+    alcance: "能应对日常与部分工作话题，词汇量约 1500–2500。",
+  },
+  B2: {
+    coherencia: "能清晰连贯地组织内容，使用多种连接手段。",
+    fluidez: "能较自然流畅地表达，偶尔停顿。",
+    correccion: "语法掌握较好，错误较少且不影响交流。",
+    alcance: "能谈论广泛话题，词汇较丰富。",
+  },
+  C1: {
+    coherencia: "话语连贯流畅，结构清晰。",
+    fluidez: "表达流利，停顿自然。",
+    correccion: "语法准确度高，偶有口误。",
+    alcance: "词汇丰富，能灵活表达细微含义。",
+  },
+  C2: {
+    coherencia: "话语组织自然精确，逻辑严密。",
+    fluidez: "表达自如流畅，接近母语者。",
+    correccion: "语法高度准确，错误极少。",
+    alcance: "词汇与表达极其丰富，接近母语者。",
+  },
+};
+
+function deleRubric(cefr: Cefr): RubricCriterion[] {
+  const d = DELE_DESC[cefr] || DELE_DESC.B1;
+  return [
+    { key: "coherencia", labelZh: "连贯", descriptorZh: d.coherencia },
+    { key: "fluidez", labelZh: "流利", descriptorZh: d.fluidez },
+    { key: "correccion", labelZh: "正确性", descriptorZh: d.correccion },
+    { key: "alcance", labelZh: "语言广度", descriptorZh: d.alcance },
+  ];
+}
+
+/* ------------------------------------------------------------------ */
+/* System catalogue + level profiles                                   */
+/* ------------------------------------------------------------------ */
+
+export const EVAL_SYSTEMS: Record<EvalSystem, EvalSystemInfo> = {
+  ielts: {
+    id: "ielts",
+    lang: "en",
+    name: "IELTS",
+    nameZh: "雅思口语",
+    scaleMax: 9,
+    scaleStep: 0.5,
+    passThreshold: 6.5,
+    noteZh: "按雅思口语四项官方标准（流利与连贯 / 词汇资源 / 语法多样性与准确性 / 发音）模拟评分，各 1–9 分、0.5 步长；总分为四项均值（发音未独立评分时取其余三项均值）。",
+    criteria: [
+      { key: "fluency_coherence", labelZh: "流利与连贯" },
+      { key: "lexical_resource", labelZh: "词汇资源" },
+      { key: "grammatical_range_accuracy", labelZh: "语法多样性与准确性" },
+      { key: "pronunciation", labelZh: "发音" },
+    ],
+    levels: ["ielts-4.5", "ielts-5.0", "ielts-5.5", "ielts-6.0", "ielts-6.5", "ielts-7.0", "ielts-7.5", "ielts-8.0"],
+  },
+  cambridge: {
+    id: "cambridge",
+    lang: "en",
+    name: "Cambridge",
+    nameZh: "剑桥英语",
+    scaleMax: 5,
+    scaleStep: 0.5,
+    passThreshold: 3,
+    noteZh: "按剑桥口语四项标准（语法与词汇 / 话语组织 / 发音 / 互动交流）模拟评分，各 0–5 档，3 档 = 达到该级别；总分为各项均值。",
+    criteria: [
+      { key: "grammar_vocab", labelZh: "语法与词汇" },
+      { key: "discourse_management", labelZh: "话语组织" },
+      { key: "pronunciation", labelZh: "发音" },
+      { key: "interactive_communication", labelZh: "互动交流" },
+    ],
+    levels: ["cambridge-a2", "cambridge-b1", "cambridge-b2", "cambridge-c1", "cambridge-c2"],
+  },
+  dele: {
+    id: "dele",
+    lang: "es",
+    name: "DELE",
+    nameZh: "西班牙语 DELE",
+    scaleMax: 3,
+    scaleStep: 0.25,
+    passThreshold: 2,
+    noteZh: "按 DELE 口语分析量表四项（连贯 / 流利 / 正确性 / 语言广度）模拟评分，各 0–3 分，2 分 = 达到该级别；总分为四项均值（近似官方分析量表 60% 部分）。",
+    criteria: [
+      { key: "coherencia", labelZh: "连贯" },
+      { key: "fluidez", labelZh: "流利" },
+      { key: "correccion", labelZh: "正确性" },
+      { key: "alcance", labelZh: "语言广度" },
+    ],
+    levels: ["dele-a1", "dele-a2", "dele-b1", "dele-b2", "dele-c1", "dele-c2"],
+  },
+};
+
+export function systemsForLang(lang: "en" | "es"): EvalSystem[] {
+  return lang === "es" ? ["dele"] : ["ielts", "cambridge"];
+}
+
+export function levelsForLang(lang: "en" | "es"): string[] {
+  return systemsForLang(lang).flatMap((s) => EVAL_SYSTEMS[s].levels);
+}
+
+interface ProfileSeed {
+  code: string;
+  system: EvalSystem;
+  cefr: Cefr;
+  label: string;
+  labelZh: string;
+  targetZh: string;
+  contract: TutorContract;
+  nextUp: string;
+}
+
+const S = (min: number, max: number): [number, number] => [min, max];
+
+const SEEDS: ProfileSeed[] = [
+  /* ---------------- IELTS ---------------- */
+  {
+    code: "ielts-4.5", system: "ielts", cefr: "B1", label: "IELTS 4.5", labelZh: "IELTS 4.5（B1）",
+    targetZh: "能用简单句谈论熟悉话题，基本维持对话。",
+    contract: {
+      sentenceWords: S(5, 10),
+      grammarCeiling: ["present simple", "past simple (regular + common irregular)", "be going to / will", "can / like + verb-ing"],
+      grammarTargets: ["present simple", "past simple", "basic wh- questions"],
+      vocabBand: "top 800 everyday words", pace: "slow, clear, short pauses",
+      questionStyle: "yes/no questions and simple wh- questions", idiomUse: "none",
+    },
+    nextUp: "ielts-5.0",
+  },
+  {
+    code: "ielts-5.0", system: "ielts", cefr: "B1", label: "IELTS 5.0", labelZh: "IELTS 5.0（B1）",
+    targetZh: "能连贯地谈论熟悉话题，使用基本时态，偶有停顿。",
+    contract: {
+      sentenceWords: S(5, 11),
+      grammarCeiling: ["present simple / continuous", "past simple", "present perfect (basic)", "will / going to", "first conditional"],
+      grammarTargets: ["past simple", "present perfect", "because / so"],
+      vocabBand: "top 1000 everyday words", pace: "slow to calm, clear pauses",
+      questionStyle: "simple wh- questions about daily life", idiomUse: "none",
+    },
+    nextUp: "ielts-5.5",
+  },
+  {
+    code: "ielts-5.5", system: "ielts", cefr: "B2", label: "IELTS 5.5", labelZh: "IELTS 5.5（B2−）",
+    targetZh: "能较连贯地表达观点，使用一些复杂句，词汇基本够用。",
+    contract: {
+      sentenceWords: S(6, 14),
+      grammarCeiling: ["past continuous", "present perfect continuous (basic)", "first & second conditional", "basic passive", "simple relative clauses"],
+      grammarTargets: ["present perfect", "second conditional", "relative clauses (who/which/that)"],
+      vocabBand: "top 1500–2000 words incl. everyday topics", pace: "calm, natural rhythm",
+      questionStyle: "open questions about experiences and opinions", idiomUse: "very common phrases only (a lot of, look forward to)",
+    },
+    nextUp: "ielts-6.0",
+  },
+  {
+    code: "ielts-6.0", system: "ielts", cefr: "B2", label: "IELTS 6.0", labelZh: "IELTS 6.0（B2）",
+    targetZh: "能连贯地讨论熟悉与不熟悉话题，使用多种结构但偶有错误。",
+    contract: {
+      sentenceWords: S(7, 15),
+      grammarCeiling: ["all common tenses", "first & second conditional", "passive voice", "relative clauses", "basic reported speech"],
+      grammarTargets: ["second conditional", "passive voice", "connectors (although / however / while)"],
+      vocabBand: "top 2500 words incl. topic vocabulary", pace: "natural pace",
+      questionStyle: "opinion + reason questions, simple comparisons", idiomUse: "occasional common phrasal verbs",
+    },
+    nextUp: "ielts-6.5",
+  },
+  {
+    code: "ielts-6.5", system: "ielts", cefr: "B2", label: "IELTS 6.5", labelZh: "IELTS 6.5（B2+）",
+    targetZh: "能较流利地表达观点并展开论证，偶有用词或语法错误但不影响理解。",
+    contract: {
+      sentenceWords: S(8, 18),
+      grammarCeiling: ["relative clauses", "conditionals (1st/2nd)", "passive", "present perfect / past perfect", "present subjunctive where natural", "modals for speculation"],
+      grammarTargets: ["present perfect continuous", "second/third conditional", "passive + relative clauses"],
+      vocabBand: "top 3000–4000 words incl. topic vocabulary and collocations", pace: "natural pace with natural linking",
+      questionStyle: "opinion + why, compare/contrast, simple hypotheticals", idiomUse: "some common idioms and phrasal verbs",
+    },
+    nextUp: "ielts-7.0",
+  },
+  {
+    code: "ielts-7.0", system: "ielts", cefr: "C1", label: "IELTS 7.0", labelZh: "IELTS 7.0（C1）",
+    targetZh: "能流利灵活地表达，使用较丰富的词汇与复杂结构，偶尔出错。",
+    contract: {
+      sentenceWords: S(9, 20),
+      grammarCeiling: ["all conditionals incl. third/mixed", "passive + perfect", "participle clauses", "inversion (basic)", "past subjunctive / unreal past", "hedging language"],
+      grammarTargets: ["third conditional", "participle clauses", "hedging & speculation modals"],
+      vocabBand: "5000 words incl. less common topic lexis", pace: "full natural pace",
+      questionStyle: "abstract and hypothetical questions, evaluative questions", idiomUse: "natural idiomatic expressions",
+    },
+    nextUp: "ielts-7.5",
+  },
+  {
+    code: "ielts-7.5", system: "ielts", cefr: "C1", label: "IELTS 7.5", labelZh: "IELTS 7.5（C1+）",
+    targetZh: "表达流利自然，词汇丰富，复杂结构使用自如，错误很少。",
+    contract: {
+      sentenceWords: S(10, 21),
+      grammarCeiling: ["full range incl. inversion, cleft sentences, participle clauses, subjunctive", "nuanced modality", "ellipsis for natural flow"],
+      grammarTargets: ["cleft sentences", "inversion for emphasis", "nuanced modality"],
+      vocabBand: "5000+ words incl. idiomatic collocations", pace: "full natural pace with natural stress",
+      questionStyle: "abstract, hypothetical, argumentative questions", idiomUse: "frequent natural idioms and collocations",
+    },
+    nextUp: "ielts-8.0",
+  },
+  {
+    code: "ielts-8.0", system: "ielts", cefr: "C2", label: "IELTS 8.0", labelZh: "IELTS 8.0（C2）",
+    targetZh: "能像熟练使用者一样自如表达，词汇精确，结构灵活，错误极少。",
+    contract: {
+      sentenceWords: S(10, 22),
+      grammarCeiling: ["full native-like range: inversion, cleft, subjunctive, mixed conditionals, ellipsis, discourse markers"],
+      grammarTargets: ["register shifts", "rhetorical structures", "precise nuance"],
+      vocabBand: "8000+ words incl. idiomatic and low-frequency lexis", pace: "native pace, natural rhythm",
+      questionStyle: "nuanced, abstract, persuasive questions", idiomUse: "idiomatic and culturally natural",
+    },
+    nextUp: "ielts-8.0",
+  },
+
+  /* ---------------- Cambridge ---------------- */
+  {
+    code: "cambridge-a2", system: "cambridge", cefr: "A2", label: "Cambridge A2 Key", labelZh: "剑桥 A2 Key（A2）",
+    targetZh: "能进行简单、直接的日常交流，使用基础词汇与句型。",
+    contract: {
+      sentenceWords: S(5, 10),
+      grammarCeiling: ["present simple / continuous", "past simple (common verbs)", "going to / will", "can / must", "basic prepositions"],
+      grammarTargets: ["present simple", "past simple", "can / want to"],
+      vocabBand: "top 800 everyday words", pace: "slow, very clear",
+      questionStyle: "yes/no + simple wh- questions", idiomUse: "none",
+    },
+    nextUp: "cambridge-b1",
+  },
+  {
+    code: "cambridge-b1", system: "cambridge", cefr: "B1", label: "Cambridge B1 Preliminary", labelZh: "剑桥 B1 Preliminary（B1）",
+    targetZh: "能应对日常熟悉话题，连贯地表达简单观点。",
+    contract: {
+      sentenceWords: S(6, 14),
+      grammarCeiling: ["present perfect", "past simple / continuous", "will / going to", "first conditional", "basic passive", "common connectors"],
+      grammarTargets: ["present perfect", "first conditional", "because / so / but"],
+      vocabBand: "top 1500 words incl. daily topics", pace: "calm and clear",
+      questionStyle: "open questions about daily life and opinions", idiomUse: "very common phrases only",
+    },
+    nextUp: "cambridge-b2",
+  },
+  {
+    code: "cambridge-b2", system: "cambridge", cefr: "B2", label: "Cambridge B2 First", labelZh: "剑桥 B2 First（B2）",
+    targetZh: "能清晰、详细地表达观点，使用复杂结构并保持互动。",
+    contract: {
+      sentenceWords: S(8, 18),
+      grammarCeiling: ["conditionals (1st/2nd/3rd)", "passive", "relative clauses", "present perfect continuous", "reported speech", "modals of speculation"],
+      grammarTargets: ["second conditional", "passive + relative clauses", "linkers (although / however / in addition)"],
+      vocabBand: "top 3000–4000 words incl. topic lexis", pace: "natural pace",
+      questionStyle: "opinion + why, compare/contrast, hypotheticals", idiomUse: "some common idioms and phrasal verbs",
+    },
+    nextUp: "cambridge-c1",
+  },
+  {
+    code: "cambridge-c1", system: "cambridge", cefr: "C1", label: "Cambridge C1 Advanced", labelZh: "剑桥 C1 Advanced（C1）",
+    targetZh: "能流利、灵活地表达，使用丰富词汇与复杂结构进行论证。",
+    contract: {
+      sentenceWords: S(10, 21),
+      grammarCeiling: ["all conditionals incl. mixed", "inversion", "cleft sentences", "participle clauses", "subjunctive", "hedging"],
+      grammarTargets: ["inversion", "participle clauses", "nuanced hedging"],
+      vocabBand: "5000 words incl. less common lexis and collocations", pace: "full natural pace",
+      questionStyle: "abstract, evaluative and hypothetical questions", idiomUse: "natural idiomatic expressions",
+    },
+    nextUp: "cambridge-c2",
+  },
+  {
+    code: "cambridge-c2", system: "cambridge", cefr: "C2", label: "Cambridge C2 Proficiency", labelZh: "剑桥 C2 Proficiency（C2）",
+    targetZh: "接近母语者，能精确、灵活地表达细微含义。",
+    contract: {
+      sentenceWords: S(10, 22),
+      grammarCeiling: ["full native-like range incl. ellipsis, inversion, cleft, subjunctive, discourse markers"],
+      grammarTargets: ["register shifts", "rhetorical structures", "precision and nuance"],
+      vocabBand: "8000+ words incl. idiomatic and low-frequency lexis", pace: "native pace",
+      questionStyle: "nuanced, abstract, persuasive questions", idiomUse: "idiomatic and culturally natural",
+    },
+    nextUp: "cambridge-c2",
+  },
+
+  /* ---------------- DELE ---------------- */
+  {
+    code: "dele-a1", system: "dele", cefr: "A1", label: "DELE A1", labelZh: "DELE A1",
+    targetZh: "能使用简单词句进行最基本的日常交流。",
+    contract: {
+      sentenceWords: S(4, 8),
+      grammarCeiling: ["presente de indicativo (regulares + ser/estar/hay/tener)", "preguntas básicas", "artículos y género/número"],
+      grammarTargets: ["presente de indicativo", "ser / estar / hay", "preguntas básicas"],
+      vocabBand: "top 400 words (saludos, familia, números, comida)", pace: "very slow, clear",
+      questionStyle: "yes/no and simple wh- questions", idiomUse: "none",
+    },
+    nextUp: "dele-a2",
+  },
+  {
+    code: "dele-a2", system: "dele", cefr: "A2", label: "DELE A2", labelZh: "DELE A2",
+    targetZh: "能进行简短的日常交流，描述熟悉的事物和经历。",
+    contract: {
+      sentenceWords: S(5, 10),
+      grammarCeiling: ["presente", "pretérito perfecto / indefinido (básico)", "ir a + infinitivo", "gustar / querer / poder", "conectores básicos (y, pero, porque)"],
+      grammarTargets: ["pretérito indefinido", "ir a + infinitivo", "porque / pero"],
+      vocabBand: "top 800 words (rutina, ciudad, compras, viajes)", pace: "slow, clear",
+      questionStyle: "simple wh- questions about daily life", idiomUse: "none",
+    },
+    nextUp: "dele-b1",
+  },
+  {
+    code: "dele-b1", system: "dele", cefr: "B1", label: "DELE B1", labelZh: "DELE B1",
+    targetZh: "能应对日常与旅行场景，连贯地描述经历并表达简单观点。",
+    contract: {
+      sentenceWords: S(6, 14),
+      grammarCeiling: ["pretérito indefinido / imperfecto", "condicional simple", "subjuntivo presente (introducción)", "conectores (además, sin embargo, entonces)"],
+      grammarTargets: ["pretérito imperfecto", "condicional simple", "subjuntivo presente (quiero que…)"],
+      vocabBand: "1500–2500 words incl. daily & work topics", pace: "calm, natural rhythm",
+      questionStyle: "open questions about experiences and opinions", idiomUse: "very common expressions only",
+    },
+    nextUp: "dele-b2",
+  },
+  {
+    code: "dele-b2", system: "dele", cefr: "B2", label: "DELE B2", labelZh: "DELE B2",
+    targetZh: "能清晰、详细地表达观点，使用虚拟式与复杂结构进行讨论。",
+    contract: {
+      sentenceWords: S(8, 18),
+      grammarCeiling: ["subjuntivo presente e imperfecto", "condicional simple / compuesto", "estilo indirecto", "oraciones de relativo", "pasiva"],
+      grammarTargets: ["subjuntivo presente", "condicional", "conectores (aunque, ya que, por lo tanto)"],
+      vocabBand: "3000–4000 words incl. social and abstract topics", pace: "natural pace",
+      questionStyle: "opinion + why, compare/contrast, hypotheticals", idiomUse: "some common idioms and periphrasis",
+    },
+    nextUp: "dele-c1",
+  },
+  {
+    code: "dele-c1", system: "dele", cefr: "C1", label: "DELE C1", labelZh: "DELE C1",
+    targetZh: "能流利、自如地表达，使用丰富的虚拟式结构与习语进行论证。",
+    contract: {
+      sentenceWords: S(10, 21),
+      grammarCeiling: ["subjuntivo imperfecto / pluscuamperfecto", "perífrasis verbales", "inversión", "oraciones de relativo con preposición", "matizadores"],
+      grammarTargets: ["subjuntivo imperfecto", "perífrasis", "matizadores y conectores avanzados"],
+      vocabBand: "5000 words incl. idiomatic expressions", pace: "full natural pace",
+      questionStyle: "abstract, evaluative and hypothetical questions", idiomUse: "natural idiomatic expressions",
+    },
+    nextUp: "dele-c2",
+  },
+  {
+    code: "dele-c2", system: "dele", cefr: "C2", label: "DELE C2", labelZh: "DELE C2",
+    targetZh: "接近母语者，能精确、灵活地表达细微含义与语域变化。",
+    contract: {
+      sentenceWords: S(10, 22),
+      grammarCeiling: ["full native-like range: subjuntivo, perífrasis, inversión, elipsis, marcadores discursivos"],
+      grammarTargets: ["register shifts", "precision and nuance", "idiomatic naturalness"],
+      vocabBand: "8000+ words incl. idiomatic and low-frequency lexis", pace: "native pace",
+      questionStyle: "nuanced, abstract, persuasive questions", idiomUse: "idiomatic and culturally natural",
+    },
+    nextUp: "dele-c2",
+  },
+];
+
+export const LEVEL_PROFILES: Record<string, LevelProfile> = (() => {
+  const out: Record<string, LevelProfile> = {};
+  for (const s of SEEDS) {
+    const sys = EVAL_SYSTEMS[s.system];
+    const rubric =
+      s.system === "ielts"
+        ? ieltsRubric(Number(s.code.split("-")[1]))
+        : s.system === "cambridge"
+          ? cambridgeRubric(s.cefr)
+          : deleRubric(s.cefr);
+    out[s.code] = {
+      code: s.code,
+      system: s.system,
+      cefr: s.cefr,
+      label: s.label,
+      labelZh: s.labelZh,
+      targetZh: s.targetZh,
+      contract: s.contract,
+      rubric,
+      passRule: { threshold: s.system === "ielts" ? Number(s.code.split("-")[1]) : sys.passThreshold, scaleMax: sys.scaleMax, step: sys.scaleStep },
+      nextUp: s.nextUp,
+    };
+  }
+  return out;
+})();
+
+/** Map a legacy CEFR code (or any string) to a level code for the given language. */
+export function normalizeLevelCode(lang: "en" | "es", code: unknown, system?: unknown): string {
+  const c = String(code ?? "").trim();
+  const prof = c ? LEVEL_PROFILES[c] : undefined;
+  if (prof) {
+    const validForLang = lang === "es" ? prof.system === "dele" : prof.system === "ielts" || prof.system === "cambridge";
+    if (!validForLang) return mapCefrLike(lang, prof.cefr.toLowerCase(), system);
+    if (lang === "en" && (system === "ielts" || system === "cambridge") && prof.system !== system) {
+      return mapCefrLike("en", prof.cefr.toLowerCase(), system);
+    }
+    return c;
+  }
+  const upper = c.toUpperCase();
+  const cefr = LEVELS.includes(upper) ? (upper as Cefr) : null;
+  if (!cefr) return lang === "es" ? "dele-a2" : system === "cambridge" ? "cambridge-b1" : "ielts-5.0";
+  return mapCefrLike(lang, cefr.toLowerCase(), system);
+}
+
+function mapCefrLike(lang: "en" | "es", cefrLower: string, system?: unknown): string {
+  if (lang === "es") return `dele-${cefrLower}`;
+  if (system === "cambridge") return cefrLower === "a1" || cefrLower === "a2" ? "cambridge-a2" : `cambridge-${cefrLower}`;
+  // IELTS
+  const map: Record<string, string> = {
+    a1: "ielts-4.5", a2: "ielts-4.5", b1: "ielts-5.0", b2: "ielts-6.0", c1: "ielts-7.0", c2: "ielts-8.0",
+  };
+  return map[cefrLower] || "ielts-5.0";
+}
+
+export function resolveLevelProfile(lang: "en" | "es", code: unknown, system?: unknown): LevelProfile {
+  const normalized = normalizeLevelCode(lang, code, system);
+  return LEVEL_PROFILES[normalized] || LEVEL_PROFILES[lang === "es" ? "dele-a2" : "ielts-5.0"];
+}
+
+export function evalSystemForLevel(code: string): EvalSystem | null {
+  return LEVEL_PROFILES[code]?.system || null;
+}
+
+/* ------------------------------------------------------------------ */
+/* Prompt building                                                      */
+/* ------------------------------------------------------------------ */
+
+export interface FocusKp {
+  id: number;
+  term: string;
+  kind: string;
+  meaningZh?: string;
+  example?: string;
+}
 
 export interface PromptInput {
   targetLang: "en" | "es";
@@ -70,21 +636,26 @@ export interface PromptInput {
   level: string;
   scenario: string;
   mode: "immersion" | "scaffold";
+  focusKps?: FocusKp[];
 }
 
-function levelGuidance(level: string, langName: string): string {
-  switch (level) {
-    case "A1":
-      return `The learner is a complete beginner (CEFR A1). Use very short sentences (5–10 words), only the most common 500 words, present tense, and speak slowly. Simplify vocabulary ruthlessly and repeat key words.`;
-    case "A2":
-      return `The learner is elementary (CEFR A2). Use short sentences (6–14 words), common vocabulary, mostly present, past and near future, and speak at a calm, clear pace.`;
-    case "B1":
-      return `The learner is intermediate (CEFR B1). Use natural everyday ${langName} (8–18 words per sentence) with common idioms, and gently include past/narrative tenses and basic subjunctive where natural.`;
-    case "B2":
-      return `The learner is upper-intermediate (CEFR B2). Speak naturally at normal pace with varied connectors and some idioms, occasionally introducing one slightly richer word.`;
-    default:
-      return `The learner is advanced (CEFR ${level}). Speak naturally at full pace like a native speaker, with rich vocabulary, idioms and varied structures. Challenge them with follow-up questions.`;
-  }
+function levelGuidance(profile: LevelProfile, langName: string): string {
+  const c = profile.contract;
+  const sys = EVAL_SYSTEMS[profile.system];
+  return [
+    `The learner's target level is ${profile.label} (CEFR ${profile.cefr}): ${profile.targetZh}`,
+    `Level contract — you MUST respect it in every reply:`,
+    `- Sentence length: ${c.sentenceWords[0]}–${c.sentenceWords[1]} words per sentence.`,
+    `- Grammar ceiling (do NOT use structures above this): ${c.grammarCeiling.join("; ")}.`,
+    `- Structures to elicit from the learner: ${c.grammarTargets.join("; ")}.`,
+    `- Vocabulary band: ${c.vocabBand}.`,
+    `- Pace: ${c.pace}.`,
+    `- Questions: ${c.questionStyle}.`,
+    `- Idioms: ${c.idiomUse}.`,
+    `- Challenge the learner only half a step above their current output — model one target structure naturally, never lecture it.`,
+    `- Before replying, verify: sentence length within ${c.sentenceWords[0]}–${c.sentenceWords[1]} words; no grammar above the ceiling; reply stays 1–2 sentences in ${langName}.`,
+    `- Evaluation framework for this learner: ${sys.nameZh} (${sys.name}); do not mention scores or the framework in conversation.`,
+  ].join("\n");
 }
 
 export function buildInstructions(p: PromptInput): string {
@@ -92,6 +663,7 @@ export function buildInstructions(p: PromptInput): string {
   const variant = lang.variants.find((v) => v.code === p.variant);
   const scenario = SCENARIOS.find((s) => s.id === p.scenario) || SCENARIOS[0];
   const langName = lang.name;
+  const profile = resolveLevelProfile(p.targetLang, p.level);
 
   const lines: string[] = [];
   lines.push(
@@ -100,7 +672,9 @@ export function buildInstructions(p: PromptInput): string {
   lines.push(
     `Setting: ${scenario.hintEn} Target variety: ${variant?.label || p.variant}. ${variant?.hint || ""}`,
   );
-  lines.push(levelGuidance(p.level, langName));
+  lines.push("");
+  lines.push(`# Level contract — ${profile.labelZh}`);
+  lines.push(levelGuidance(profile, langName));
   lines.push("");
   lines.push(`# Conversation style`);
   lines.push(`- Reply in 1–2 short sentences (at most 25 words total in your main reply), then usually end with one easy follow-up question.`);
@@ -124,6 +698,20 @@ export function buildInstructions(p: PromptInput): string {
   lines.push(`- If the learner mispronounces a word so that it is unclear, or a sound error clearly changes meaning, gently repeat the correct pronunciation in your reply (e.g. "¿Perdón? ¿Un café con leche? Sí, claro.").`);
   lines.push(`- Do not correct everything: focus on errors that block meaning or that the learner keeps repeating. Ignore tiny slips that a native speaker would let pass.`);
   lines.push(`- After correcting, continue from what the learner meant; do not ask them to repeat the corrected sentence unless they want to.`);
+  if (p.focusKps && p.focusKps.length) {
+    lines.push("");
+    lines.push(`# Document focus (knowledge points to consolidate)`);
+    lines.push(
+      `Weave these items from the learner's study document naturally into this conversation: use them in your own replies and ask questions that make the learner produce them. Do NOT list them, do NOT quiz definitions, do NOT mention "knowledge points". One or two items per turn is enough.`,
+    );
+    for (const k of p.focusKps) {
+      const parts = [`[kp ${k.id}]`, k.term];
+      if (k.meaningZh) parts.push(`— ${k.meaningZh}`);
+      if (k.example) parts.push(`— e.g. "${k.example}"`);
+      parts.push(`(${k.kind})`);
+      lines.push(`- ${parts.join(" ")}`);
+    }
+  }
   lines.push("");
   lines.push(`# Start`);
   lines.push(`- When asked to begin, greet the learner warmly in ${langName} and start the setting with one easy question.`);
@@ -134,18 +722,20 @@ export const OPENING_INSTRUCTION =
   "Begin the conversation now. Greet the learner warmly in a natural way for the role-play setting, then ask one simple opening question that lets them answer easily. Keep it to 1-2 short sentences.";
 
 export const COACH_INSTRUCTIONS = `You are an experienced language teacher who reviews one turn of a spoken-language practice conversation.
-The learner is a Mandarin-speaking student practicing English or Spanish. You receive the learner's utterance (transcribed from speech), the tutor's reply, and a bit of context.
+The learner is a Mandarin-speaking student practicing English or Spanish at a specific target level and evaluation framework (IELTS / Cambridge / DELE). You receive the learner's utterance (transcribed from speech), the tutor's reply, the target level contract, optionally a list of focus knowledge points (kp) from the learner's study document, and a bit of context.
 Produce a concise, accurate review as JSON:
 - corrections: the most important 0-2 real errors in the learner's utterance. Only include genuine errors (grammar, vocabulary choice, word order, or an obvious pronunciation hint visible in the transcript). If the utterance is fine or the learner is asking a question in Chinese, return an empty array. Do NOT invent errors. "original" should quote the learner's erroneous phrase, "corrected" the fixed phrase, "type" one of grammar/vocab/word_order/pronunciation_hint, "explanation_zh" a short explanation in Simplified Chinese (one sentence, at most 45 Chinese characters).
 - translation_zh: what the learner meant, in natural Simplified Chinese (if the learner spoke Chinese, echo their meaning briefly).
 - new_vocab: up to 3 useful English/Spanish words or expressions from this exchange, each with term, pos (e.g. "n.m.", "v.", "expr."), meaning_zh, and a natural example sentence in the target language.
 - next_hint_zh: one short Chinese suggestion for what the learner could try in the next turn.
+- level_signal: compare the learner's utterance with the target level contract: "on" (within the target level), "above" (clearly above it), or "below" (clearly below it). Judge grammar, vocabulary and sentence complexity, not correctness alone.
+- kp_used: only among the provided focus_kps, list the ids the learner actually attempted to use in this utterance: ok=true if used correctly or acceptably, ok=false if attempted with an error. Empty array if none were used. Never invent ids.
 Be strict but kind. Return only JSON matching the schema.`;
 
 export const COACH_SCHEMA = {
   type: "object",
   additionalProperties: false,
-  required: ["corrections", "translation_zh", "new_vocab", "next_hint_zh"],
+  required: ["corrections", "translation_zh", "new_vocab", "next_hint_zh", "level_signal", "kp_used"],
   properties: {
     corrections: {
       type: "array",
@@ -179,5 +769,138 @@ export const COACH_SCHEMA = {
       },
     },
     next_hint_zh: { type: "string" },
+    level_signal: { type: "string", enum: ["on", "above", "below"] },
+    kp_used: {
+      type: "array",
+      maxItems: 8,
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["id", "ok"],
+        properties: { id: { type: "integer" }, ok: { type: "boolean" } },
+      },
+    },
+  },
+};
+
+export const ASSESS_INSTRUCTIONS = `You are a certified-style speaking examiner producing a SIMULATED assessment report for one practice conversation (not an official exam).
+You receive the full conversation transcript (learner utterances and tutor replies), the evaluation framework, the target level, the rubric criteria and descriptors for that level, and optionally the tutor's level contract.
+Score the learner ONLY on the criteria given in the schema, using the framework's scale:
+- IELTS: each criterion 1–9 (0.5 steps); pronunciation must be null because text transcripts cannot be scored for pronunciation.
+- Cambridge: each criterion 0–5 (0.5 steps); 3 = at the target level; pronunciation null.
+- DELE: each criterion 0–3 (0.25 steps); 2 = at the target level.
+For each criterion give 1–3 short evidence quotes from the learner's utterances (in the original language), and a one-sentence comment in Simplified Chinese.
+overall.score = mean of scored (non-null) criteria, rounded to the framework step. overall.pass = overall.score >= target threshold. overall.label = e.g. "IELTS 6.5（达标）" or "DELE B2（未达标）".
+estimated_level = the level code from the provided list that best matches the learner's performance (may differ from the target).
+tutor_compliance: score 1–5 judging whether the tutor respected the level contract (sentence length, grammar ceiling, pace, question style); list concrete violations (empty if none), comment in Chinese.
+strengths_zh and next_steps_zh: 2–4 short items each in Simplified Chinese.
+confidence: low/medium/high based on how much learner speech is available.
+note_zh: one sentence reminding that this is a simulated assessment, not an official score.
+Return only JSON matching the schema.`;
+
+export const ASSESS_SCHEMA = {
+  type: "object",
+  additionalProperties: false,
+  required: [
+    "criteria",
+    "overall",
+    "estimated_level",
+    "tutor_compliance",
+    "strengths_zh",
+    "next_steps_zh",
+    "confidence",
+    "note_zh",
+  ],
+  properties: {
+    criteria: {
+      type: "array",
+      maxItems: 6,
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["key", "labelZh", "score", "evidence", "comment_zh"],
+        properties: {
+          key: { type: "string" },
+          labelZh: { type: "string" },
+          score: { type: ["number", "null"] },
+          evidence: { type: "array", maxItems: 3, items: { type: "string" } },
+          comment_zh: { type: "string" },
+        },
+      },
+    },
+    overall: {
+      type: "object",
+      additionalProperties: false,
+      required: ["score", "label", "pass"],
+      properties: {
+        score: { type: "number" },
+        label: { type: "string" },
+        pass: { type: "boolean" },
+      },
+    },
+    estimated_level: { type: "string" },
+    tutor_compliance: {
+      type: "object",
+      additionalProperties: false,
+      required: ["score", "violations", "comment_zh"],
+      properties: {
+        score: { type: "integer" },
+        violations: { type: "array", maxItems: 5, items: { type: "string" } },
+        comment_zh: { type: "string" },
+      },
+    },
+    strengths_zh: { type: "array", maxItems: 4, items: { type: "string" } },
+    next_steps_zh: { type: "array", maxItems: 4, items: { type: "string" } },
+    confidence: { type: "string", enum: ["low", "medium", "high"] },
+    note_zh: { type: "string" },
+  },
+};
+
+export const PLACEMENT_INSTRUCTIONS = `You are a speaking-level placement assessor for a language practice app.
+You receive a short placement conversation (learner answers to graded questions) and a list of level codes with their descriptions for the relevant evaluation framework.
+Estimate the learner's current level: pick the single best matching level code from the provided list (estimated_level) and the level they should practise at (recommended_level, usually estimated_level or one step above if borderline). Give confidence (low/medium/high), a one-sentence summary in Simplified Chinese (summary_zh), and 2–4 short rationale bullets in Simplified Chinese citing evidence (rationale_zh).
+Return only JSON matching the schema.`;
+
+export const PLACEMENT_SCHEMA = {
+  type: "object",
+  additionalProperties: false,
+  required: ["estimated_level", "recommended_level", "confidence", "summary_zh", "rationale_zh"],
+  properties: {
+    estimated_level: { type: "string" },
+    recommended_level: { type: "string" },
+    confidence: { type: "string", enum: ["low", "medium", "high"] },
+    summary_zh: { type: "string" },
+    rationale_zh: { type: "array", maxItems: 4, items: { type: "string" } },
+  },
+};
+
+export const EXTRACT_INSTRUCTIONS = `You extract study knowledge points from a chunk of a learner's document (English or Spanish learning material, possibly with Chinese explanations).
+Return JSON: language ("en", "es" or "other"), and knowledge_points: up to 25 items that a learner should master from THIS chunk, prioritising grammar patterns, useful phrases and collocations, then key vocabulary, then topics.
+Each item: kind (vocab | phrase | grammar | pattern | topic), term (the word/phrase/structure in the target language; for grammar use a short canonical name like "past simple questions"), meaning_zh (concise Simplified Chinese), example (a short example sentence from the chunk if present, otherwise one natural example), note (short usage/collocation tip in Chinese, optional ""), level_hint (A1..C2 estimate).
+Skip proper nouns, pure page numbers, and duplicate items already listed in "already_known". Do not invent items that are not in the chunk. Return only JSON matching the schema.`;
+
+export const EXTRACT_SCHEMA = {
+  type: "object",
+  additionalProperties: false,
+  required: ["language", "knowledge_points"],
+  properties: {
+    language: { type: "string" },
+    knowledge_points: {
+      type: "array",
+      maxItems: 25,
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["kind", "term", "meaning_zh", "example", "note", "level_hint"],
+        properties: {
+          kind: { type: "string", enum: ["vocab", "phrase", "grammar", "pattern", "topic"] },
+          term: { type: "string" },
+          meaning_zh: { type: "string" },
+          example: { type: "string" },
+          note: { type: "string" },
+          level_hint: { type: "string" },
+        },
+      },
+    },
   },
 };

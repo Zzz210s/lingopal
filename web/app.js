@@ -10,6 +10,9 @@ const state = {
   mock: false,
   starting: false,
   ended: false,
+  stopping: false,
+  pendingEndReason: null,
+  endTimer: null,
   wsOpen: false,
   startedAt: 0,
   limitSec: 900,
@@ -30,6 +33,12 @@ const state = {
   turnTexts: new Map(),
   currentAudioItemId: null,
   saveTimer: null,
+  assessment: null,
+  assessmentSystem: "",
+  assessmentNote: null,
+  docCoverage: null,
+  focus: [],
+  docsPollTimer: null,
 };
 
 const transcriptEl = $("transcript");
@@ -53,6 +62,10 @@ function variantLabel(lang, code) {
   const l = state.meta?.langs?.find((x) => x.code === lang);
   return l?.variants?.find((v) => v.code === code)?.label || code;
 }
+function systemInfo(id) { return state.meta?.systems?.find((s) => s.id === id); }
+function systemShort(id) { return systemInfo(id)?.short || id || ""; }
+function profileOf(code) { return state.meta?.levelProfiles?.[code]; }
+function profileLabel(code) { return profileOf(code)?.labelZh || code; }
 function scenarioLabel(id) {
   return state.meta?.scenarios?.find((s) => s.id === id)?.labelZh || id;
 }
@@ -262,7 +275,7 @@ function playPcm(b64, rid) {
   refreshMic();
 }
 
-/** 停止所有已排程的播报，返回已播放的毫秒数（按 chunk 实际开始/结束时间累加，用于 conversation.item.truncate） */
+/** 停止所有已排程的播报，返回已播放的毫秒数（用于 conversation.item.truncate） */
 function flushPlayback() {
   const a = state.audio;
   let playedMs = 0;
@@ -400,10 +413,15 @@ function updateLiveCaption(text) {
 
 /* ============================ 教练卡片 ============================ */
 const TYPE_LABEL = { grammar: "语法", vocab: "用词", word_order: "语序", pronunciation_hint: "读音" };
+const SIGNAL_LABEL = { on: "符合所选水平", above: "略高于所选水平", below: "低于所选水平" };
 function coachCardHtml(report, opts = {}) {
   const { youText, turnLabel, pending } = opts;
   const parts = [];
-  if (turnLabel) parts.push(`<div class="head"><span>${esc(turnLabel)}</span><span>${pending ? "分析中…" : "教练"}</span></div>`);
+  if (turnLabel) {
+    let right = pending ? "分析中…" : "教练";
+    if (!pending && report?.level_signal && SIGNAL_LABEL[report.level_signal]) right += ` · ${SIGNAL_LABEL[report.level_signal]}`;
+    parts.push(`<div class="head"><span>${esc(turnLabel)}</span><span>${esc(right)}</span></div>`);
+  }
   if (youText) parts.push(`<div class="you">你说：${esc(youText)}</div>`);
   if (pending) { parts.push(`<div class="pending">教练正在批改这一轮…</div>`); return parts.join(""); }
   const corr = (report.corrections || []).slice(0, 2);
@@ -439,7 +457,6 @@ function onCoach(turnId, report) {
     youText: info?.userText,
   });
   el.dataset.turn = String(turnId ?? "");
-  // replace pending placeholder if any
   const pendingEl = coachListEl.querySelector(`.coach-card.pending[data-turn="${turnId}"]`);
   if (pendingEl) pendingEl.replaceWith(el);
   else coachListEl.prepend(el);
@@ -455,14 +472,279 @@ function onCoachError(turnId, message) {
   else coachListEl.prepend(el);
 }
 
+/* ============================ 水平评估卡片 ============================ */
+function confidenceLabel(c) {
+  return c === "high" ? "高" : c === "low" ? "低" : "中";
+}
+function coverageHtml(c) {
+  if (!c || !c.total) return `<div class="cov-block"><div class="cov-head"><b>文档知识点覆盖</b> 0 个知识点</div></div>`;
+  const pct = Math.round(((c.mastered || 0) / c.total) * 100);
+  return `<div class="cov-block"><div class="cov-head"><b>文档知识点覆盖</b> ${c.mastered}/${c.total} 已掌握（${pct}%）</div><div class="cov-bar"><span style="width:${pct}%"></span></div><div class="cov-sub">学习中 ${c.learning || 0} · 未接触 ${c.unseen || 0}</div></div>`;
+}
+function assessmentCardHtml(a, coverage) {
+  if (!a) return "";
+  const parts = [];
+  const ov = a.overall || {};
+  const pass = !!ov.pass;
+  const sysId = a.system || state.assessmentSystem || "";
+  const sys = systemInfo(sysId);
+  const max = sys?.scaleMax ?? (sysId ? "" : "");
+  parts.push(
+    `<div class="assess-head"><div class="assess-score">${esc(String(ov.score ?? "—"))}${max ? `<small>/${esc(String(max))}</small>` : ""}</div>` +
+      `<div class="assess-meta"><div class="assess-level">${esc(ov.label || "")}</div>` +
+      `<div class="assess-sub">${esc(sys ? `${sys.nameZh}（${sys.short || sys.name}）` : "")}${sys ? ` · 达标线 ${esc(String(sys.passThreshold))}` : ""}${a.estimated_level ? ` · 估计水平 ${esc(profileLabel(a.estimated_level))}` : ""}</div>` +
+      `<div class="assess-badges"><span class="badge ${pass ? "pass" : "fail"}">${pass ? "达到所选水平" : "未达所选水平"}</span>` +
+      `<span class="badge">可信度：${esc(confidenceLabel(a.confidence))}</span></div></div></div>`,
+  );
+  const crit = (a.criteria || []).map((c) => {
+    const sc = c.score === null || c.score === undefined ? "—" : `${c.score}${max ? "/" + max : ""}`;
+    const ev = Array.isArray(c.evidence) ? c.evidence.join(" / ") : (c.evidence || "");
+    return `<div class="crit-row"><div class="crit-name">${esc(c.labelZh || c.key || "")}</div><div class="crit-score">${esc(String(sc))}</div>` +
+      `<div class="crit-body">${ev ? `<div class="crit-ev">“${esc(ev)}”</div>` : ""}${c.comment_zh ? `<div class="crit-cm">${esc(c.comment_zh)}</div>` : ""}</div></div>`;
+  }).join("");
+  if (crit) parts.push(`<div class="crit-list">${crit}</div>`);
+  if (a.tutor_compliance) {
+    const tc = a.tutor_compliance;
+    parts.push(`<div class="assess-line"><b>陪练表现</b> ${esc(String(tc.score ?? "—"))}/5 ${esc(tc.comment_zh || "")}${tc.violations?.length ? `<div class="crit-cm">偏离契约：${tc.violations.map((v) => esc(v)).join("；")}</div>` : ""}</div>`);
+  }
+  if (a.strengths_zh?.length) {
+    parts.push(`<div class="assess-line"><b>优势</b> ${a.strengths_zh.map((s) => `<span class="chip good">${esc(s)}</span>`).join("")}</div>`);
+  }
+  if (a.next_steps_zh?.length) {
+    parts.push(`<div class="assess-line"><b>下一步</b><ul>${a.next_steps_zh.map((s) => `<li>${esc(s)}</li>`).join("")}</ul></div>`);
+  }
+  if (coverage) parts.push(coverageHtml(coverage));
+  if (a.note_zh) parts.push(`<div class="assess-note">${esc(a.note_zh)}</div>`);
+  return `<div class="assess-card">${parts.join("")}</div>`;
+}
+
+/* ============================ 文档 / 重点 ============================ */
+function renderFocusBar() {
+  const el = $("focusBar");
+  const kps = state.focus || [];
+  if (!kps.length) { el.classList.add("hidden"); el.innerHTML = ""; return; }
+  el.classList.remove("hidden");
+  el.innerHTML = `<b>本次重点</b>${kps.map((k) => `<span class="focus-chip ${k.status >= 3 ? "done" : ""}" title="${esc(k.meaning_zh || k.kind || "")}">${esc(k.term)}</span>`).join("")}`;
+}
+function updateDocCov() {
+  const el = $("docCov");
+  const c = state.docCoverage;
+  if (!c || !c.total) { el.classList.add("hidden"); el.textContent = "文档覆盖 —"; return; }
+  el.classList.remove("hidden");
+  const pct = Math.round(((c.mastered || 0) / c.total) * 100);
+  el.textContent = `文档覆盖 ${pct}% · ${c.mastered}/${c.total}`;
+  el.title = `学习中 ${c.learning || 0} · 未接触 ${c.unseen || 0}`;
+}
+function docStatusLabel(d) {
+  if (d.status === "ready") return `就绪 · ${d.kp_count} 个知识点`;
+  if (d.status === "failed") return `抽取失败${d.error ? "：" + d.error : ""}`;
+  if (d.status === "extracting") return `抽取中…（${d.progress_done}/${d.progress_total || "?"}）`;
+  return "等待抽取…";
+}
+function renderDocsPicker() {
+  const sel = $("selDoc");
+  const hint = $("docHint");
+  const docs = state.meta?.docs || [];
+  const items = [{ value: "", label: "不使用文档（自由对话）" }];
+  for (const d of docs) {
+    let label = d.title;
+    if (d.status === "ready") label += `（${d.kp_count} 个知识点）`;
+    else if (d.status === "failed") label += "（抽取失败）";
+    else label += "（处理中…）";
+    items.push({ value: d.id, label });
+  }
+  fillSelect(sel, items, state.settings?.activeDocId || "");
+  if (hint) {
+    const cur = docs.find((d) => d.id === state.settings?.activeDocId);
+    if (!docs.length) hint.textContent = "尚未上传文档。支持 PDF / DOCX / TXT / Markdown；上传后 AI 会抽取知识点并在对话中逐一巩固、结束时给出覆盖度。";
+    else if (cur && cur.status === "ready") hint.textContent = `已选《${cur.title}》· ${cur.kp_count} 个知识点 · 已掌握 ${cur.coverage?.mastered || 0}/${cur.kp_count}。每轮最多带入 7 个未掌握知识点，AI 会自然融入对话。`;
+    else if (cur && cur.status === "failed") hint.textContent = `《${cur.title}》抽取失败：${cur.error || "未知错误"}。可在“管理文档”中重试。`;
+    else if (cur) hint.textContent = `《${cur.title}》知识点抽取中…完成后会自动变为可选。`;
+    else hint.textContent = "未选择文档：将进行自由对话。可在上方选择或上传文档。";
+  }
+}
+
+function startDocsPolling() {
+  if (state.docsPollTimer) return;
+  const tick = async () => {
+    try {
+      const res = await fetch("/api/docs");
+      if (res.ok) {
+        const data = await res.json();
+        if (state.meta) state.meta.docs = data.docs || [];
+        const busy = (data.docs || []).some((d) => d.status === "pending" || d.status === "extracting");
+        renderDocsPicker();
+        if ($("dlgDocs").open) renderDocsDialog();
+        if (!busy) { clearInterval(state.docsPollTimer); state.docsPollTimer = null; refreshMeta({ quiet: true }); return; }
+      }
+    } catch { /* ignore */ }
+  };
+  state.docsPollTimer = setInterval(tick, 1200);
+  tick();
+}
+
+async function setActiveDoc(id) {
+  try {
+    const res = await fetch("/api/settings", {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ activeDocId: id || "" }),
+    });
+    if (res.ok) {
+      state.settings = await res.json();
+      renderDocsPicker();
+      if ($("dlgDocs").open) renderDocsDialog();
+      showToast(id ? "已设为本次巩固文档" : "已取消文档选择");
+    }
+  } catch (e) { showToast("设置失败：" + (e?.message || e)); }
+}
+
+async function uploadDocFile(file) {
+  if (!file) return;
+  showToast(`正在上传 ${file.name}…`, 3000);
+  try {
+    const res = await fetch(`/api/docs?name=${encodeURIComponent(file.name)}&title=${encodeURIComponent(file.name)}`, {
+      method: "POST",
+      headers: { "content-type": file.type || "application/octet-stream" },
+      body: file,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    showToast(`已上传：${data.doc.title}（${data.chunk_count} 个分段），正在抽取知识点…`, 3500);
+    await refreshMeta({ quiet: true });
+    if (data.doc?.id) await setActiveDoc(data.doc.id);
+    renderSetup();
+    if ($("dlgDocs").open) renderDocsDialog();
+    startDocsPolling();
+  } catch (e) {
+    showBanner("上传失败：" + (e?.message || e), "error", true);
+  }
+}
+
+function renderDocsDialog() {
+  const list = $("docsList");
+  if (!list) return;
+  const docs = state.meta?.docs || [];
+  if (!docs.length) {
+    list.innerHTML = '<p class="empty">还没有文档。点击右上角“上传文档”添加 PDF / DOCX / TXT / Markdown 文件。</p>';
+    return;
+  }
+  const active = state.settings?.activeDocId || "";
+  list.innerHTML = docs
+    .map((d) => {
+      const busy = d.status === "pending" || d.status === "extracting";
+      const pct = d.progress_total ? Math.min(100, Math.round((d.progress_done / d.progress_total) * 100)) : 0;
+      const isActive = d.id === active;
+      const actions = [];
+      if (d.status === "ready" && !isActive) actions.push(`<button class="ghost" data-act="use" data-id="${esc(d.id)}" type="button">设为巩固文档</button>`);
+      if (isActive) actions.push(`<button class="ghost" data-act="unuse" data-id="${esc(d.id)}" type="button">取消选择</button>`);
+      if (d.status === "failed") actions.push(`<button class="ghost" data-act="retry" data-id="${esc(d.id)}" type="button">重试抽取</button>`);
+      actions.push(`<button class="ghost danger-text" data-act="del" data-id="${esc(d.id)}" type="button">删除</button>`);
+      return `<div class="doc-row">
+        <div class="doc-main">
+          <div><b>${esc(d.title)}</b> <span class="tag">${esc(d.status === "ready" ? "就绪" : d.status === "failed" ? "失败" : "处理中")}</span></div>
+          <div class="meta">${esc(docStatusLabel(d))} · ${Number(d.char_count || 0).toLocaleString()} 字 · 费用 ≈ $${Number(d.cost_usd || 0).toFixed(4)} · ${fmtDate(d.created_at)}</div>
+          ${busy ? `<div class="cov-bar"><span style="width:${pct}%"></span></div>` : ""}
+          ${d.status === "failed" && d.error ? `<div class="doc-err">${esc(d.error)}</div>` : ""}
+        </div>
+        <div class="doc-actions">${actions.join("")}</div>
+      </div>`;
+    })
+    .join("");
+  for (const b of list.querySelectorAll("button[data-act]")) {
+    b.addEventListener("click", async () => {
+      const id = b.dataset.id;
+      const act = b.dataset.act;
+      if (act === "use") return setActiveDoc(id);
+      if (act === "unuse") return setActiveDoc("");
+      if (act === "retry") {
+        try {
+          const res = await fetch(`/api/docs/${encodeURIComponent(id)}/retry`, { method: "POST" });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+          showToast("已重新开始抽取");
+          await refreshMeta({ quiet: true });
+          renderDocsDialog();
+          startDocsPolling();
+        } catch (e) { showToast("重试失败：" + (e?.message || e)); }
+        return;
+      }
+      if (act === "del") {
+        if (!confirm("确定删除该文档及其知识点与掌握记录吗？（不可恢复）")) return;
+        try {
+          const res = await fetch(`/api/docs/${encodeURIComponent(id)}`, { method: "DELETE" });
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          showToast("已删除文档");
+          await refreshMeta({ quiet: true });
+          if (state.settings) state.settings.activeDocId = state.meta?.settings?.activeDocId || "";
+          renderSetup();
+          renderDocsDialog();
+        } catch (e) { showToast("删除失败：" + (e?.message || e)); }
+      }
+    });
+  }
+}
+
+async function openDocs() {
+  const dlg = $("dlgDocs");
+  if (!dlg.open) dlg.showModal();
+  renderDocsDialog();
+  try {
+    const res = await fetch("/api/docs");
+    if (res.ok) {
+      const data = await res.json();
+      if (state.meta) state.meta.docs = data.docs || [];
+      renderDocsDialog();
+      renderDocsPicker();
+      if ((data.docs || []).some((d) => d.status === "pending" || d.status === "extracting")) startDocsPolling();
+    }
+  } catch { /* ignore */ }
+}
+
 /* ============================ 服务端消息 ============================ */
 function handleServerMessage(msg) {
   switch (msg.type) {
     case "ready": return onReady(msg);
     case "notice": return showBanner(msg.message || "", "");
+    case "focus": {
+      state.focus = msg.kps || [];
+      if (msg.coverage) state.docCoverage = msg.coverage;
+      renderFocusBar();
+      updateDocCov();
+      return;
+    }
+    case "doc_progress": {
+      state.docCoverage = msg.coverage || state.docCoverage;
+      if (msg.focus) state.focus = msg.focus;
+      renderFocusBar();
+      updateDocCov();
+      return;
+    }
+    case "assessment": {
+      state.assessment = msg.data || null;
+      state.assessmentSystem = msg.system || "";
+      state.assessmentNote = null;
+      if (msg.doc_coverage) state.docCoverage = msg.doc_coverage;
+      return;
+    }
+    case "assessment_skipped": {
+      state.assessment = null;
+      state.assessmentNote = msg.reason || "本次未生成水平评估。";
+      return;
+    }
+    case "assessment_error": {
+      state.assessment = null;
+      state.assessmentNote = `水平评估生成失败：${msg.message || "未知错误"}`;
+      return;
+    }
+    case "session_ended": {
+      state.stopping = false;
+      if (msg.doc_coverage) state.docCoverage = msg.doc_coverage;
+      if (!state.ended) finalizeEnd(state.pendingEndReason || msg.reason || "user");
+      return;
+    }
     case "speech_started": {
       state.userSpeaking = true;
-      // 用户开口（含打断）：立刻停播并通知服务端 cancel + truncate，返回已播毫秒数
       const playedMs = flushPlayback();
       const aid = playedMs > 0
         ? state.currentAudioItemId || state.drafts.find((x) => x.assistantItemId)?.assistantItemId
@@ -589,7 +871,6 @@ function onTurnSaved(msg) {
       n: msg.userTurnId ? state.turnCount : null,
     });
   }
-  // pending coach placeholder（后端立即返回 mock 教练，真实模式为异步）
   if (msg.userText && msg.userText !== "（未能识别）" && tid && !state.mock) {
     coachListEl.querySelector(".empty")?.remove();
     const holder = document.createElement("article");
@@ -620,9 +901,14 @@ function onReady(msg) {
   state.limitSec = msg.sessionLimitSec || 900;
   state.startedAt = Date.now();
   state.mock = !!msg.mock;
-  const title = `${langName(msg.targetLang)} · ${scenarioLabel(msg.scenario)} · ${msg.level} · ${modeLabel(msg.mode)}`;
+  const sysShort = systemShort(msg.evalSystem);
+  const title = `${langName(msg.targetLang)} · ${scenarioLabel(msg.scenario)} · ${profileLabel(msg.level)}${sysShort ? "（" + sysShort + "）" : ""} · ${modeLabel(msg.mode)}`;
   $("sessTitle").textContent = `${flagOf(msg.targetLang)}  ${title}`;
   $("sessSub").textContent = `${variantLabel(msg.targetLang, msg.variant)} · 音色 ${msg.voice} · 模型 ${msg.model}`;
+  state.focus = msg.focus || [];
+  state.docCoverage = msg.docCoverage || null;
+  renderFocusBar();
+  updateDocCov();
   clearInterval(state.timerId);
   state.timerId = setInterval(tickTimer, 500);
   tickTimer();
@@ -639,14 +925,26 @@ function tickTimer() {
   $("timer").classList.toggle("warn", remain < 60);
 }
 
+function armEndFallback(reason, ms) {
+  clearTimeout(state.endTimer);
+  state.endTimer = setTimeout(() => {
+    state.endTimer = null;
+    if (!state.ended) finalizeEnd(reason);
+  }, ms);
+}
 function onTimeUp() {
-  showBanner("本次练习时间到，记录已保存。", "ok", true);
-  endSession("time_up");
+  if (state.ended) return;
+  state.stopping = true;
+  state.pendingEndReason = "time_up";
+  showBanner("本次练习时间到，正在生成水平评估并保存记录…", "ok", true);
+  armEndFallback("time_up", 25000);
 }
 function onUpstreamClosed(msg) {
   if (state.ended) return;
-  showBanner(`语音连接已断开${msg.code ? ` (${msg.code})` : ""}${msg.reason ? "：" + msg.reason : ""}`, "error", true);
-  endSession("upstream");
+  state.stopping = true;
+  state.pendingEndReason = "upstream";
+  showBanner(`语音连接已断开${msg.code ? ` (${msg.code})` : ""}${msg.reason ? "：" + msg.reason : ""}，正在生成评估并保存记录…`, "error", true);
+  armEndFallback("upstream", 25000);
 }
 
 /* ============================ 会话生命周期 ============================ */
@@ -671,6 +969,17 @@ function resetSessionUI() {
   state.bargeChunks = 0;
   state.bargeGuardAt = 0;
   state.micMuted = false;
+  state.assessment = null;
+  state.assessmentSystem = "";
+  state.assessmentNote = null;
+  state.docCoverage = null;
+  state.focus = [];
+  state.stopping = false;
+  state.pendingEndReason = null;
+  clearTimeout(state.endTimer);
+  state.endTimer = null;
+  renderFocusBar();
+  updateDocCov();
   refreshMic();
 }
 
@@ -748,8 +1057,12 @@ function connectWs(sessionId) {
     state.wsOpen = false;
     if (state.ws === ws) state.ws = null;
     if (!state.ended && state.session) {
-      showBanner("与后端的连接已关闭。", "error", true);
-      endSession("closed");
+      if (state.pendingEndReason) {
+        finalizeEnd(state.pendingEndReason);
+      } else {
+        showBanner("与后端的连接已关闭。", "error", true);
+        finalizeEnd("closed");
+      }
     }
   };
 }
@@ -764,15 +1077,26 @@ function closeWs() {
   }
 }
 
-function endSession(reason) {
-  if (state.ended) return;
-  state.ended = true;
-  clearInterval(state.timerId);
-  state.timerId = null;
-  if (reason === "user" && state.ws?.readyState === 1) {
+function stopByUser() {
+  if (state.ended || state.stopping) return;
+  state.stopping = true;
+  state.pendingEndReason = "user";
+  showBanner("正在生成水平评估并保存记录…", "", true);
+  if (state.ws?.readyState === 1) {
     try { state.ws.send(JSON.stringify({ type: "stop" })); } catch { /* ignore */ }
   }
-  setTimeout(() => closeWs(), 250);
+  armEndFallback("user", 25000);
+}
+
+function finalizeEnd(reason) {
+  if (state.ended) return;
+  state.ended = true;
+  state.stopping = false;
+  clearTimeout(state.endTimer);
+  state.endTimer = null;
+  clearInterval(state.timerId);
+  state.timerId = null;
+  setTimeout(() => closeWs(), 200);
   teardownAudio();
   updateLiveCaption("");
   showEndPanel(reason);
@@ -783,10 +1107,14 @@ function showEndPanel(reason) {
   const el = $("endPanel");
   const mins = state.startedAt ? Math.max(0.1, (Date.now() - state.startedAt) / 60000) : 0;
   const title = reason === "time_up" ? "练习时间到" : reason === "upstream" ? "语音连接已断开" : reason === "closed" ? "连接已关闭" : "本次练习已结束";
+  const assessHtml = state.assessment
+    ? `<div class="end-assess"><h4>水平评估</h4>${assessmentCardHtml(state.assessment, state.docCoverage)}</div>`
+    : `<div class="end-assess"><h4>水平评估</h4><div class="assess-note">${esc(state.assessmentNote || "本次未生成水平评估。")}</div>${state.docCoverage ? coverageHtml(state.docCoverage) : ""}</div>`;
   el.innerHTML = `
     <h3>${esc(title)}</h3>
     <p>时长约 ${mins.toFixed(1)} 分钟 · 已保存 ${state.turnCount} 轮 · 本次费用 ≈ $${state.costUsd.toFixed(4)}</p>
     <p>对话记录与纠错已保存到本机，可在“练习记录”中回看。</p>
+    ${assessHtml}
     <div class="actions">
       <button class="primary" id="btnEndHome" type="button">返回设置</button>
       <button class="ghost" id="btnEndHistory" type="button">查看本次记录</button>
@@ -806,9 +1134,13 @@ function backToSetup() {
   state.timerId = null;
   state.session = null;
   state.ended = false;
+  state.stopping = false;
+  state.pendingEndReason = null;
+  clearTimeout(state.endTimer);
+  state.endTimer = null;
   hideBanner();
   showView("setup");
-  refreshMeta({ quiet: true });
+  refreshMeta({ quiet: true }).then(() => renderSetup());
 }
 
 async function refreshMeta(opts = {}) {
@@ -819,16 +1151,13 @@ async function refreshMeta(opts = {}) {
     state.meta = meta;
     updateUsagePill(meta.today.minutes, meta.today.costUsd, false);
     renderProviderInfo();
+    if ((meta.docs || []).some((d) => d.status === "pending" || d.status === "extracting")) startDocsPolling();
     if (!opts.quiet) renderSetup();
+    else renderDocsPicker();
   } catch { /* ignore */ }
 }
 function refreshTodayUsageLater() {
   setTimeout(() => refreshMeta({ quiet: true }), 600);
-}
-
-function stopByUser() {
-  if (state.ended) return;
-  endSession("user");
 }
 
 /* ============================ 设置页 ============================ */
@@ -839,24 +1168,55 @@ function renderProviderInfo() {
   if (m.provider === "mock") {
     el.innerHTML = '引擎：<b>模拟模式</b>（未检测到 <code>OPENAI_API_KEY</code>，仅文字演示；在 <code>.env</code> 填入后重启即可启用语音与纠错）';
   } else {
-    el.innerHTML = `引擎：<b>OpenAI Realtime</b> · 模型 ${esc(m.model)} · 转写 ${esc(m.transcribeModel)} · 教练 ${esc(m.coachModel)} · <span style="color:var(--accent)">轮到才说，不打断</span>`;
+    el.innerHTML = `引擎：<b>OpenAI Realtime</b> · 模型 ${esc(m.model)} · 转写 ${esc(m.transcribeModel)} · 教练 ${esc(m.coachModel)} · 评估 ${esc(m.assessModel)} · <span style="color:var(--accent)">轮到才说，不打断</span>`;
   }
+}
+function renderSystems(lang, current) {
+  const ids = state.meta.langs.find((x) => x.code === lang)?.systems || [];
+  const items = ids.map((id) => {
+    const s = systemInfo(id);
+    return { value: id, label: s ? `${s.name}（${s.short}）` : id };
+  });
+  fillSelect($("selSystem"), items, current);
+}
+function renderLevels(systemId, current) {
+  const sys = systemInfo(systemId);
+  const items = (sys?.levels || []).map((l) => ({ value: l.code, label: l.labelZh || l.code }));
+  const val = items.some((i) => i.value === current) ? current : sys?.defaultLevel;
+  fillSelect($("selLevel"), items, val);
+}
+function renderLevelCard() {
+  const el = $("levelCard");
+  const s = state.settings;
+  const prof = profileOf(s.level);
+  const sys = systemInfo(s.evalSystem);
+  if (!prof || !sys) { el.innerHTML = ""; return; }
+  const rubric = (sys.rubric || []).map((r) => `<li>${esc(r)}</li>`).join("");
+  const contract = (prof.contract || []).map((r) => `<li>${esc(r)}</li>`).join("");
+  el.innerHTML = `
+    <div class="lv-head"><b>${esc(prof.labelZh)}</b><span class="tag">${esc(sys.short)}</span><span class="tag">${esc(prof.cefr)}</span></div>
+    <div class="lv-grid">
+      <div><div class="lv-title">AI 陪练必须遵守的${esc(prof.cefr)}水平契约</div><ul>${contract}</ul></div>
+      <div><div class="lv-title">评估标准（${esc(sys.short)} 口试）</div><ul>${rubric}</ul><div class="lv-pass">${esc(sys.passRule)}</div></div>
+    </div>`;
 }
 function renderSetup() {
   const m = state.meta;
   const s = state.settings;
   if (!m || !s) return;
   renderProviderInfo();
-  // language segmented control
   for (const b of $("segLang").querySelectorAll("button")) b.classList.toggle("active", b.dataset.lang === s.targetLang);
   renderVariants(s.targetLang, s.variant);
-  fillSelect($("selLevel"), m.levels.map((l) => ({ value: l, label: l })), s.level);
+  renderSystems(s.targetLang, s.evalSystem);
+  renderLevels(s.evalSystem, s.level);
+  renderLevelCard();
   fillSelect($("selScenario"), m.scenarios.map((x) => ({ value: x.id, label: x.labelZh })), s.scenario);
   fillSelect($("selMode"), [{ value: "immersion", label: "沉浸（全目标语）" }, { value: "scaffold", label: "支架（少量中文提示）" }], s.mode);
   fillSelect($("selVoice"), m.voices.map((v) => ({ value: v.id, label: v.label })), s.voice);
   fillSelect($("selMinutes"), [5, 10, 15, 20, 30].map((n) => ({ value: String(n), label: `${n} 分钟` })), String(s.sessionMinutes));
   $("rngSpeed").value = String(s.speed);
   $("speedVal").textContent = `${Number(s.speed).toFixed(2).replace(/0$/, "")}×`;
+  renderDocsPicker();
   updateScenarioHint();
 }
 function renderVariants(lang, preferred) {
@@ -873,6 +1233,7 @@ function collectSettings() {
   return {
     targetLang: state.settings.targetLang,
     variant: $("selVariant").value,
+    evalSystem: $("selSystem").value,
     level: $("selLevel").value,
     scenario: $("selScenario").value,
     mode: $("selMode").value,
@@ -881,6 +1242,7 @@ function collectSettings() {
     sessionMinutes: Number($("selMinutes").value),
     dailyMinutes: state.settings.dailyMinutes,
     dailyBudgetUsd: state.settings.dailyBudgetUsd,
+    activeDocId: state.settings.activeDocId || "",
   };
 }
 function persistSettingsDebounced() {
@@ -898,12 +1260,45 @@ function persistSettingsDebounced() {
     } catch { /* ignore */ }
   }, 400);
 }
+function onLangChange(lang) {
+  state.settings.targetLang = lang;
+  const ids = state.meta.langs.find((x) => x.code === lang)?.systems || [];
+  if (!ids.includes(state.settings.evalSystem) && ids.length) {
+    state.settings.evalSystem = ids[0];
+    const cur = profileOf(state.settings.level);
+    const sys = systemInfo(ids[0]);
+    const match = sys?.levels?.find((l) => profileOf(l.code)?.cefr === cur?.cefr);
+    state.settings.level = match ? match.code : sys?.defaultLevel || state.settings.level;
+  }
+  const def = state.meta.langs.find((x) => x.code === lang)?.defaultVariant;
+  renderVariants(lang, def);
+  renderSetup();
+  persistSettingsDebounced();
+}
+function onSystemChange(systemId) {
+  state.settings.evalSystem = systemId;
+  const sys = systemInfo(systemId);
+  if (sys && !sys.levels.some((l) => l.code === state.settings.level)) {
+    const cur = profileOf(state.settings.level);
+    const match = sys.levels.find((l) => profileOf(l.code)?.cefr === cur?.cefr);
+    state.settings.level = match ? match.code : sys.defaultLevel;
+  }
+  renderSetup();
+  persistSettingsDebounced();
+}
+function onLevelChange(code) {
+  state.settings.level = code;
+  const prof = profileOf(code);
+  if (prof?.system && prof.system !== state.settings.evalSystem) state.settings.evalSystem = prof.system;
+  renderSetup();
+  persistSettingsDebounced();
+}
 
 /* ============================ 对话输入 ============================ */
 function sendTypedText(text) {
   const t = String(text || "").trim();
   if (!t) return;
-  if (state.ended) { showToast("会话已结束"); return; }
+  if (state.ended || state.stopping) { showToast("会话已结束或正在结束"); return; }
   if (!state.ws || state.ws.readyState !== 1) { showToast("连接尚未就绪，请稍候"); return; }
   const playedMs = flushPlayback();
   const aid = playedMs > 0
@@ -927,8 +1322,11 @@ async function openHistory() {
     if (!sessions.length) { list.innerHTML = '<p class="empty">还没有练习记录。</p>'; return; }
     list.innerHTML = sessions
       .map((s) => {
-        const title = `${langName(s.target_lang)} · ${variantLabel(s.target_lang, s.variant)} · ${s.level} · ${scenarioLabel(s.scenario)}`;
-        const meta = `${fmtDate(s.started_at)} · ${s.turn_count} 轮 · $${Number(s.cost_usd || 0).toFixed(4)}${s.status === "ended" ? "" : " · " + esc(s.status)}`;
+        const title = `${langName(s.target_lang)} · ${variantLabel(s.target_lang, s.variant)} · ${profileLabel(s.level)}${s.eval_system ? "（" + systemShort(s.eval_system) + "）" : ""} · ${scenarioLabel(s.scenario)}`;
+        const score = s.overall_score !== null && s.overall_score !== undefined
+          ? ` · 评估 ${s.overall_score}${s.estimated_level ? "（" + s.estimated_level + "）" : ""}`
+          : "";
+        const meta = `${fmtDate(s.started_at)} · ${s.turn_count} 轮 · $${Number(s.cost_usd || 0).toFixed(4)}${score}${s.status === "ended" ? "" : " · " + esc(s.status)}`;
         return `<div class="hist-item" data-id="${esc(s.id)}">
           <div><div><b>${esc(title)}</b></div><div class="meta">${esc(meta)}</div><div class="prev">${esc(s.preview || "（无文字）")}</div></div>
           <div class="meta">${esc(modeLabel(s.mode))} ▸</div>
@@ -953,7 +1351,7 @@ async function openDetail(id) {
     const res = await fetch(`/api/sessions/${encodeURIComponent(id)}`);
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const d = await res.json();
-    $("detailTitle").textContent = `${langName(d.target_lang)} · ${variantLabel(d.target_lang, d.variant)} · ${d.level} · ${scenarioLabel(d.scenario)} · ${fmtDate(d.started_at)}`;
+    $("detailTitle").textContent = `${langName(d.target_lang)} · ${variantLabel(d.target_lang, d.variant)} · ${profileLabel(d.level)}${d.eval_system ? "（" + systemShort(d.eval_system) + "）" : ""} · ${scenarioLabel(d.scenario)} · ${fmtDate(d.started_at)}`;
     const blocks = [];
     let cur = null;
     for (const t of d.turns || []) {
@@ -968,9 +1366,15 @@ async function openDetail(id) {
       }
     }
     const head = `<p class="hint">费用 ≈ $${Number(d.cost_usd || 0).toFixed(4)} · 状态 ${esc(d.status)} · 模型 ${esc(d.model)} · 音色 ${esc(d.voice)}</p>`;
-    if (!blocks.length) { body.innerHTML = head + '<p class="empty">该会话没有文字记录。</p>'; return; }
+    const assessHtml = d.assessment
+      ? `<div class="detail-assess"><h4>水平评估</h4>${assessmentCardHtml(d.assessment, d.doc_coverage)}</div>`
+      : d.doc_coverage
+        ? `<div class="detail-assess"><h4>文档知识点覆盖</h4>${coverageHtml(d.doc_coverage)}</div>`
+        : "";
+    if (!blocks.length) { body.innerHTML = head + assessHtml + '<p class="empty">该会话没有文字记录。</p>'; return; }
     body.innerHTML =
       head +
+      assessHtml +
       blocks
         .map((b) => {
           const parts = [];
@@ -1009,22 +1413,29 @@ function bindSetupControls() {
   $("segLang").addEventListener("click", (ev) => {
     const b = ev.target.closest("button[data-lang]");
     if (!b) return;
-    const lang = b.dataset.lang;
-    state.settings.targetLang = lang;
-    for (const x of $("segLang").querySelectorAll("button")) x.classList.toggle("active", x === b);
-    const def = state.meta.langs.find((x) => x.code === lang)?.defaultVariant;
-    renderVariants(lang, def);
-    persistSettingsDebounced();
+    onLangChange(b.dataset.lang);
   });
   $("selVariant").addEventListener("change", persistSettingsDebounced);
-  $("selLevel").addEventListener("change", persistSettingsDebounced);
+  $("selSystem").addEventListener("change", () => onSystemChange($("selSystem").value));
+  $("selLevel").addEventListener("change", () => onLevelChange($("selLevel").value));
   $("selScenario").addEventListener("change", () => { updateScenarioHint(); persistSettingsDebounced(); });
   $("selMode").addEventListener("change", persistSettingsDebounced);
   $("selVoice").addEventListener("change", persistSettingsDebounced);
   $("selMinutes").addEventListener("change", persistSettingsDebounced);
+  $("selDoc").addEventListener("change", () => setActiveDoc($("selDoc").value));
   $("rngSpeed").addEventListener("input", () => {
     $("speedVal").textContent = `${Number($("rngSpeed").value).toFixed(2).replace(/0$/, "")}×`;
     persistSettingsDebounced();
+  });
+  $("btnUploadDoc").addEventListener("click", () => $("fileDoc").click());
+  $("btnUploadDoc2").addEventListener("click", () => $("fileDoc").click());
+  $("btnManageDocs").addEventListener("click", openDocs);
+  $("btnDocs").addEventListener("click", openDocs);
+  $("btnCloseDocs").addEventListener("click", () => $("dlgDocs").close());
+  $("fileDoc").addEventListener("change", () => {
+    const f = $("fileDoc").files?.[0];
+    $("fileDoc").value = "";
+    if (f) uploadDocFile(f);
   });
   $("btnStart").addEventListener("click", startSession);
 }
@@ -1055,7 +1466,7 @@ function bindSessionControls() {
   $("btnCloseVocab").addEventListener("click", () => $("dlgVocab").close());
   $("btnCloseDetail").addEventListener("click", () => $("dlgDetail").close());
   $("btnClearSessions").addEventListener("click", async () => {
-    if (!confirm("确定清空所有会话、对话与纠错记录吗？（生词本与设置保留，不可恢复）")) return;
+    if (!confirm("确定清空所有会话、对话与纠错记录吗？（生词本、文档与设置保留，不可恢复）")) return;
     try {
       await fetch("/api/data/clear", {
         method: "POST",
@@ -1094,6 +1505,7 @@ async function init() {
   }
   renderSetup();
   updateUsagePill(state.meta.today.minutes, state.meta.today.costUsd, false);
+  if ((state.meta.docs || []).some((d) => d.status === "pending" || d.status === "extracting")) startDocsPolling();
   if (state.meta.provider === "mock") {
     showBanner("未检测到 OPENAI_API_KEY：当前为「模拟模式」，可体验文字对话流程；在项目根目录 .env 填入 OPENAI_API_KEY 并重启后，即可启用真实语音与逐轮纠错。", "", true);
   }

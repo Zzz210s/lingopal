@@ -39,10 +39,21 @@ export interface AppConfig {
   transcribeModel: string;
   transcribeLanguages: string[];
   coachModel: string;
+  assessModel: string;
+  extractModel: string;
   voice: string;
   speed: number;
   providerPreference: string;
 }
+
+/** Document ingestion limits. */
+export const DOC_LIMITS = {
+  maxBytes: 10 * 1024 * 1024,
+  maxChars: 300_000,
+  maxKps: 400,
+  chunkChars: 3000,
+  chunkOverlap: 200,
+};
 
 export function loadConfig(): AppConfig {
   const key = (process.env.OPENAI_API_KEY || "").trim();
@@ -59,6 +70,8 @@ export function loadConfig(): AppConfig {
       .map((s) => s.trim())
       .filter(Boolean),
     coachModel: process.env.COACH_MODEL || "gpt-4o-mini",
+    assessModel: process.env.ASSESS_MODEL || "gpt-5.4-mini",
+    extractModel: process.env.EXTRACT_MODEL || "gpt-5.4-mini",
     voice: process.env.VOICE || "marin",
     speed: Number(process.env.VOICE_SPEED || 1.0),
     providerPreference: (process.env.VOICE_PROVIDER || "auto").toLowerCase(),

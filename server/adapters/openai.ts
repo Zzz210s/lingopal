@@ -25,6 +25,7 @@ export class OpenAIRealtimeAdapter implements VoiceAdapter {
   private ready = false;
   private closing = false;
   private activeResponseId: string | null = null;
+  private instructions: string;
   /** Outbound frames queued while the upstream socket is still CONNECTING. */
   private outbox: string[] = [];
   /** Typed input requested a response while a previous one was being cancelled. */
@@ -35,6 +36,7 @@ export class OpenAIRealtimeAdapter implements VoiceAdapter {
     this.opts = opts;
     this.apiKey = opts.apiKey;
     this.realtimeUrl = opts.realtimeUrl;
+    this.instructions = opts.instructions;
   }
 
   private emit(ev: AdapterEvent): void {
@@ -132,7 +134,7 @@ export class OpenAIRealtimeAdapter implements VoiceAdapter {
         type: "realtime",
         model: o.model,
         output_modalities: ["audio"],
-        instructions: o.instructions,
+        instructions: this.instructions,
         audio: {
           input,
           output: {
@@ -320,6 +322,13 @@ export class OpenAIRealtimeAdapter implements VoiceAdapter {
       default:
         return;
     }
+  }
+
+  updateInstructions(instructions: string): void {
+    if (!instructions || instructions === this.instructions) return;
+    this.instructions = instructions;
+    // Safe to send at any time: applies to subsequent responses without disturbing an in-flight one.
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) this.sendSessionUpdate();
   }
 
   sendAudio(b64: string): void {

@@ -3,11 +3,20 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { ROOT } from "./config.ts";
-import { LANGS, SCENARIOS } from "./prompt.ts";
+import {
+  LANGS,
+  SCENARIOS,
+  LEVEL_PROFILES,
+  EVAL_SYSTEMS,
+  systemsForLang,
+  normalizeLevelCode,
+  type EvalSystem,
+} from "./prompt.ts";
 
 export interface Settings {
   targetLang: "en" | "es";
   variant: string;
+  evalSystem: EvalSystem;
   level: string;
   scenario: string;
   mode: "immersion" | "scaffold";
@@ -16,6 +25,7 @@ export interface Settings {
   sessionMinutes: number;
   dailyMinutes: number;
   dailyBudgetUsd: number;
+  activeDocId: string;
 }
 
 export interface SessionRow {
@@ -23,6 +33,8 @@ export interface SessionRow {
   target_lang: string;
   variant: string;
   level: string;
+  eval_system: string | null;
+  doc_id: string | null;
   scenario: string;
   mode: string;
   provider: string;
@@ -64,9 +76,100 @@ export interface CoachReport {
   translation_zh: string;
   new_vocab: { term: string; pos: string; meaning_zh: string; example: string }[];
   next_hint_zh: string;
+  level_signal?: "on" | "above" | "below";
+  kp_used?: { id: number; ok: boolean }[];
+}
+
+export interface DocRow {
+  id: string;
+  title: string;
+  filename: string;
+  mime: string;
+  size_bytes: number;
+  char_count: number;
+  lang: string;
+  status: string;
+  progress_done: number;
+  progress_total: number;
+  kp_count: number;
+  cost_usd: number;
+  error: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface KpRow {
+  id: number;
+  doc_id: string;
+  seq: number;
+  kind: string;
+  term: string;
+  meaning_zh: string;
+  example: string;
+  note: string;
+  level_hint: string;
+  source_chunk_idx: number | null;
+  source_quote: string;
+}
+
+export interface KpStateRow {
+  kp_id: number;
+  doc_id: string;
+  status: number;
+  exposures: number;
+  attempts: number;
+  productions: number;
+  last_seen: string | null;
+  last_ok: number | null;
+  sessions_seen: string;
+  next_review: string | null;
+}
+
+export interface KpWithState extends KpRow {
+  status: number;
+  exposures: number;
+  attempts: number;
+  productions: number;
+  last_seen: string | null;
+  last_ok: number | null;
+  sessions_seen: string[];
+  next_review: string | null;
+}
+
+export interface DocCoverage {
+  total: number;
+  mastered: number;
+  learning: number;
+  unseen: number;
+}
+
+export interface AssessmentPayload {
+  criteria: { key: string; labelZh: string; score: number | null; evidence: string[]; comment_zh: string }[];
+  overall: { score: number; label: string; pass: boolean };
+  estimated_level: string;
+  tutor_compliance: { score: number; violations: string[]; comment_zh: string };
+  strengths_zh: string[];
+  next_steps_zh: string[];
+  confidence: "low" | "medium" | "high";
+  note_zh: string;
+}
+
+export interface PlacementPayload {
+  estimated_level: string;
+  recommended_level: string;
+  confidence: "low" | "medium" | "high";
+  summary_zh: string;
+  rationale_zh: string[];
 }
 
 let db: DatabaseSync | null = null;
+
+function ensureColumn(d: DatabaseSync, table: string, column: string, decl: string): void {
+  const cols = d.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[];
+  if (!cols.some((c) => c.name === column)) {
+    d.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${decl}`);
+  }
+}
 
 export function initDb(file?: string): DatabaseSync {
   if (db) return db;
@@ -92,7 +195,9 @@ export function initDb(file?: string): DatabaseSync {
       ended_at TEXT,
       cost_usd REAL NOT NULL DEFAULT 0,
       status TEXT NOT NULL DEFAULT 'active',
-      summary TEXT
+      summary TEXT,
+      eval_system TEXT,
+      doc_id TEXT
     );
     CREATE TABLE IF NOT EXISTS turns (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -129,9 +234,83 @@ export function initDb(file?: string): DatabaseSync {
       key TEXT PRIMARY KEY,
       value TEXT NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS docs (
+      id TEXT PRIMARY KEY,
+      title TEXT NOT NULL,
+      filename TEXT NOT NULL,
+      mime TEXT NOT NULL DEFAULT '',
+      size_bytes INTEGER NOT NULL DEFAULT 0,
+      char_count INTEGER NOT NULL DEFAULT 0,
+      lang TEXT NOT NULL DEFAULT 'other',
+      status TEXT NOT NULL DEFAULT 'pending',
+      progress_done INTEGER NOT NULL DEFAULT 0,
+      progress_total INTEGER NOT NULL DEFAULT 0,
+      kp_count INTEGER NOT NULL DEFAULT 0,
+      cost_usd REAL NOT NULL DEFAULT 0,
+      error TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS doc_chunks (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      doc_id TEXT NOT NULL,
+      idx INTEGER NOT NULL,
+      text TEXT NOT NULL,
+      char_count INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE TABLE IF NOT EXISTS kp (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      doc_id TEXT NOT NULL,
+      seq INTEGER NOT NULL,
+      kind TEXT NOT NULL,
+      term TEXT NOT NULL,
+      meaning_zh TEXT NOT NULL DEFAULT '',
+      example TEXT NOT NULL DEFAULT '',
+      note TEXT NOT NULL DEFAULT '',
+      level_hint TEXT NOT NULL DEFAULT '',
+      source_chunk_idx INTEGER,
+      source_quote TEXT NOT NULL DEFAULT ''
+    );
+    CREATE TABLE IF NOT EXISTS kp_state (
+      kp_id INTEGER PRIMARY KEY,
+      doc_id TEXT NOT NULL,
+      status INTEGER NOT NULL DEFAULT 0,
+      exposures INTEGER NOT NULL DEFAULT 0,
+      attempts INTEGER NOT NULL DEFAULT 0,
+      productions INTEGER NOT NULL DEFAULT 0,
+      last_seen TEXT,
+      last_ok INTEGER,
+      sessions_seen TEXT NOT NULL DEFAULT '[]',
+      next_review TEXT
+    );
+    CREATE TABLE IF NOT EXISTS assessments (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      session_id TEXT NOT NULL,
+      system TEXT,
+      level_code TEXT,
+      payload_json TEXT NOT NULL,
+      overall_score REAL,
+      estimated_level TEXT,
+      created_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS placements (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      session_id TEXT,
+      system TEXT,
+      estimated_level TEXT,
+      recommended_level TEXT,
+      payload_json TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
     CREATE INDEX IF NOT EXISTS idx_turns_session ON turns(session_id, idx);
     CREATE INDEX IF NOT EXISTS idx_coaches_session ON coaches(session_id, turn_id);
+    CREATE INDEX IF NOT EXISTS idx_chunks_doc ON doc_chunks(doc_id, idx);
+    CREATE INDEX IF NOT EXISTS idx_kp_doc ON kp(doc_id, seq);
+    CREATE INDEX IF NOT EXISTS idx_kpstate_doc ON kp_state(doc_id, status);
+    CREATE INDEX IF NOT EXISTS idx_assess_session ON assessments(session_id);
   `);
+  ensureColumn(db, "sessions", "eval_system", "TEXT");
+  ensureColumn(db, "sessions", "doc_id", "TEXT");
   return db;
 }
 
@@ -151,7 +330,8 @@ export function defaultSettings(cfgVoice: string, cfgSpeed: number): Settings {
   return {
     targetLang: "es",
     variant: "es-ES",
-    level: "A2",
+    evalSystem: "dele",
+    level: "dele-a2",
     scenario: "free_talk",
     mode: "immersion",
     voice: cfgVoice,
@@ -159,7 +339,26 @@ export function defaultSettings(cfgVoice: string, cfgSpeed: number): Settings {
     sessionMinutes: 15,
     dailyMinutes: 30,
     dailyBudgetUsd: 3,
+    activeDocId: "",
   };
+}
+
+/** Make sure evalSystem/level/variant are coherent with targetLang (also migrates legacy CEFR values). */
+export function coerceSettings(s: Settings): Settings {
+  const out: Settings = { ...s };
+  if (out.targetLang !== "en" && out.targetLang !== "es") out.targetLang = "es";
+  const systems = systemsForLang(out.targetLang);
+  if (!systems.includes(out.evalSystem)) out.evalSystem = systems[0];
+  const prof = LEVEL_PROFILES[out.level];
+  if (!prof || prof.system !== out.evalSystem) {
+    out.level = normalizeLevelCode(out.targetLang, out.level, out.evalSystem);
+    const p2 = LEVEL_PROFILES[out.level];
+    if (p2 && systems.includes(p2.system)) out.evalSystem = p2.system;
+  }
+  const langDef = LANGS[out.targetLang];
+  if (!langDef.variants.some((v) => v.code === out.variant)) out.variant = langDef.defaultVariant;
+  if (typeof out.activeDocId !== "string") out.activeDocId = "";
+  return out;
 }
 
 export function getSettings(defaults: Settings): Settings {
@@ -173,11 +372,10 @@ export function getSettings(defaults: Settings): Settings {
       /* ignore corrupt value */
     }
   }
-  return out;
+  return coerceSettings(out);
 }
 
 const ALLOWED_LANGS = ["en", "es"];
-const ALLOWED_LEVELS = ["A1", "A2", "B1", "B2", "C1", "C2"];
 const ALLOWED_MODES = ["immersion", "scaffold"];
 
 export function validateSettingsPatch(patch: Record<string, unknown>, base: Settings): Settings {
@@ -186,14 +384,40 @@ export function validateSettingsPatch(patch: Record<string, unknown>, base: Sett
     const n = Number(v);
     return Number.isFinite(n) && n >= min && n <= max ? n : null;
   };
-  if (typeof patch.targetLang === "string" && ALLOWED_LANGS.includes(patch.targetLang)) out.targetLang = patch.targetLang as Settings["targetLang"];
+  if (typeof patch.targetLang === "string" && ALLOWED_LANGS.includes(patch.targetLang)) {
+    out.targetLang = patch.targetLang as Settings["targetLang"];
+  }
+  const systems = systemsForLang(out.targetLang);
+  if (typeof patch.evalSystem === "string" && systems.includes(patch.evalSystem as EvalSystem)) {
+    out.evalSystem = patch.evalSystem as EvalSystem;
+    const prof = LEVEL_PROFILES[out.level];
+    if (!prof || prof.system !== out.evalSystem) {
+      out.level = normalizeLevelCode(out.targetLang, prof?.cefr ?? out.level, out.evalSystem);
+    }
+  } else if (!systems.includes(out.evalSystem)) {
+    out.evalSystem = systems[0];
+  }
+  if (typeof patch.level === "string") {
+    const prof = LEVEL_PROFILES[patch.level.trim()];
+    if (prof && systems.includes(prof.system)) {
+      out.level = prof.code;
+      out.evalSystem = prof.system;
+    } else {
+      // Legacy CEFR value or unknown: map to the current system.
+      const mapped = normalizeLevelCode(out.targetLang, patch.level, out.evalSystem);
+      const p2 = LEVEL_PROFILES[mapped];
+      if (p2 && systems.includes(p2.system)) {
+        out.level = mapped;
+        out.evalSystem = p2.system;
+      }
+    }
+  }
   const langDef = LANGS[out.targetLang];
   if (typeof patch.variant === "string" && langDef.variants.some((v) => v.code === patch.variant)) {
     out.variant = patch.variant;
   }
   // Keep the variant valid for the (possibly switched) language.
   if (!langDef.variants.some((v) => v.code === out.variant)) out.variant = langDef.defaultVariant;
-  if (typeof patch.level === "string" && ALLOWED_LEVELS.includes(patch.level)) out.level = patch.level;
   if (typeof patch.scenario === "string" && SCENARIOS.some((s) => s.id === patch.scenario)) out.scenario = patch.scenario;
   if (typeof patch.mode === "string" && ALLOWED_MODES.includes(patch.mode)) out.mode = patch.mode as Settings["mode"];
   if (typeof patch.voice === "string" && /^[a-zA-Z0-9_-]{2,30}$/.test(patch.voice)) out.voice = patch.voice;
@@ -203,9 +427,13 @@ export function validateSettingsPatch(patch: Record<string, unknown>, base: Sett
   if (sm !== null) out.sessionMinutes = Math.round(sm);
   const dm = num(patch.dailyMinutes, 1, 600);
   if (dm !== null) out.dailyMinutes = Math.round(dm);
-  const db = num(patch.dailyBudgetUsd, 0, 1000);
-  if (db !== null) out.dailyBudgetUsd = db;
-  return out;
+  const budget = num(patch.dailyBudgetUsd, 0, 1000);
+  if (budget !== null) out.dailyBudgetUsd = budget;
+  if (typeof patch.activeDocId === "string") {
+    const id = patch.activeDocId.trim();
+    if (id === "" || /^[A-Za-z0-9-]{8,64}$/.test(id)) out.activeDocId = id;
+  }
+  return coerceSettings(out);
 }
 
 export function saveSettings(s: Settings): void {
@@ -219,6 +447,8 @@ export function createSession(input: {
   target_lang: string;
   variant: string;
   level: string;
+  eval_system?: string;
+  doc_id?: string;
   scenario: string;
   mode: string;
   provider: string;
@@ -229,6 +459,8 @@ export function createSession(input: {
   const row: SessionRow = {
     id: randomUUID(),
     ...input,
+    eval_system: input.eval_system ?? LEVEL_PROFILES[input.level]?.system ?? null,
+    doc_id: input.doc_id || null,
     started_at: new Date().toISOString(),
     ended_at: null,
     cost_usd: 0,
@@ -237,11 +469,11 @@ export function createSession(input: {
   };
   getDb()
     .prepare(
-      `INSERT INTO sessions(id, target_lang, variant, level, scenario, mode, provider, model, voice, speed, started_at, ended_at, cost_usd, status, summary)
-       VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO sessions(id, target_lang, variant, level, eval_system, doc_id, scenario, mode, provider, model, voice, speed, started_at, ended_at, cost_usd, status, summary)
+       VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .run(
-      row.id, row.target_lang, row.variant, row.level, row.scenario, row.mode,
+      row.id, row.target_lang, row.variant, row.level, row.eval_system, row.doc_id, row.scenario, row.mode,
       row.provider, row.model, row.voice, row.speed, row.started_at, row.ended_at,
       row.cost_usd, row.status, row.summary,
     );
@@ -301,7 +533,297 @@ export function addVocab(term: string, lang: string, pos: string, meaningZh: str
     .run(term, lang, pos, meaningZh, example, new Date().toISOString());
 }
 
-export function getSessionDetail(id: string): (SessionRow & { turns: (TurnRow & { coach?: CoachReport | null })[] }) | null {
+/* ------------------------------------------------------------------ */
+/* Documents & knowledge points                                         */
+/* ------------------------------------------------------------------ */
+
+export function createDoc(input: { title: string; filename: string; mime: string; size_bytes: number; char_count: number }): DocRow {
+  const now = new Date().toISOString();
+  const row: DocRow = {
+    id: randomUUID(),
+    title: input.title,
+    filename: input.filename,
+    mime: input.mime,
+    size_bytes: input.size_bytes,
+    char_count: input.char_count,
+    lang: "other",
+    status: "pending",
+    progress_done: 0,
+    progress_total: 0,
+    kp_count: 0,
+    cost_usd: 0,
+    error: null,
+    created_at: now,
+    updated_at: now,
+  };
+  getDb()
+    .prepare(
+      `INSERT INTO docs(id, title, filename, mime, size_bytes, char_count, lang, status, progress_done, progress_total, kp_count, cost_usd, error, created_at, updated_at)
+       VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    )
+    .run(row.id, row.title, row.filename, row.mime, row.size_bytes, row.char_count, row.lang, row.status, row.progress_done, row.progress_total, row.kp_count, row.cost_usd, row.error, row.created_at, row.updated_at);
+  return row;
+}
+
+export function getDocRow(id: string): DocRow | null {
+  const r = getDb().prepare("SELECT * FROM docs WHERE id = ?").get(id) as DocRow | undefined;
+  return r ? { ...r } : null;
+}
+
+export function listDocs(): (DocRow & { coverage: DocCoverage })[] {
+  const rows = getDb().prepare("SELECT * FROM docs ORDER BY created_at DESC").all() as unknown as DocRow[];
+  return rows.map((r) => ({ ...r, coverage: getDocCoverage(r.id) }));
+}
+
+export function updateDoc(id: string, patch: Partial<Pick<DocRow, "status" | "lang" | "progress_done" | "progress_total" | "kp_count" | "cost_usd" | "error">>): void {
+  const cur = getDocRow(id);
+  if (!cur) return;
+  const next = { ...cur, ...patch, updated_at: new Date().toISOString() };
+  getDb()
+    .prepare("UPDATE docs SET status = ?, lang = ?, progress_done = ?, progress_total = ?, kp_count = ?, cost_usd = ?, error = ?, updated_at = ? WHERE id = ?")
+    .run(next.status, next.lang, next.progress_done, next.progress_total, next.kp_count, next.cost_usd, next.error, next.updated_at, id);
+}
+
+export function addDocChunks(docId: string, chunks: string[]): void {
+  const stmt = getDb().prepare("INSERT INTO doc_chunks(doc_id, idx, text, char_count) VALUES(?, ?, ?, ?)");
+  chunks.forEach((text, idx) => stmt.run(docId, idx, text, text.length));
+}
+
+export function listDocChunks(docId: string): { idx: number; text: string }[] {
+  return getDb().prepare("SELECT idx, text FROM doc_chunks WHERE doc_id = ? ORDER BY idx ASC").all(docId) as unknown as { idx: number; text: string }[];
+}
+
+export function addKps(
+  docId: string,
+  items: { kind: string; term: string; meaning_zh: string; example: string; note: string; level_hint: string; source_chunk_idx?: number | null; source_quote?: string }[],
+): number {
+  const d = getDb();
+  const stmt = d.prepare(
+    `INSERT INTO kp(doc_id, seq, kind, term, meaning_zh, example, note, level_hint, source_chunk_idx, source_quote)
+     VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  );
+  const stStmt = d.prepare("INSERT OR IGNORE INTO kp_state(kp_id, doc_id, status) VALUES(?, ?, 0)");
+  const maxRow = d.prepare("SELECT COALESCE(MAX(seq), 0) AS m FROM kp WHERE doc_id = ?").get(docId) as { m: number };
+  let seq = maxRow?.m || 0;
+  let added = 0;
+  for (const it of items) {
+    seq += 1;
+    const info = stmt.run(docId, seq, it.kind, it.term, it.meaning_zh || "", it.example || "", it.note || "", it.level_hint || "", it.source_chunk_idx ?? null, it.source_quote || "");
+    stStmt.run(Number(info.lastInsertRowid), docId);
+    added += 1;
+  }
+  if (added > 0) {
+    const c = d.prepare("SELECT COUNT(*) AS n FROM kp WHERE doc_id = ?").get(docId) as { n: number };
+    d.prepare("UPDATE docs SET kp_count = ?, updated_at = ? WHERE id = ?").run(c?.n || 0, new Date().toISOString(), docId);
+  }
+  return added;
+}
+
+function parseKpWithState(r: any): KpWithState {
+  let seen: string[] = [];
+  try {
+    const v = JSON.parse(r.sessions_seen || "[]");
+    if (Array.isArray(v)) seen = v.map(String);
+  } catch { /* ignore */ }
+  return {
+    id: r.id,
+    doc_id: r.doc_id,
+    seq: r.seq,
+    kind: r.kind,
+    term: r.term,
+    meaning_zh: r.meaning_zh || "",
+    example: r.example || "",
+    note: r.note || "",
+    level_hint: r.level_hint || "",
+    source_chunk_idx: r.source_chunk_idx ?? null,
+    source_quote: r.source_quote || "",
+    status: r.status ?? 0,
+    exposures: r.exposures ?? 0,
+    attempts: r.attempts ?? 0,
+    productions: r.productions ?? 0,
+    last_seen: r.last_seen ?? null,
+    last_ok: r.last_ok ?? null,
+    sessions_seen: seen,
+    next_review: r.next_review ?? null,
+  };
+}
+
+export function listKps(docId: string): KpWithState[] {
+  const rows = getDb()
+    .prepare(
+      `SELECT kp.*, ks.status, ks.exposures, ks.attempts, ks.productions, ks.last_seen, ks.last_ok, ks.sessions_seen, ks.next_review
+       FROM kp LEFT JOIN kp_state ks ON ks.kp_id = kp.id
+       WHERE kp.doc_id = ? ORDER BY kp.seq ASC`,
+    )
+    .all(docId) as any[];
+  return rows.map(parseKpWithState);
+}
+
+export function getDocDetail(id: string): (DocRow & { coverage: DocCoverage; chunk_count: number; kps: KpWithState[] }) | null {
+  const doc = getDocRow(id);
+  if (!doc) return null;
+  const chunkCount = (getDb().prepare("SELECT COUNT(*) AS n FROM doc_chunks WHERE doc_id = ?").get(id) as { n: number })?.n || 0;
+  return {
+    ...doc,
+    coverage: getDocCoverage(id),
+    chunk_count: chunkCount,
+    kps: listKps(id),
+  };
+}
+
+export function getDocCoverage(docId: string): DocCoverage {
+  const rows = getDb()
+    .prepare(
+      `SELECT ks.status, COUNT(*) AS n FROM kp LEFT JOIN kp_state ks ON ks.kp_id = kp.id WHERE kp.doc_id = ? GROUP BY ks.status`,
+    )
+    .all(docId) as { status: number | null; n: number }[];
+  let total = 0, mastered = 0, learning = 0, unseen = 0;
+  for (const r of rows) {
+    const n = Number(r.n) || 0;
+    total += n;
+    const st = r.status ?? 0;
+    if (st >= 4) mastered += n;
+    else if (st >= 1) learning += n;
+    else unseen += n;
+  }
+  return { total, mastered, learning, unseen };
+}
+
+export function deleteDoc(id: string): boolean {
+  const d = getDb();
+  const doc = getDocRow(id);
+  if (!doc) return false;
+  d.prepare("DELETE FROM kp_state WHERE doc_id = ?").run(id);
+  d.prepare("DELETE FROM kp WHERE doc_id = ?").run(id);
+  d.prepare("DELETE FROM doc_chunks WHERE doc_id = ?").run(id);
+  d.prepare("DELETE FROM docs WHERE id = ?").run(id);
+  return true;
+}
+
+/** Focus window: least-practised points first; mastered points only when review is due. */
+export function getKpWindow(docId: string, limit = 7): KpWithState[] {
+  const now = new Date().toISOString();
+  const rows = getDb()
+    .prepare(
+      `SELECT kp.*, ks.status, ks.exposures, ks.attempts, ks.productions, ks.last_seen, ks.last_ok, ks.sessions_seen, ks.next_review
+       FROM kp JOIN kp_state ks ON ks.kp_id = kp.id
+       WHERE kp.doc_id = ? AND (COALESCE(ks.status, 0) < 4 OR (ks.next_review IS NOT NULL AND ks.next_review <= ?))
+       ORDER BY COALESCE(ks.status, 0) ASC, COALESCE(ks.last_seen, '') ASC, kp.seq ASC
+       LIMIT ?`,
+    )
+    .all(docId, now, limit) as any[];
+  return rows.map(parseKpWithState);
+}
+
+export function markKpIntroduced(kpIds: number[]): void {
+  if (!kpIds.length) return;
+  const now = new Date().toISOString();
+  const stmt = getDb().prepare(
+    "UPDATE kp_state SET status = MAX(status, 1), exposures = exposures + 1, last_seen = COALESCE(last_seen, ?) WHERE kp_id = ?",
+  );
+  for (const id of kpIds) stmt.run(now, id);
+}
+
+export function recordKpUsage(docId: string, sessionId: string, used: { id: number; ok: boolean }[]): number {
+  const d = getDb();
+  let updated = 0;
+  const now = new Date();
+  const nowIso = now.toISOString();
+  for (const u of used) {
+    if (!u || typeof u.id !== "number") continue;
+    const row = d
+      .prepare(
+        `SELECT kp.id, ks.* FROM kp JOIN kp_state ks ON ks.kp_id = kp.id WHERE kp.id = ? AND kp.doc_id = ?`,
+      )
+      .get(u.id, docId) as any;
+    if (!row) continue;
+    const seen: string[] = (() => {
+      try { const v = JSON.parse(row.sessions_seen || "[]"); return Array.isArray(v) ? v.map(String) : []; } catch { return []; }
+    })();
+    if (!seen.includes(sessionId)) seen.push(sessionId);
+    let status = row.status ?? 0;
+    let attempts = row.attempts ?? 0;
+    let productions = row.productions ?? 0;
+    const ok = !!u.ok;
+    if (ok) {
+      productions += 1;
+      status = Math.max(status, 3);
+    } else {
+      attempts += 1;
+      status = Math.max(status, 2);
+    }
+    let nextReview: string | null = row.next_review ?? null;
+    if (ok && productions >= 2 && seen.length >= 2) {
+      status = 4;
+      const days = Math.pow(2, Math.min(productions - 2, 5));
+      nextReview = new Date(now.getTime() + days * 86400 * 1000).toISOString();
+    }
+    d.prepare(
+      `UPDATE kp_state SET status = ?, attempts = ?, productions = ?, last_seen = ?, last_ok = ?, sessions_seen = ?, next_review = ? WHERE kp_id = ?`,
+    ).run(status, attempts, productions, nowIso, ok ? 1 : 0, JSON.stringify(seen), nextReview, u.id);
+    updated += 1;
+  }
+  return updated;
+}
+
+/* ------------------------------------------------------------------ */
+/* Assessments & placements                                             */
+/* ------------------------------------------------------------------ */
+
+export function addAssessment(
+  sessionId: string,
+  system: string,
+  levelCode: string,
+  payload: AssessmentPayload,
+): number {
+  const info = getDb()
+    .prepare(
+      `INSERT INTO assessments(session_id, system, level_code, payload_json, overall_score, estimated_level, created_at)
+       VALUES(?, ?, ?, ?, ?, ?, ?)`,
+    )
+    .run(sessionId, system, levelCode, JSON.stringify(payload), payload.overall?.score ?? null, payload.estimated_level || "", new Date().toISOString());
+  return Number(info.lastInsertRowid);
+}
+
+export function getAssessmentBySession(sessionId: string): (AssessmentPayload & { id: number; system: string; level_code: string; created_at: string }) | null {
+  const r = getDb().prepare("SELECT * FROM assessments WHERE session_id = ? ORDER BY id DESC LIMIT 1").get(sessionId) as any;
+  if (!r) return null;
+  try {
+    const payload = JSON.parse(r.payload_json) as AssessmentPayload;
+    return { ...payload, id: r.id, system: r.system || "", level_code: r.level_code || "", created_at: r.created_at };
+  } catch {
+    return null;
+  }
+}
+
+export function addPlacement(sessionId: string | null, system: string, payload: PlacementPayload): number {
+  const info = getDb()
+    .prepare(
+      `INSERT INTO placements(session_id, system, estimated_level, recommended_level, payload_json, created_at)
+       VALUES(?, ?, ?, ?, ?, ?)`,
+    )
+    .run(sessionId, system, payload.estimated_level || "", payload.recommended_level || "", JSON.stringify(payload), new Date().toISOString());
+  return Number(info.lastInsertRowid);
+}
+
+export function latestPlacement(system: string): (PlacementPayload & { id: number; session_id: string | null; system: string; created_at: string }) | null {
+  const r = getDb().prepare("SELECT * FROM placements WHERE system = ? ORDER BY id DESC LIMIT 1").get(system) as any;
+  if (!r) return null;
+  try {
+    const payload = JSON.parse(r.payload_json) as PlacementPayload;
+    return { ...payload, id: r.id, session_id: r.session_id ?? null, system: r.system || "", created_at: r.created_at };
+  } catch {
+    return null;
+  }
+}
+
+export function getSessionDetail(
+  id: string,
+): (SessionRow & {
+  turns: (TurnRow & { coach?: CoachReport | null })[];
+  assessment?: (AssessmentPayload & { id: number; system: string; level_code: string; created_at: string }) | null;
+  doc_coverage?: DocCoverage | null;
+}) | null {
   const s = getSessionRow(id);
   if (!s) return null;
   const turns = getDb().prepare("SELECT * FROM turns WHERE session_id = ? ORDER BY idx ASC").all(id) as unknown as TurnRow[];
@@ -319,17 +841,21 @@ export function getSessionDetail(id: string): (SessionRow & { turns: (TurnRow & 
   return {
     ...s,
     turns: turns.map((t) => ({ ...t, ...(coachByTurn.get(t.id) || {}) })),
+    assessment: getAssessmentBySession(id),
+    doc_coverage: s.doc_id ? getDocCoverage(s.doc_id) : null,
   };
 }
 
-export function listSessions(limit = 100): (SessionRow & { turn_count: number; preview: string })[] {
+export function listSessions(limit = 100): (SessionRow & { turn_count: number; preview: string; overall_score: number | null; estimated_level: string | null })[] {
   const rows = getDb()
     .prepare(
       `SELECT s.*, (SELECT COUNT(*) FROM turns t WHERE t.session_id = s.id) AS turn_count,
-              COALESCE((SELECT t.text FROM turns t WHERE t.session_id = s.id AND t.role = 'user' ORDER BY t.idx ASC LIMIT 1), '') AS preview
+              COALESCE((SELECT t.text FROM turns t WHERE t.session_id = s.id AND t.role = 'user' ORDER BY t.idx ASC LIMIT 1), '') AS preview,
+              (SELECT a.overall_score FROM assessments a WHERE a.session_id = s.id ORDER BY a.id DESC LIMIT 1) AS overall_score,
+              (SELECT a.estimated_level FROM assessments a WHERE a.session_id = s.id ORDER BY a.id DESC LIMIT 1) AS estimated_level
        FROM sessions s ORDER BY s.started_at DESC LIMIT ?`,
     )
-    .all(limit) as unknown as (SessionRow & { turn_count: number; preview: string })[];
+    .all(limit) as unknown as (SessionRow & { turn_count: number; preview: string; overall_score: number | null; estimated_level: string | null })[];
   return rows.map((r) => ({ ...r }));
 }
 
@@ -349,6 +875,8 @@ export function todayUsage(): { minutes: number; costUsd: number } {
     ms += Math.max(0, Math.min(b - a, 2 * 3600 * 1000));
     cost += r.cost_usd || 0;
   }
+  const docCost = (getDb().prepare("SELECT COALESCE(SUM(cost_usd), 0) AS c FROM docs WHERE created_at >= ?").get(start.toISOString()) as { c: number })?.c || 0;
+  cost += docCost;
   return { minutes: ms / 60000, costUsd: cost };
 }
 
@@ -367,15 +895,24 @@ export function exportAll(): Record<string, unknown> {
     turns: d.prepare("SELECT * FROM turns ORDER BY id").all(),
     coaches: d.prepare("SELECT * FROM coaches ORDER BY id").all(),
     vocab: d.prepare("SELECT * FROM vocab ORDER BY id").all(),
+    docs: d.prepare("SELECT * FROM docs ORDER BY created_at").all(),
+    doc_chunks: d.prepare("SELECT * FROM doc_chunks ORDER BY id").all(),
+    kp: d.prepare("SELECT * FROM kp ORDER BY id").all(),
+    kp_state: d.prepare("SELECT * FROM kp_state ORDER BY kp_id").all(),
+    assessments: d.prepare("SELECT * FROM assessments ORDER BY id").all(),
+    placements: d.prepare("SELECT * FROM placements ORDER BY id").all(),
   };
 }
 
 export function clearAll(): void {
   const d = getDb();
-  d.exec("DELETE FROM coaches; DELETE FROM turns; DELETE FROM sessions; DELETE FROM vocab;");
+  d.exec(
+    "DELETE FROM coaches; DELETE FROM turns; DELETE FROM assessments; DELETE FROM placements; DELETE FROM sessions; DELETE FROM vocab; DELETE FROM kp_state; DELETE FROM kp; DELETE FROM doc_chunks; DELETE FROM docs;",
+  );
+  d.prepare("UPDATE settings SET value = ? WHERE key = 'activeDocId'").run(JSON.stringify(""));
 }
 
 export function clearSessionsOnly(): void {
   const d = getDb();
-  d.exec("DELETE FROM coaches; DELETE FROM turns; DELETE FROM sessions;");
+  d.exec("DELETE FROM coaches; DELETE FROM turns; DELETE FROM assessments; DELETE FROM placements; DELETE FROM sessions;");
 }

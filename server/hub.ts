@@ -6,10 +6,11 @@ import {
   estimateTranscribeCost,
   resolveProvider,
 } from "./config.ts";
-import { buildInstructions } from "./prompt.ts";
+import { buildInstructions, resolveLevelProfile } from "./prompt.ts";
 import { OpenAIRealtimeAdapter } from "./adapters/openai.ts";
 import { MockAdapter } from "./adapters/mock.ts";
 import { runCoach, type CoachResult } from "./coach.ts";
+import { mockAssessment, runAssessment } from "./assess.ts";
 import type { AdapterEvent, VoiceAdapter } from "./adapters/types.ts";
 
 interface Draft {
@@ -50,10 +51,14 @@ export function handleVoiceConnection(ws: WebSocket, sessionId: string, cfg: App
   }
   const settings = db.getSettings(db.defaultSettings(cfg.voice, cfg.speed));
   const sessionLimitMs = Math.max(1, settings.sessionMinutes) * 60 * 1000;
+  const lang = (session.target_lang === "en" ? "en" : "es") as "en" | "es";
+  const docId = session.doc_id || "";
+  const profile = resolveLevelProfile(lang, session.level, session.eval_system || undefined);
 
   let adapter: VoiceAdapter | null = null;
   let started = false;
   let closed = false;
+  let finishing = false;
   let readyAt = 0;
   let timer: NodeJS.Timeout | null = null;
   let draftSeq = 0;
@@ -65,10 +70,57 @@ export function handleVoiceConnection(ws: WebSocket, sessionId: string, cfg: App
   let speechStartedAtMs = 0;
   let transcribeDisabled = false;
   let anyTranscript = false;
+  const levelSignals = { on: 0, above: 0, below: 0 };
+  let focusKps = docId ? db.getKpWindow(docId, 7) : [];
+  let focusIds = focusKps.map((k) => k.id);
 
   const send = (obj: Record<string, unknown>): void => {
     if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(obj));
   };
+
+  function instructionsForWindow(): string {
+    return buildInstructions({
+      targetLang: lang,
+      variant: session.variant,
+      level: session.level,
+      scenario: session.scenario,
+      mode: session.mode as "immersion" | "scaffold",
+      focusKps: focusKps.map((k) => ({
+        id: k.id,
+        term: k.term,
+        kind: k.kind,
+        meaningZh: k.meaning_zh,
+        example: k.example,
+      })),
+    });
+  }
+
+  function focusPayload(): { id: number; term: string; kind: string; meaning_zh: string; status: number }[] {
+    return focusKps.map((k) => ({ id: k.id, term: k.term, kind: k.kind, meaning_zh: k.meaning_zh, status: k.status }));
+  }
+
+  function refreshFocusWindow(): void {
+    if (!docId) return;
+    const next = db.getKpWindow(docId, 7);
+    const nextIds = next.map((k) => k.id);
+    const changed = nextIds.length !== focusIds.length || nextIds.some((id, i) => id !== focusIds[i]);
+    if (!changed) return;
+    const fresh = next.filter((k) => k.status === 0 || k.exposures === 0);
+    if (fresh.length) db.markKpIntroduced(fresh.map((k) => k.id));
+    focusKps = db.getKpWindow(docId, 7);
+    focusIds = focusKps.map((k) => k.id);
+    try {
+      adapter?.updateInstructions(instructionsForWindow());
+    } catch {
+      /* ignore */
+    }
+    send({ type: "focus", kps: focusPayload(), coverage: db.getDocCoverage(docId) });
+  }
+
+  function sendDocProgress(): void {
+    if (!docId) return;
+    send({ type: "doc_progress", coverage: db.getDocCoverage(docId), focus: focusPayload() });
+  }
 
   function sendUsage(): void {
     const today = db.todayUsage();
@@ -131,7 +183,6 @@ export function handleVoiceConnection(ws: WebSocket, sessionId: string, cfg: App
     if (d.finalized || !d.done) return;
     const hasUser = d.typedText !== undefined || d.userItemId !== undefined;
     if (hasUser && d.userText === undefined && d.typedText === undefined) {
-      // When input transcription is disabled, no transcript will ever arrive.
       if (transcribeDisabled) {
         finalize(d);
         return;
@@ -170,7 +221,6 @@ export function handleVoiceConnection(ws: WebSocket, sessionId: string, cfg: App
     }
     while (recentTurns.length > 8) recentTurns.shift();
 
-    // transcription cost for the user audio of this turn (gpt-transcribe is per-minute)
     if (session.provider === "openai" && d.audioMs > 0) {
       addCost(estimateTranscribeCost(d.audioMs));
     }
@@ -189,6 +239,13 @@ export function handleVoiceConnection(ws: WebSocket, sessionId: string, cfg: App
     const turnId = userTurnId ?? assistantTurnId;
     if (userText !== undefined && userText !== "（未能识别）" && turnId) {
       const ctx = recentTurns.slice(-6, -2);
+      const focusSnapshot = focusKps.map((k) => ({
+        id: k.id,
+        term: k.term,
+        kind: k.kind,
+        meaningZh: k.meaning_zh,
+        example: k.example,
+      }));
       if (session.provider === "mock") {
         db.addCoach(sessionId, turnId, userText, MOCK_COACH.report);
         setTimeout(() => {
@@ -197,33 +254,92 @@ export function handleVoiceConnection(ws: WebSocket, sessionId: string, cfg: App
       } else {
         runCoach(
           {
-            targetLang: session.target_lang as "en" | "es",
+            targetLang: lang,
             variant: session.variant,
             level: session.level,
+            evalSystem: session.eval_system || profile.system,
             scenario: session.scenario,
             mode: session.mode,
             learnerText: userText,
             assistantText,
             history: ctx,
+            focusKps: focusSnapshot,
           },
           cfg,
         )
           .then((res) => {
-            if (closed) return;
             db.addCoach(sessionId, turnId, userText, res.report);
             for (const v of res.report.new_vocab) {
               db.addVocab(v.term, session.target_lang, v.pos, v.meaning_zh, v.example);
             }
             addCost(res.costUsd);
-            send({ type: "coach", turnId, data: res.report });
-            sendUsage();
+            if (res.report.level_signal && res.report.level_signal in levelSignals) {
+              levelSignals[res.report.level_signal] += 1;
+            }
+            if (docId && res.report.kp_used && res.report.kp_used.length) {
+              db.recordKpUsage(docId, sessionId, res.report.kp_used);
+              refreshFocusWindow();
+            }
+            if (!closed) {
+              send({ type: "coach", turnId, data: res.report });
+              sendUsage();
+              sendDocProgress();
+            }
           })
           .catch((err: unknown) => {
-            if (closed) return;
-            send({ type: "coach_error", turnId, message: err instanceof Error ? err.message : String(err) });
+            if (!closed) send({ type: "coach_error", turnId, message: err instanceof Error ? err.message : String(err) });
           });
       }
     }
+  }
+
+  async function assessAndSave(): Promise<{ data: db.AssessmentPayload | null; skipped?: string }> {
+    const detail = db.getSessionDetail(sessionId);
+    if (!detail) return { data: null, skipped: "会话不存在" };
+    const userTurns = detail.turns.filter((t) => t.role === "user" && t.text && t.text !== "（未能识别）").length;
+    if (!userTurns) return { data: null, skipped: "本会话没有可评估的学习者发言" };
+    if (session.provider === "mock") {
+      const payload = mockAssessment(profile, levelSignals, userTurns);
+      db.addAssessment(sessionId, profile.system, profile.code, payload);
+      return { data: payload };
+    }
+    const res = await runAssessment(sessionId, cfg);
+    addCost(res.costUsd);
+    return { data: res.payload };
+  }
+
+  async function finishSession(reason: string): Promise<void> {
+    if (finishing) return;
+    finishing = true;
+    if (timer) clearTimeout(timer);
+    timer = null;
+    try { adapter?.close(); } catch { /* ignore */ }
+    for (const d of drafts) {
+      if (!d.finalized) {
+        d.done = true;
+        finalize(d);
+      }
+    }
+    db.endSession(sessionId, "ended");
+    try {
+      const { data, skipped } = await assessAndSave();
+      if (data) {
+        send({
+          type: "assessment",
+          data,
+          system: profile.system,
+          level: profile.code,
+          doc_coverage: docId ? db.getDocCoverage(docId) : null,
+        });
+      } else {
+        send({ type: "assessment_skipped", reason: skipped || "未生成评估" });
+      }
+    } catch (err) {
+      send({ type: "assessment_error", message: err instanceof Error ? err.message : String(err) });
+    }
+    sendUsage();
+    send({ type: "session_ended", reason, doc_coverage: docId ? db.getDocCoverage(docId) : null });
+    try { ws.close(1000, "session ended"); } catch { /* ignore */ }
   }
 
   function onAdapterEvent(ev: AdapterEvent): void {
@@ -240,22 +356,24 @@ export function handleVoiceConnection(ws: WebSocket, sessionId: string, cfg: App
           targetLang: session.target_lang,
           variant: session.variant,
           level: session.level,
+          evalSystem: profile.system,
           scenario: session.scenario,
           mode: session.mode,
           sessionLimitSec: Math.round(sessionLimitMs / 1000),
+          docId: docId || null,
+          focus: focusPayload(),
+          docCoverage: docId ? db.getDocCoverage(docId) : null,
         });
         timer = setTimeout(() => {
-          if (closed) return;
+          if (closed || finishing) return;
           send({ type: "time_up" });
-          try { adapter?.close(); } catch { /* ignore */ }
-          db.endSession(sessionId, "ended");
+          void finishSession("time_up");
         }, sessionLimitMs);
         sendUsage();
         try { adapter?.begin(); } catch { /* ignore */ }
         return;
       }
       case "speech_started": {
-        // A previous utterance that finished but never got a response: save it as a user-only turn.
         for (const old of drafts) {
           if (old.finalized || old.done || old.responseId) continue;
           if (old.userItemId && old.userItemId !== ev.itemId && old.speechStoppedAt) {
@@ -263,7 +381,6 @@ export function handleVoiceConnection(ws: WebSocket, sessionId: string, cfg: App
             finalize(old);
           }
         }
-        // Barge-in: any in-flight assistant response is being interrupted.
         for (const x of drafts) {
           if (x.responseId && !x.done && !x.finalized) x.interrupted = true;
         }
@@ -282,9 +399,6 @@ export function handleVoiceConnection(ws: WebSocket, sessionId: string, cfg: App
         return;
       }
       case "speech_stopped": {
-        if (ev.itemId && pendingUserTexts.has(ev.itemId)) {
-          // Usually handled in speech_started; kept for adapters that emit transcripts first.
-        }
         let d = ev.itemId ? findDraftByUser(ev.itemId) : undefined;
         if (d && d.finalized) {
           send({ type: "speech_stopped", itemId: ev.itemId });
@@ -333,7 +447,6 @@ export function handleVoiceConnection(ws: WebSocket, sessionId: string, cfg: App
       case "response_started": {
         let d = ev.responseId ? findDraftByResponse(ev.responseId) : undefined;
         if (!d) {
-          // Prefer the most recent draft with user input but no response yet.
           for (let i = drafts.length - 1; i >= 0; i--) {
             const x = drafts[i];
             if (!x.finalized && !x.done && !x.responseId && (x.userItemId || x.typedText !== undefined)) {
@@ -420,6 +533,7 @@ export function handleVoiceConnection(ws: WebSocket, sessionId: string, cfg: App
       case "closed": {
         if (closed) return;
         send({ type: "upstream_closed", code: ev.code, reason: ev.reason });
+        void finishSession("upstream");
         return;
       }
     }
@@ -429,17 +543,15 @@ export function handleVoiceConnection(ws: WebSocket, sessionId: string, cfg: App
     if (started) return;
     started = true;
     const provider = resolveProvider(cfg);
-    const instructions = buildInstructions({
-      targetLang: session.target_lang as "en" | "es",
-      variant: session.variant,
-      level: session.level,
-      scenario: session.scenario,
-      mode: session.mode as "immersion" | "scaffold",
-    });
+    if (docId && focusKps.length) {
+      db.markKpIntroduced(focusKps.map((k) => k.id));
+    }
+    const instructions = instructionsForWindow();
     const opts = {
       settings: {
-        targetLang: session.target_lang as "en" | "es",
+        targetLang: lang,
         variant: session.variant,
+        evalSystem: profile.system,
         level: session.level,
         scenario: session.scenario,
         mode: session.mode as "immersion" | "scaffold",
@@ -448,6 +560,7 @@ export function handleVoiceConnection(ws: WebSocket, sessionId: string, cfg: App
         sessionMinutes: settings.sessionMinutes,
         dailyMinutes: settings.dailyMinutes,
         dailyBudgetUsd: settings.dailyBudgetUsd,
+        activeDocId: docId,
       },
       instructions,
       model: session.model,
@@ -504,9 +617,7 @@ export function handleVoiceConnection(ws: WebSocket, sessionId: string, cfg: App
         return;
       }
       case "stop": {
-        try { adapter?.close(); } catch { /* ignore */ }
-        db.endSession(sessionId, "ended");
-        ws.close(1000, "stopped by user");
+        void finishSession("user");
         return;
       }
       case "ping":
@@ -521,8 +632,21 @@ export function handleVoiceConnection(ws: WebSocket, sessionId: string, cfg: App
     closed = true;
     if (timer) clearTimeout(timer);
     for (const d of drafts) if (d.waitTimer) clearTimeout(d.waitTimer);
-    try { adapter?.close(); } catch { /* ignore */ }
-    db.endSession(sessionId, "ended");
+    if (!finishing) {
+      finishing = true;
+      try { adapter?.close(); } catch { /* ignore */ }
+      for (const d of drafts) {
+        if (!d.finalized) {
+          d.done = true;
+          finalize(d);
+        }
+      }
+      db.endSession(sessionId, "ended");
+      // Best-effort: still produce and store the assessment even though nobody is listening.
+      if (session.provider !== "mock") {
+        assessAndSave().catch(() => { /* ignore */ });
+      }
+    }
     void readyAt;
     void anyTranscript;
   });

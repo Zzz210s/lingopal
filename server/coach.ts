@@ -1,4 +1,12 @@
-import { COACH_INSTRUCTIONS, COACH_SCHEMA, LANGS, SCENARIOS } from "./prompt.ts";
+import {
+  COACH_INSTRUCTIONS,
+  COACH_SCHEMA,
+  LANGS,
+  SCENARIOS,
+  LEVEL_PROFILES,
+  resolveLevelProfile,
+  evalSystemForLevel,
+} from "./prompt.ts";
 import type { CoachReport } from "./db.ts";
 import { coachPrice, type AppConfig } from "./config.ts";
 
@@ -6,11 +14,13 @@ export interface CoachInput {
   targetLang: "en" | "es";
   variant: string;
   level: string;
+  evalSystem?: string;
   scenario: string;
   mode: string;
   learnerText: string;
   assistantText: string;
   history: { role: string; text: string }[];
+  focusKps?: { id: number; term: string; kind: string; meaningZh?: string; example?: string }[];
 }
 
 export interface CoachResult {
@@ -18,7 +28,7 @@ export interface CoachResult {
   costUsd: number;
 }
 
-function extractOutputText(data: any): string {
+export function extractOutputText(data: any): string {
   if (typeof data?.output_text === "string" && data.output_text.trim()) return data.output_text;
   const out: any[] = Array.isArray(data?.output) ? data.output : [];
   let text = "";
@@ -32,6 +42,7 @@ function extractOutputText(data: any): string {
 }
 
 const TYPES = new Set(["grammar", "vocab", "word_order", "pronunciation_hint"]);
+const SIGNALS = new Set(["on", "above", "below"]);
 
 export function parseCoachReport(raw: unknown): CoachReport | null {
   let obj: any = raw;
@@ -72,20 +83,32 @@ export function parseCoachReport(raw: unknown): CoachReport | null {
       example: str(v.example),
     }))
     .slice(0, 3);
+  const signal = str(obj.level_signal);
+  const kpRaw: any[] = Array.isArray(obj.kp_used) ? obj.kp_used : [];
+  const kp_used = kpRaw
+    .filter((k) => k && typeof k === "object" && Number.isInteger(k.id))
+    .map((k) => ({ id: Number(k.id), ok: k.ok === true }))
+    .slice(0, 8);
   return {
     corrections,
     translation_zh: str(obj.translation_zh),
     new_vocab,
     next_hint_zh: str(obj.next_hint_zh),
+    ...(SIGNALS.has(signal) ? { level_signal: signal as "on" | "above" | "below" } : {}),
+    ...(kp_used.length ? { kp_used } : {}),
   };
 }
 
-async function callCoachOnce(input: CoachInput, cfg: AppConfig): Promise<CoachResult> {
+export function buildCoachPayload(input: CoachInput): Record<string, unknown> {
   const lang = LANGS[input.targetLang] || LANGS.es;
   const scenario = SCENARIOS.find((s) => s.id === input.scenario);
-  const payload = {
+  const system = input.evalSystem || evalSystemForLevel(input.level);
+  const prof = resolveLevelProfile(input.targetLang, input.level, system);
+  const payload: Record<string, unknown> = {
     target_language: `${lang.name} (${input.variant})`,
-    cefr_level: input.level,
+    evaluation_system: prof?.system || system,
+    target_level: prof ? `${prof.label} (${prof.labelZh})` : input.level,
+    cefr_reference: prof?.cefr || "",
     practice_mode: input.mode,
     scenario: scenario ? `${scenario.labelZh}: ${scenario.hintEn}` : input.scenario,
     learner_said: input.learnerText,
@@ -93,6 +116,20 @@ async function callCoachOnce(input: CoachInput, cfg: AppConfig): Promise<CoachRe
     recent_context: input.history,
     output_language_for_explanations: "Simplified Chinese",
   };
+  if (input.focusKps && input.focusKps.length) {
+    payload.focus_knowledge_points = input.focusKps.map((k) => ({
+      id: k.id,
+      term: k.term,
+      kind: k.kind,
+      meaning_zh: k.meaningZh || "",
+      example: k.example || "",
+    }));
+  }
+  return payload;
+}
+
+async function callCoachOnce(input: CoachInput, cfg: AppConfig): Promise<CoachResult> {
+  const payload = buildCoachPayload(input);
   const body = {
     model: cfg.coachModel,
     instructions: COACH_INSTRUCTIONS,

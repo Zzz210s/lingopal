@@ -17,6 +17,7 @@
     </div>
     <div class="top-actions">
       <span id="usagePill" class="pill" title="今日已用时长 / 费用估算">今日 —</span>
+      <button id="btnDocs" class="ghost">文档库</button>
       <button id="btnVocab" class="ghost">生词本</button>
       <button id="btnHistory" class="ghost">练习记录</button>
       <button id="btnSetup" class="ghost hidden">返回设置</button>
@@ -46,6 +47,10 @@
               <select id="selVariant"></select>
             </div>
             <div class="field">
+              <label class="lbl" for="selSystem">评价体系</label>
+              <select id="selSystem"></select>
+            </div>
+            <div class="field">
               <label class="lbl" for="selLevel">我的水平</label>
               <select id="selLevel"></select>
             </div>
@@ -57,6 +62,7 @@
               </select>
             </div>
           </div>
+          <div id="levelCard" class="level-card"></div>
         </div>
 
         <div class="card span2">
@@ -88,6 +94,24 @@
           </div>
         </div>
 
+        <div class="card span4">
+          <div class="row doc-picker-row">
+            <div class="field" style="flex:2 1 260px">
+              <label class="lbl" for="selDoc">巩固文档（可选 · 上传后 AI 围绕文档知识点陪练并评估覆盖度）</label>
+              <select id="selDoc"></select>
+            </div>
+            <div class="field" style="flex:0 0 auto; min-width: 0">
+              <label class="lbl">&nbsp;</label>
+              <div class="row" style="gap:8px">
+                <button type="button" id="btnUploadDoc" class="ghost">上传文档</button>
+                <button type="button" id="btnManageDocs" class="ghost">管理文档</button>
+                <input id="fileDoc" type="file" accept=".pdf,.docx,.txt,.md,.markdown" class="hidden">
+              </div>
+            </div>
+          </div>
+          <p id="docHint" class="hint"></p>
+        </div>
+
         <div class="card span4 start-card">
           <div id="providerInfo" class="start-info">检测中…</div>
           <button id="btnStart" class="primary big">开始对话</button>
@@ -108,6 +132,7 @@
           <span id="sessSub" class="sess-sub"></span>
         </div>
         <div class="sess-right">
+          <span id="docCov" class="pill hidden">文档覆盖 —</span>
           <span id="timer" class="pill">--:--</span>
           <span id="sessCost" class="pill">≈ $0.0000</span>
           <button id="btnStop" class="danger">结束会话</button>
@@ -116,6 +141,7 @@
 
       <div class="session-body">
         <div class="stage card">
+          <div id="focusBar" class="focus-bar hidden"></div>
           <div id="transcript" class="transcript" aria-live="polite"></div>
           <div id="liveCaption" class="live-caption hidden"></div>
 
@@ -156,6 +182,17 @@
       </div>
     </div>
     <div id="historyList" class="dlg-body"></div>
+  </dialog>
+
+  <dialog id="dlgDocs" class="dlg">
+    <div class="dlg-head">
+      <h3>文档库</h3>
+      <div class="dlg-actions">
+        <button class="ghost" id="btnUploadDoc2" type="button">上传文档</button>
+        <button class="ghost" id="btnCloseDocs" type="button">关闭</button>
+      </div>
+    </div>
+    <div id="docsList" class="dlg-body"></div>
   </dialog>
 
   <dialog id="dlgVocab" class="dlg">

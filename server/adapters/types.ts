@@ -41,6 +41,7 @@ export interface VoiceAdapter {
   sendUserText(text: string): void;
   interrupt(opts: { itemId?: string; audioEndMs?: number }): void;
   begin(): void; // ask the model to produce the opening greeting
+  updateInstructions(instructions: string): void; // swap the session instructions mid-session (focus window changed)
   close(): void;
 }
 
