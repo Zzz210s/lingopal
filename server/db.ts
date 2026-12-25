@@ -26,6 +26,14 @@ export interface Settings {
   dailyMinutes: number;
   dailyBudgetUsd: number;
   activeDocId: string;
+  /** TTS engine for the local voice pipeline: kokoro | edge | xtts. */
+  ttsEngine: string;
+  /** TTS voice id ("" = engine default for the target language). */
+  ttsVoice: string;
+  /** Dialogue model override for text/local modes ("" = COACH_MODEL from .env). */
+  llmModel: string;
+  /** XTTS voice profile id (clone reference or fine-tuned model), "" = none. */
+  voiceProfileId: string;
 }
 
 export interface SessionRow {
@@ -302,6 +310,18 @@ export function initDb(file?: string): DatabaseSync {
       payload_json TEXT NOT NULL,
       created_at TEXT NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS voice_profiles (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      kind TEXT NOT NULL,
+      ref_wav TEXT,
+      corpus_dir TEXT,
+      model_dir TEXT,
+      status TEXT NOT NULL DEFAULT 'ready',
+      error TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
     CREATE INDEX IF NOT EXISTS idx_turns_session ON turns(session_id, idx);
     CREATE INDEX IF NOT EXISTS idx_coaches_session ON coaches(session_id, turn_id);
     CREATE INDEX IF NOT EXISTS idx_chunks_doc ON doc_chunks(doc_id, idx);
@@ -340,6 +360,10 @@ export function defaultSettings(cfgVoice: string, cfgSpeed: number): Settings {
     dailyMinutes: 30,
     dailyBudgetUsd: 3,
     activeDocId: "",
+    ttsEngine: "kokoro",
+    ttsVoice: "",
+    llmModel: "",
+    voiceProfileId: "",
   };
 }
 
@@ -358,6 +382,10 @@ export function coerceSettings(s: Settings): Settings {
   const langDef = LANGS[out.targetLang];
   if (!langDef.variants.some((v) => v.code === out.variant)) out.variant = langDef.defaultVariant;
   if (typeof out.activeDocId !== "string") out.activeDocId = "";
+  if (!["kokoro", "edge", "xtts"].includes(out.ttsEngine)) out.ttsEngine = "kokoro";
+  if (typeof out.ttsVoice !== "string") out.ttsVoice = "";
+  if (typeof out.llmModel !== "string") out.llmModel = "";
+  if (typeof out.voiceProfileId !== "string") out.voiceProfileId = "";
   return out;
 }
 
@@ -431,7 +459,18 @@ export function validateSettingsPatch(patch: Record<string, unknown>, base: Sett
   if (budget !== null) out.dailyBudgetUsd = budget;
   if (typeof patch.activeDocId === "string") {
     const id = patch.activeDocId.trim();
-    if (id === "" || /^[A-Za-z0-9-]{8,64}$/.test(id)) out.activeDocId = id;
+    if (id === "" || /^[A-Za-z0-9-]{1,64}$/.test(id)) out.activeDocId = id;
+  }
+  if (typeof patch.ttsEngine === "string" && ["kokoro", "edge", "xtts"].includes(patch.ttsEngine)) {
+    out.ttsEngine = patch.ttsEngine;
+  }
+  if (typeof patch.ttsVoice === "string" && patch.ttsVoice.length <= 80) out.ttsVoice = patch.ttsVoice.trim();
+  if (typeof patch.llmModel === "string" && /^[a-zA-Z0-9._:-]{0,80}$/.test(patch.llmModel.trim())) {
+    out.llmModel = patch.llmModel.trim();
+  }
+  if (typeof patch.voiceProfileId === "string") {
+    const id = patch.voiceProfileId.trim();
+    if (id === "" || /^[A-Za-z0-9-]{1,64}$/.test(id)) out.voiceProfileId = id;
   }
   return coerceSettings(out);
 }
@@ -901,13 +940,14 @@ export function exportAll(): Record<string, unknown> {
     kp_state: d.prepare("SELECT * FROM kp_state ORDER BY kp_id").all(),
     assessments: d.prepare("SELECT * FROM assessments ORDER BY id").all(),
     placements: d.prepare("SELECT * FROM placements ORDER BY id").all(),
+    voice_profiles: d.prepare("SELECT * FROM voice_profiles ORDER BY created_at").all(),
   };
 }
 
 export function clearAll(): void {
   const d = getDb();
   d.exec(
-    "DELETE FROM coaches; DELETE FROM turns; DELETE FROM assessments; DELETE FROM placements; DELETE FROM sessions; DELETE FROM vocab; DELETE FROM kp_state; DELETE FROM kp; DELETE FROM doc_chunks; DELETE FROM docs;",
+    "DELETE FROM coaches; DELETE FROM turns; DELETE FROM assessments; DELETE FROM placements; DELETE FROM sessions; DELETE FROM vocab; DELETE FROM kp_state; DELETE FROM kp; DELETE FROM doc_chunks; DELETE FROM docs; DELETE FROM voice_profiles;",
   );
   d.prepare("UPDATE settings SET value = ? WHERE key = 'activeDocId'").run(JSON.stringify(""));
 }
@@ -915,4 +955,84 @@ export function clearAll(): void {
 export function clearSessionsOnly(): void {
   const d = getDb();
   d.exec("DELETE FROM coaches; DELETE FROM turns; DELETE FROM assessments; DELETE FROM placements; DELETE FROM sessions;");
+}
+
+/* ============================ 语音档案（XTTS 克隆 / 语料微调） ============================ */
+
+export interface VoiceProfileRow {
+  id: string;
+  name: string;
+  kind: "clone" | "trained";
+  ref_wav: string | null;
+  corpus_dir: string | null;
+  model_dir: string | null;
+  status: string;
+  error: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export function listVoiceProfiles(): VoiceProfileRow[] {
+  return getDb().prepare("SELECT * FROM voice_profiles ORDER BY created_at DESC").all() as unknown as VoiceProfileRow[];
+}
+
+export function getVoiceProfile(id: string): VoiceProfileRow | null {
+  const r = getDb().prepare("SELECT * FROM voice_profiles WHERE id = ?").get(id) as unknown as VoiceProfileRow | undefined;
+  return r || null;
+}
+
+export function createVoiceProfile(input: {
+  id?: string;
+  name: string;
+  kind: "clone" | "trained";
+  ref_wav?: string | null;
+  corpus_dir?: string | null;
+  model_dir?: string | null;
+  status?: string;
+}): VoiceProfileRow {
+  const id = input.id || randomUUID();
+  const now = new Date().toISOString();
+  getDb()
+    .prepare(
+      "INSERT INTO voice_profiles(id, name, kind, ref_wav, corpus_dir, model_dir, status, error, created_at, updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+    )
+    .run(
+      id,
+      input.name,
+      input.kind,
+      input.ref_wav ?? null,
+      input.corpus_dir ?? null,
+      input.model_dir ?? null,
+      input.status || "ready",
+      null,
+      now,
+      now,
+    );
+  return getVoiceProfile(id)!;
+}
+
+export function updateVoiceProfile(
+  id: string,
+  patch: Partial<Pick<VoiceProfileRow, "name" | "status" | "error" | "model_dir" | "ref_wav" | "corpus_dir">>,
+): void {
+  const cur = getVoiceProfile(id);
+  if (!cur) return;
+  getDb()
+    .prepare(
+      "UPDATE voice_profiles SET name = ?, status = ?, error = ?, model_dir = ?, ref_wav = ?, corpus_dir = ?, updated_at = ? WHERE id = ?",
+    )
+    .run(
+      patch.name ?? cur.name,
+      patch.status ?? cur.status,
+      patch.error === undefined ? cur.error : patch.error,
+      patch.model_dir === undefined ? cur.model_dir : patch.model_dir,
+      patch.ref_wav === undefined ? cur.ref_wav : patch.ref_wav,
+      patch.corpus_dir === undefined ? cur.corpus_dir : patch.corpus_dir,
+      new Date().toISOString(),
+      id,
+    );
+}
+
+export function deleteVoiceProfile(id: string): void {
+  getDb().prepare("DELETE FROM voice_profiles WHERE id = ?").run(id);
 }

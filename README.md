@@ -5,7 +5,9 @@ AI 以你选择的**评价体系与等级**（英语：IELTS / 剑桥；西班�
 **保证对话质量与等级真实匹配**；每轮结束在侧栏给出 ≤2 条纠错 + 1 条口头自然重述（不打断），
 对话中若上传了学习文档，AI 会自动覆盖文档内知识点并在结束时给出评估与覆盖度。
 
-> 设计评审文档：`PROPOSAL.md`（v0.2 基础方案）、`PROPOSAL-v0.3.md`（v0.4 评价体系 + 文档巩固方案）。
+> 设计评审文档：`PROPOSAL.md`（v0.2 基础方案）、`PROPOSAL-v0.3.md`（v0.4 评价体系 + 文档巩固方案）、`PROPOSAL-voice.md`（v0.6 本地语音方案）。
+
+> **v0.6 本地语音**：对话内容可由 OpenCode Go 上**任一文字模型**生成（SSE 流式），语音识别用本机 **Qwen3-ASR**，语音合成可选 **Kokoro（本地）/ Edge TTS / XTTS（零样本克隆或语料微调）**——即「Go 套餐任一 AI 输出内容都能直接语音给你」。
 
 ---
 
@@ -21,7 +23,16 @@ npm start
 # 浏览器打开 http://127.0.0.1:8787
 ```
 
-也可以双击桌面 `LingoPal.cmd`（自动检测服务是否已在运行，未运行则启动并打开浏览器）。
+**启用本地语音（推荐，配合 OpenCode Go 套餐）**：
+
+```powershell
+voice\install_voice.cmd     # 一次性：创建 voice\.venv，装 PyTorch CUDA + Qwen3-ASR + Kokoro + Edge TTS，下载模型（约 3–4 GB）
+voice\start_voice.cmd       # 每次：启动本地语音服务 http://127.0.0.1:8178（识别 + 合成）
+npm start                   # 启动 LingoPal 后端（也可直接双击项目根目录 LingoPal.cmd，一键启动语音 + 后端 + 浏览器）
+```
+
+- 本地语音 sidecar 未启动时，后端会自动回退为「文字模式」（浏览器语音识别 + 浏览器朗读），不会报错。
+- 语音引擎 / 本地音色 / 对话模型在设置页选择；「音色库」里可上传参考音频做 **XTTS 零样本克隆**，或登记语料目录做 **XTTS 微调训练**（实验性，需 GPU）。
 
 ### 环境变量（`.env`，可选）
 
@@ -31,7 +42,10 @@ npm start
 |---|---|---|
 | `OPENAI_API_KEY` | 无 | **必填**；用于文字层（教练/评估/文档抽取/定级）。留空则自动进入模拟模式（仅文字，无语音/纠错/评估） |
 | `REALTIME_API_KEY` | 沿用 `OPENAI_API_KEY` | 仅实时语音使用的 Key；使用 OpenCode Go 等纯文字网关时需单独填写才能启用真实语音 |
-| `VOICE_PROVIDER` | `auto` | `auto`：有实时 Key 用 `openai`；只有文字 Key 用 `text`（文字模型语音模式）；都没有用 `mock`。可强制 `mock` / `text` / `openai` |
+| `VOICE_PROVIDER` | `auto` | `auto`：有实时 Key 用 `openai`；只有文字 Key 用 `local`（本地语音：Qwen3-ASR + 本地 TTS，sidecar 未启动时自动回退文字模式）；都没有用 `mock`。可强制 `mock` / `text` / `local` / `openai` |
+| `VOICE_SIDECAR_URL` | `http://127.0.0.1:8178` | 本地语音 sidecar 地址（`voice/voice_server.py`） |
+| `TTS_ENGINE` | `kokoro` | 默认语音合成引擎：`kokoro`（本地）/ `edge`（在线）/ `xtts`（克隆/训练音色） |
+| `TTS_VOICE` | 空（自动） | 默认本地音色（留空按引擎与语言自动选） |
 | `REALTIME_MODEL` | `gpt-realtime-2.1-mini` | 实时语音模型；可换 `gpt-realtime-2.1`（更贵、更聪明） |
 | `TRANSCRIBE_MODEL` | `gpt-transcribe` | 用户语音转写模型（`gpt-live-transcribe` 更快但无 VAD；`gpt-realtime-whisper` 支持 delay） |
 | `TRANSCRIBE_LANGUAGES` | `en,es,zh` | 转写提示语言列表；留空则只用模型自动识别 |
@@ -57,15 +71,29 @@ OPENAI_BASE_URL=https://opencode.ai/inference/go/openai/v1
 COACH_MODEL=gpt-5.6-luna
 ASSESS_MODEL=gpt-5.6-luna
 EXTRACT_MODEL=gpt-5.6-luna
-# 语音需另外提供 OpenAI 官方 Key（不填则语音为模拟模式，仅文字对话 + 真实教练/评估/抽取）
+# 本地语音（推荐）：运行 voice\start_voice.cmd 即可，无需 REALTIME_API_KEY
+# 或者填 OpenAI 官方 Key 使用 Realtime 全双工语音：
 # REALTIME_API_KEY=sk-...
 ```
 
 - Go 网关要求每个请求带 `x-opencode-session` 与自定义 User-Agent，程序检测到 `opencode.ai/inference/go` 会自动附带。
 - 模型需选 Go 列表里声明支持 `responses` 的模型（如 `gpt-5.6-luna` / `gpt-6-luna` / `grok-4.7`）；`deepseek-*`、`glm-*` 等仅支持 `chat/completions`，不能用于教练/评估。
-- 没有实时语音 Key 时自动进入 **文字模型语音模式（`text`）**：AI 对话由文字模型（`COACH_MODEL`）流式生成，浏览器用 `speechSynthesis` 把回复朗读出来；点麦克风按钮后浏览器用 Web Speech API 识别你的口语并自动发给 AI（也可直接打字）。语音识别/朗读语言跟随当前语言变体（如 `es-ES` / `en-US`），对话、教练纠错、水平评估、定级、文档知识点抽取均为真实模型结果。
-- 文字语音模式推荐 Chrome / Edge，需通过 `http://127.0.0.1:8787` 访问（安全上下文）。若系统没有对应语言的语音包，朗读可能缺失或使用默认音色。
-- 想要更低延迟的全双工语音：在 `platform.openai.com` 申请 Key 填入 `REALTIME_API_KEY`（约 $0.009/分钟，最省）；或给 OpenCode Zen 充值余额后用 `gpt-live-1`（约 $0.05/分钟音频输入，需另接 GPT-Live 协议适配器，尚未实现）。
+- 没有实时语音 Key 时自动进入 **本地语音模式（`local`）**：你的语音由本机 **Qwen3-ASR**（`voice/voice_server.py`）识别，AI 回复由所选 Go 模型（设置页「对话模型」可任选 Go 列表中的模型）流式生成，再经 **Kokoro / Edge TTS / XTTS** 合成 24kHz PCM 回传浏览器播放——任一 Go 模型的输出都能直接语音给你。
+- 若 sidecar 未启动（未运行 `voice\start_voice.cmd`），自动回退为 **文字模型语音模式（`text`）**：浏览器 `speechSynthesis` 朗读 + Web Speech API 识别（推荐 Chrome / Edge）。
+- 对话、教练纠错、水平评估、定级、文档知识点抽取均为真实模型结果；语音识别/合成语言跟随当前语言变体（如 `es-ES` / `en-US`）。
+- 想要全双工实时语音：在 `platform.openai.com` 申请 Key 填入 `REALTIME_API_KEY`（约 $0.009/分钟，最省）；或给 OpenCode Zen 充值余额后用 `gpt-live-1`（约 $0.05/分钟音频输入，需另接 GPT-Live 协议适配器，尚未实现）。
+
+### 本地语音与音色库（v0.6）
+
+- **语音识别**：Qwen3-ASR-0.6B（本机 GPU/CPU，支持 30 种语言，含中/英/西）。
+- **语音合成**（设置页「语音合成引擎」切换）：
+  - `kokoro`：Kokoro-82M ONNX 本地推理，零费用、低延迟，内置多语言音色（es: `ef_dora` 等 / en: `af_heart` 等）。
+  - `edge`：Microsoft Edge 神经网络音色（在线、免费、音质最自然，需联网）。
+  - `xtts`：XTTS-v2 零样本克隆（上传 6–15 秒参考音频即可模仿音色）或语料微调（登记 `metadata.csv + wavs/` 目录，在 GPU 上训练专属音色，实验性，见 `voice/train_xtts.py`）。
+- **对话模型**：设置页「对话模型」下拉列出 OpenCode Go 全部可用模型（也可填任意 OpenAI 兼容 `/responses` 模型），每轮都走流式生成；`gpt-5.6-luna` 等支持 responses 的模型为默认。
+- **朗读按钮**：教练纠错、生词、历史记录、生词本里的任意句子都可点 🔊 用当前引擎朗读。
+- **sidecar 接口**（`http://127.0.0.1:8178`，仅本机）：`GET /health`、`GET /voices`、`POST /asr?lang=es`、`POST /tts`、`POST /train`、`GET /train/status`。
+- **模型位置**：`voice/models/Qwen3-ASR-0.6B`、`voice/models/kokoro`、`voice/models/xtts_v2`；克隆参考音频保存在 `data/voices/`。
 
 ---
 
@@ -116,7 +144,7 @@ EXTRACT_MODEL=gpt-5.6-luna
 │ index.html / styles.css│        │ index.ts  HTTP API + 静态文件 + WS 升级       │
 │ app.js  界面/状态机     │ HTTP   │ db.ts     SQLite（node:sqlite 内置）           │
 │ pcm-worklet.js 采 PCM  │──────▶│ hub.ts    每连接会话状态机：草稿/落库/教练/评估  │
-│ AudioContext 24k 播放  │  WS    │ adapters/ openai.ts（Realtime WS）| mock.ts    │
+│ AudioContext 24k 播放  │  WS    │ adapters/ openai.ts（Realtime）| local.ts（本机语音）| textchat.ts | mock.ts │
 └───────────────────────┘        │ coach.ts  文字教练 / 转写文本抽取              │
                                  │ assess.ts 水平评估 / 定级（Responses API）     │
                                  │ docs.ts   文档解析 / 切块 / 知识点抽取          │
@@ -125,7 +153,10 @@ EXTRACT_MODEL=gpt-5.6-luna
                                  └───────────────────┬──────────────────────────┘
                                                      │ WSS
                                      OpenAI Realtime API（gpt-realtime-2.1-mini）
-                                     OpenAI Responses API（教练 / 评估 / 抽取）
+                                     OpenAI Responses API（教练 / 评估 / 抽取 / 对话）
+                                                     │ HTTP
+                                     voice/voice_server.py（本机 127.0.0.1:8178）
+                                     Qwen3-ASR 识别 · Kokoro / Edge / XTTS 合成
 ```
 
 - **音频**：浏览器麦克风采集 24kHz 16-bit PCM 单声道 → base64 通过 WS 发后端 → 后端转发给 Realtime；模型输出 24kHz PCM → 前端用 `AudioBufferSourceNode` 排程无缝播放（客户端收到 `response.output_audio.delta` 即播，`response.output_audio_transcript.delta` 实时显示字幕）。
@@ -216,12 +247,12 @@ EXTRACT_MODEL=gpt-5.6-luna
 ## 5. 测试
 
 ```powershell
-npm test               # 单元 + 数据库 + 文档 + 端到端（mock 模式，不花 API 费用，约 5 秒）
+npm test               # 23 个用例：单元 + 数据库 + 文档 + 端到端（mock 模式，不花 API 费用，约 5 秒）
 npm run eval-levels    # 真实 API 的评估质量自检（需 Key，约几分钱；验证不同级别区分度）
 ```
 
-- `tests/unit.test.js`（11 个用例）：提示构建（含水平契约、西语变体、脚手架模式）、目录完整性、费用估算（含缓存音频 token）、provider 解析、教练价格、教练报告解析、设置校验等。
-- `tests/db.test.js`（4 个用例）：设置校验与跨体系等级映射、文档/知识点/掌握度规则/覆盖度、会话/评估/定级/导出/清空、等级归一化。
+- `tests/unit.test.js`（10 个用例）：提示构建（含水平契约、西语变体、脚手架模式）、目录完整性、费用估算（含缓存音频 token）、provider 解析（含 OpenCode Go → 本地语音）、Go 请求头、教练价格、教练报告解析、设置校验等。
+- `tests/db.test.js`（5 个用例）：设置校验与跨体系等级映射、文档/知识点/掌握度规则/覆盖度、会话/评估/定级/导出/清空、等级归一化、v0.6 语音设置与音色档案。
 - `tests/docs.test.js`（6 个用例）：等级归一化、评价体系元数据（含 IELTS 各级别通过线）、指令含水平契约与知识点、教练载荷与解析、评估解析与模拟评估（三体系）、文档类型识别/docx 解析/切块/知识点抽取解析与合并。
 - `tests/e2e.test.js`（1 个用例）：起真实 HTTP 服务（mock 引擎）跑完设置 → 上传文档 → 建会话 → WS 对话（问候、两轮文字对话、教练、ping）→ 结束（评估 + session_ended + 连接关闭）→ 详情/列表/导出 → 定级 400 → 清空。
 
@@ -272,18 +303,27 @@ D:\_APP\_program-LingoPal\
 │  ├─ adapters/
 │  │  ├─ types.ts      VoiceAdapter / AdapterEvent 类型
 │  │  ├─ openai.ts     OpenAI Realtime（WebSocket）适配器
+│  │  ├─ local.ts      本地语音适配器（Qwen3-ASR + 本地 TTS + 任意文字模型 SSE）
+│  │  ├─ textchat.ts   文字模型 + 浏览器朗读/识别适配器
 │  │  └─ mock.ts       离线模拟适配器（无 Key 演示）
 │  ├─ prompt.ts        语言/体系/等级/场景目录、指令构建、JSON Schema
 │  ├─ coach.ts         文字教练（Responses API，json_schema 输出）与报告解析
 │  ├─ assess.ts        水平评估 / 定级（Responses API）
 │  ├─ docs.ts          文档解析（txt/md/pdf/docx）、切块、知识点抽取
-│  ├─ db.ts            SQLite 封装与迁移
+│  ├─ tts.ts           本地语音 sidecar 客户端（/tts /asr /voices /train）
+│  ├─ db.ts            SQLite 封装与迁移（含 voice_profiles）
 │  └─ config.ts        .env 读取、配置、价格表、费用估算
 ├─ web/
 │  ├─ index.html       单页结构
 │  ├─ styles.css       样式
 │  ├─ pcm-worklet.js   麦克风 PCM 采集 AudioWorklet
 │  └─ app.js           界面逻辑、WS 协议、播放与打断
+├─ voice/              本地语音 sidecar（Python）
+│  ├─ voice_server.py  HTTP 服务：/health /voices /asr /tts /train
+│  ├─ download_models.py  下载 Qwen3-ASR / Kokoro / XTTS 模型
+│  ├─ train_xtts.py    XTTS 语料微调脚本（实验性）
+│  ├─ install_voice.cmd / start_voice.cmd / stop_voice.cmd
+│  └─ models/          模型文件（已 gitignore）
 ├─ scripts/
 │  └─ eval-levels.mjs  评估质量自检（真实 API）
 ├─ tests/              unit / db / docs / e2e（node:test）
@@ -291,6 +331,8 @@ D:\_APP\_program-LingoPal\
 ├─ .env.example        环境变量模板
 ├─ PROPOSAL.md         基础方案评审稿（v0.2）
 ├─ PROPOSAL-v0.3.md    评价体系与文档巩固方案评审稿（v0.4）
+├─ PROPOSAL-voice.md   本地语音方案评审稿（v0.6）
+├─ LingoPal.cmd        一键启动语音 sidecar + 后端 + 浏览器
 └─ README.md
 ```
 
@@ -299,5 +341,6 @@ D:\_APP\_program-LingoPal\
 ## 9. 后续可选
 
 - 接入其他实时语音引擎（Gemini Live / Qwen-Omni / 豆包 / 本地 Whisper+LLM）：实现 `VoiceAdapter` 即可。
+- 语音：本地更强的 TTS（CosyVoice / Fish Speech）、音素级发音评分、真流式 ASR（边说边识别）、XTTS 微调的稳定性与质量优化。
 - 长期学习报告（周/月趋势、知识点复习提醒）、更多评价体系、口音/发音专项评分（需额外 ASR 音素级能力）。
 - 导出 Anki 词卡、文档上传后自动生成练习题、多设备同步。

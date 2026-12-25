@@ -10,6 +10,8 @@ import { buildInstructions, resolveLevelProfile } from "./prompt.ts";
 import { OpenAIRealtimeAdapter } from "./adapters/openai.ts";
 import { MockAdapter } from "./adapters/mock.ts";
 import { TextChatAdapter } from "./adapters/textchat.ts";
+import { LocalVoiceAdapter } from "./adapters/local.ts";
+import { sidecarHealth } from "./tts.ts";
 import { runCoach, type CoachResult } from "./coach.ts";
 import { mockAssessment, runAssessment } from "./assess.ts";
 import type { AdapterEvent, VoiceAdapter } from "./adapters/types.ts";
@@ -545,7 +547,7 @@ export function handleVoiceConnection(ws: WebSocket, sessionId: string, cfg: App
     }
   }
 
-  function startUpstream(): void {
+  async function startUpstream(): Promise<void> {
     if (started) return;
     started = true;
     const provider = resolveProvider(cfg);
@@ -576,6 +578,7 @@ export function handleVoiceConnection(ws: WebSocket, sessionId: string, cfg: App
       transcribeLanguages: cfg.transcribeLanguages,
       onEvent: onAdapterEvent,
     };
+    const llmModel = (settings.llmModel || cfg.coachModel).trim();
     if (provider === "mock") {
       adapter = new MockAdapter(opts);
       send({
@@ -589,11 +592,54 @@ export function handleVoiceConnection(ws: WebSocket, sessionId: string, cfg: App
         ...opts,
         apiKey: cfg.openaiApiKey,
         baseUrl: cfg.openaiBaseUrl,
-        chatModel: cfg.coachModel,
+        chatModel: llmModel,
       });
+    } else if (provider === "local") {
+      const health = await sidecarHealth(cfg.voiceSidecarUrl, 2500);
+      if (closed) return;
+      if (!health || !health.asr?.present || health.asr?.error) {
+        const reason = !health
+          ? `本地语音服务未启动（${cfg.voiceSidecarUrl}）`
+          : health.asr?.error
+            ? `语音识别模型错误：${health.asr.error}`
+            : `语音识别模型未下载（${health.asr?.model || "Qwen3-ASR"}）`;
+        send({ type: "notice", message: `${reason}，已回退为文字模式（浏览器朗读）。运行 voice\\start_voice.cmd 可启用本地语音。` });
+        adapter = new TextChatAdapter({
+          ...opts,
+          apiKey: cfg.openaiApiKey,
+          baseUrl: cfg.openaiBaseUrl,
+          chatModel: llmModel,
+        });
+      } else {
+        const ttsEngine = (settings.ttsEngine || cfg.ttsEngine || "kokoro").toLowerCase();
+        const ttsVoice = (settings.ttsVoice || cfg.ttsVoice || "").trim();
+        let refWav: string | undefined;
+        let modelDir: string | undefined;
+        if (settings.voiceProfileId) {
+          const vp = db.getVoiceProfile(settings.voiceProfileId);
+          if (vp) {
+            if (vp.ref_wav) refWav = vp.ref_wav;
+            if (vp.model_dir) modelDir = vp.model_dir;
+          }
+        }
+        adapter = new LocalVoiceAdapter({
+          ...opts,
+          apiKey: cfg.openaiApiKey,
+          baseUrl: cfg.openaiBaseUrl,
+          chatModel: llmModel,
+          sidecarUrl: cfg.voiceSidecarUrl,
+          ttsEngine,
+          ttsVoice,
+          langCode: lang,
+          variant: session.variant,
+          refWav,
+          modelDir,
+        });
+      }
     } else {
       adapter = new OpenAIRealtimeAdapter({ ...opts, apiKey: cfg.realtimeApiKey, realtimeUrl: cfg.realtimeUrl });
     }
+    if (closed) return;
     adapter.connect();
   }
 
@@ -607,7 +653,7 @@ export function handleVoiceConnection(ws: WebSocket, sessionId: string, cfg: App
     if (!msg || typeof msg !== "object") return;
     switch (msg.type) {
       case "start":
-        startUpstream();
+        void startUpstream();
         return;
       case "audio": {
         if (!adapter || typeof msg.b64 !== "string" || !msg.b64) return;
@@ -620,7 +666,7 @@ export function handleVoiceConnection(ws: WebSocket, sessionId: string, cfg: App
       case "user_text": {
         const text = String(msg.text || "").trim().slice(0, 1000);
         if (!text) return;
-        if (!started) startUpstream();
+        if (!started) void startUpstream();
         newDraft({ typedText: text, userText: text });
         send({ type: "user_text_ack", text });
         adapter?.sendUserText(text);

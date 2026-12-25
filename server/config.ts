@@ -27,7 +27,7 @@ function loadDotEnv(): void {
 
 loadDotEnv();
 
-export type VoiceProviderName = "openai" | "text" | "mock";
+export type VoiceProviderName = "openai" | "local" | "text" | "mock";
 
 export interface AppConfig {
   port: number;
@@ -45,6 +45,10 @@ export interface AppConfig {
   voice: string;
   speed: number;
   providerPreference: string;
+  /** Local Python voice sidecar (Qwen3-ASR + Kokoro/Edge/XTTS). */
+  voiceSidecarUrl: string;
+  ttsEngine: string;
+  ttsVoice: string;
 }
 
 /** Document ingestion limits. */
@@ -81,16 +85,22 @@ export function loadConfig(): AppConfig {
     voice: process.env.VOICE || "marin",
     speed: Number(process.env.VOICE_SPEED || 1.0),
     providerPreference: (process.env.VOICE_PROVIDER || "auto").toLowerCase(),
+    voiceSidecarUrl: (process.env.VOICE_SIDECAR_URL || "http://127.0.0.1:8178").replace(/\/$/, ""),
+    ttsEngine: (process.env.TTS_ENGINE || "kokoro").toLowerCase(),
+    ttsVoice: process.env.TTS_VOICE || "",
   };
 }
 
 export function resolveProvider(cfg: AppConfig): VoiceProviderName {
   const pref = cfg.providerPreference;
   if (pref === "mock") return "mock";
-  if (pref === "openai") return cfg.realtimeApiKey ? "openai" : cfg.openaiApiKey ? "text" : "mock";
+  if (pref === "openai") return cfg.realtimeApiKey ? "openai" : cfg.openaiApiKey ? "local" : "mock";
   if (pref === "text") return cfg.openaiApiKey ? "text" : "mock";
+  if (pref === "local") return cfg.openaiApiKey ? "local" : "mock";
+  // auto: prefer OpenAI Realtime when a realtime key exists, else the local voice pipeline,
+  // else plain text mode, else mock.
   if (cfg.realtimeApiKey) return "openai";
-  return cfg.openaiApiKey ? "text" : "mock";
+  return cfg.openaiApiKey ? "local" : "mock";
 }
 
 /** True when the text-layer base URL is the OpenCode Go gateway (needs its session header). */

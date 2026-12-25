@@ -17,6 +17,7 @@
     </div>
     <div class="top-actions">
       <span id="usagePill" class="pill" title="今日已用时长 / 费用估算">今日 —</span>
+      <button id="btnVoices" class="ghost">音色库</button>
       <button id="btnDocs" class="ghost">文档库</button>
       <button id="btnVocab" class="ghost">生词本</button>
       <button id="btnHistory" class="ghost">练习记录</button>
@@ -73,10 +74,28 @@
 
         <div class="card span2">
           <div class="row">
-            <div class="field">
-              <label class="lbl" for="selVoice">AI 音色</label>
+            <div class="field" id="fieldVoiceOpenai">
+              <label class="lbl" for="selVoice">OpenAI 音色（实时语音）</label>
               <select id="selVoice"></select>
             </div>
+            <div class="field">
+              <label class="lbl" for="selTtsEngine">语音合成引擎（本地/文字模型朗读）</label>
+              <select id="selTtsEngine">
+                <option value="kokoro">Kokoro（本地神经网络 TTS）</option>
+                <option value="edge">Edge TTS（在线，音质自然）</option>
+                <option value="xtts">XTTS 克隆 / 语料训练音色</option>
+              </select>
+            </div>
+            <div class="field">
+              <label class="lbl" for="selTtsVoice">本地音色</label>
+              <select id="selTtsVoice"></select>
+            </div>
+            <div class="field">
+              <label class="lbl" for="selLlmModel">对话模型（任一 OpenCode Go 模型）</label>
+              <select id="selLlmModel"></select>
+            </div>
+          </div>
+          <div class="row">
             <div class="field">
               <label class="lbl" for="rngSpeed">语速 <span id="speedVal">1.0×</span></label>
               <input id="rngSpeed" type="range" min="0.7" max="1.3" step="0.05" value="1">
@@ -91,7 +110,16 @@
                 <option value="30">30 分钟</option>
               </select>
             </div>
+            <div class="field" style="flex:0 0 auto">
+              <label class="lbl">&nbsp;</label>
+              <button type="button" id="btnTestTts" class="ghost">试听音色</button>
+            </div>
+            <div class="field" style="flex:0 0 auto">
+              <label class="lbl">&nbsp;</label>
+              <button type="button" id="btnVoices2" class="ghost">音色库（克隆/训练）</button>
+            </div>
           </div>
+          <p id="ttsHint" class="hint"></p>
         </div>
 
         <div class="card span4">
@@ -119,8 +147,8 @@
       </div>
 
       <p class="footnote">
-        音频经本机后端转发 OpenAI Realtime，不保存原始录音；只保存对话文本、纠错与费用估算。
-        建议使用 Chrome / Edge 桌面版并戴耳机。按 <kbd>Ctrl+C</kbd> 可停止后端服务。
+        本地语音模式：Qwen3-ASR 在本机识别你的语音，Kokoro / Edge / XTTS 在本机合成 AI 回复；对话内容由 OpenCode Go 上任一文字模型生成（SSE 流式）。
+        音频不落盘，只保存对话文本、纠错与费用估算。建议使用 Chrome / Edge 桌面版并戴耳机。按 <kbd>Ctrl+C</kbd> 可停止后端服务。
       </p>
     </section>
 
@@ -193,6 +221,41 @@
       </div>
     </div>
     <div id="docsList" class="dlg-body"></div>
+  </dialog>
+
+  <dialog id="dlgVoices" class="dlg wide">
+    <div class="dlg-head">
+      <h3>音色库 · 克隆与语料训练</h3>
+      <div class="dlg-actions">
+        <button class="ghost" id="btnRefreshVoices" type="button">刷新</button>
+        <button class="ghost" id="btnCloseVoices" type="button">关闭</button>
+      </div>
+    </div>
+    <div id="voicesBody" class="dlg-body">
+      <p class="hint">零样本克隆：上传 6–15 秒清晰人声（wav / mp3 / flac / ogg / m4a）作为参考音色。语料训练：登记本机语料目录（内含 metadata.csv，每行 <code>文件名|文本</code>，以及 wavs/ 音频），在 GPU 上用 XTTS 微调你的专属音色（实验性，耗时较长）。</p>
+      <div class="row">
+        <div class="field" style="flex:1 1 180px">
+          <label class="lbl" for="voiceName">音色名称</label>
+          <input id="voiceName" type="text" maxlength="40" placeholder="例如：我的声音 / 老师音色">
+        </div>
+        <div class="field" style="flex:0 0 auto">
+          <label class="lbl">&nbsp;</label>
+          <button class="ghost" id="btnPickRef" type="button">上传参考音频（克隆）</button>
+          <input id="fileRef" type="file" accept=".wav,.mp3,.flac,.ogg,.m4a" class="hidden">
+        </div>
+      </div>
+      <div class="row">
+        <div class="field" style="flex:2 1 260px">
+          <label class="lbl" for="voiceCorpus">语料目录（本机绝对路径）</label>
+          <input id="voiceCorpus" type="text" placeholder="D:\_corpus\my_voice">
+        </div>
+        <div class="field" style="flex:0 0 auto">
+          <label class="lbl">&nbsp;</label>
+          <button class="ghost" id="btnAddTrained" type="button">登记语料训练</button>
+        </div>
+      </div>
+      <div id="voicesList" class="voices-list"></div>
+    </div>
   </dialog>
 
   <dialog id="dlgVocab" class="dlg">

@@ -310,3 +310,21 @@ input[type="range"] { width: 100%; accent-color: var(--accent); margin-top: 10px
   .bubble { max-width: 94%; }
   .mic-wrap { width: 100%; flex-direction: row; justify-content: center; gap: 12px; }
 }
+
+/* ============================ v0.6 本地语音 / 音色库 ============================ */
+.speak-btn {
+  display: inline-flex; align-items: center; justify-content: center;
+  border: 1px solid var(--line, #2a3142); background: transparent; color: var(--muted, #8b93a7);
+  border-radius: 6px; padding: 0 6px; margin-left: 6px; font-size: 12px; line-height: 1.5;
+  cursor: pointer; vertical-align: middle;
+}
+.speak-btn:hover { color: var(--text, #e8ecf4); border-color: var(--accent, #5b8cff); }
+.voices-list { margin-top: 14px; display: flex; flex-direction: column; gap: 10px; }
+.voice-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  padding: 10px 12px; border: 1px solid var(--line, #2a3142); border-radius: 10px;
+  background: rgba(255, 255, 255, 0.02); flex-wrap: wrap;
+}
+.voice-row .meta { color: var(--muted, #8b93a7); font-size: 12px; }
+#dlgVoices .row { margin-bottom: 10px; }
+#dlgVoices .hint { margin: 0 0 12px; }

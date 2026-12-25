@@ -46,6 +46,9 @@ const state = {
   docCoverage: null,
   focus: [],
   docsPollTimer: null,
+  ttsPlayer: null,
+  voiceProfiles: [],
+  voicePollTimer: null,
 };
 
 const transcriptEl = $("transcript");
@@ -247,6 +250,251 @@ function speakText(text) {
   u.onend = finish;
   u.onerror = finish;
   try { window.speechSynthesis.speak(u); } catch { finish(); }
+}
+
+/* ============================ 本地 TTS（sidecar）/ 音色库 ============================ */
+function localVoiceMeta() { return state.meta?.localVoice || null; }
+function speakBtnHtml(text) {
+  const t = String(text || "").trim();
+  if (!t) return "";
+  return `<button class="speak-btn" type="button" data-speak="${esc(t)}" title="朗读">🔊</button>`;
+}
+function stopServerTts() {
+  const p = state.ttsPlayer;
+  if (!p) return;
+  for (const s of p.sources) { s.onended = null; try { s.stop(); } catch { /* ignore */ } }
+  p.sources.clear();
+  p.playing = false;
+}
+async function speakViaServer(text, opts = {}) {
+  const t = String(text || "").trim().slice(0, 800);
+  if (!t) return;
+  const lv = localVoiceMeta();
+  if (!lv || state.meta?.provider === "mock") { speakText(t); return; }
+  const s = state.settings || {};
+  const engine = opts.engine || s.ttsEngine || lv.ttsEngine || "kokoro";
+  const payload = {
+    text: t,
+    engine,
+    voice: opts.voice ?? s.ttsVoice ?? lv.ttsVoice ?? "",
+    lang: opts.lang || ttsLang(),
+    speed: opts.speed || Number(s.speed || 1),
+    voiceProfileId: engine === "xtts" ? s.voiceProfileId || "" : "",
+  };
+  try {
+    stopServerTts();
+    if ("speechSynthesis" in window) { try { window.speechSynthesis.cancel(); } catch { /* ignore */ } }
+    const res = await fetch("/api/tts", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) {
+      let msg = `HTTP ${res.status}`;
+      try { msg = (await res.json()).error || msg; } catch { /* ignore */ }
+      throw new Error(msg);
+    }
+    const ab = await res.arrayBuffer();
+    if (!ab.byteLength) throw new Error("空音频");
+    let p = state.ttsPlayer;
+    if (!p) { p = state.ttsPlayer = { ctx: null, sources: new Set(), playing: false }; }
+    if (!p.ctx || p.ctx.state === "closed") p.ctx = new AudioContext({ sampleRate: 24000 });
+    const ctx = p.ctx;
+    await ctx.resume().catch(() => {});
+    const i16 = new Int16Array(ab, 0, Math.floor(ab.byteLength / 2));
+    const buf = ctx.createBuffer(1, i16.length, 24000);
+    const ch = buf.getChannelData(0);
+    for (let i = 0; i < i16.length; i++) ch[i] = i16[i] / 32768;
+    const src = ctx.createBufferSource();
+    src.buffer = buf;
+    src.connect(ctx.destination);
+    p.sources.add(src);
+    p.playing = true;
+    src.onended = () => { p.sources.delete(src); if (p.sources.size === 0) p.playing = false; };
+    src.start();
+  } catch (e) {
+    showToast("朗读失败：" + (e?.message || e));
+    try { speakText(t); } catch { /* ignore */ }
+  }
+}
+function renderVoiceControls() {
+  const m = state.meta;
+  const s = state.settings;
+  if (!m || !s) return;
+  const lv = localVoiceMeta();
+  const engineSel = $("selTtsEngine");
+  if (engineSel) {
+    const curEngine = s.ttsEngine || lv?.ttsEngine || "kokoro";
+    if (engineSel.value !== curEngine) engineSel.value = curEngine;
+  }
+  const engine = engineSel ? engineSel.value : "kokoro";
+  const voices = lv?.voices || {};
+  const curLang = (s.variant || "es-ES").slice(0, 2);
+  let items = [];
+  if (engine === "xtts") {
+    items = (state.voiceProfiles || []).map((p) => ({
+      value: p.id,
+      label: `${p.name}（${p.kind === "trained" ? "训练" : "克隆"} · ${p.status}）`,
+    }));
+    if (!items.length) items = [{ value: "", label: "（尚未创建音色 · 点“音色库”上传参考音频）" }];
+  } else if (engine === "edge") {
+    const list = voices.edge?.[curLang] || voices.edge?.en || [];
+    items = list.map((id) => ({ value: id, label: id }));
+  } else {
+    const list = voices.kokoro?.[curLang] || voices.kokoro?.en || [];
+    items = list.map((id) => ({ value: id, label: id }));
+  }
+  const sel = $("selTtsVoice");
+  if (sel) {
+    const cur = engine === "xtts" ? s.voiceProfileId || "" : s.ttsVoice || "";
+    fillSelect(sel, items, cur);
+    sel.disabled = !items.length;
+  }
+  const models = lv?.llmModels || [];
+  const mitems = models.length
+    ? models.map((id) => ({ value: id, label: id }))
+    : [{ value: m.coachModel || "", label: m.coachModel || "默认" }];
+  if (s.llmModel && !mitems.some((x) => x.value === s.llmModel)) mitems.unshift({ value: s.llmModel, label: s.llmModel });
+  const msel = $("selLlmModel");
+  if (msel) fillSelect(msel, mitems, s.llmModel || m.coachModel || "");
+  const fv = $("fieldVoiceOpenai");
+  if (fv) fv.style.display = m.provider === "openai" ? "" : "none";
+  const hint = $("ttsHint");
+  if (hint) {
+    if (m.provider === "local") {
+      hint.textContent = lv?.available
+        ? `本地语音就绪：Qwen3-ASR 识别 + ${engine} 合成；对话模型来自 OpenCode Go（${m.coachModel}）。`
+        : "本地语音 sidecar 未启动（运行 voice\\start_voice.cmd）。未启动时将自动回退为文字模式（浏览器朗读）。";
+    } else if (m.provider === "text") {
+      hint.textContent = "文字模型语音模式：浏览器语音识别 + 浏览器朗读。运行 voice\\start_voice.cmd 后可升级为本地 ASR + TTS。";
+    } else if (m.provider === "openai") {
+      hint.textContent = "OpenAI Realtime 语音模式：上方 OpenAI 音色生效；本地 TTS 设置用于朗读与回退。";
+    } else {
+      hint.textContent = "模拟模式：请配置 OPENAI_API_KEY 或运行 voice\\start_voice.cmd 后使用本地语音。";
+    }
+  }
+}
+async function refreshVoiceProfiles() {
+  try {
+    const res = await fetch("/api/voice-profiles");
+    if (res.ok) {
+      const data = await res.json();
+      state.voiceProfiles = data.profiles || [];
+    }
+  } catch { /* ignore */ }
+}
+function renderVoicesDialog() {
+  const list = $("voicesList");
+  if (!list) return;
+  const ps = state.voiceProfiles || [];
+  if (!ps.length) {
+    list.innerHTML = '<p class="empty">还没有自定义音色。上传一段参考音频即可零样本克隆；或登记语料目录进行 XTTS 微调训练。</p>';
+    return;
+  }
+  list.innerHTML = ps
+    .map((p) => {
+      const kind = p.kind === "trained" ? "语料训练" : "零样本克隆";
+      const st = p.status === "training" || p.status === "queued" ? `<span class="tag">训练中…</span>` : p.status === "failed" ? `<span class="tag">失败</span>` : `<span class="tag">${esc(p.status)}</span>`;
+      const err = p.error ? `<div class="meta">${esc(p.error)}</div>` : "";
+      const corpus = p.corpus_dir ? `<div class="meta">语料：${esc(p.corpus_dir)}</div>` : "";
+      const actions = [];
+      if (p.kind === "trained" && p.status !== "training" && p.status !== "queued") actions.push(`<button class="ghost" data-vp-train="${esc(p.id)}" type="button">${p.status === "ready" ? "重新训练" : "开始训练"}</button>`);
+      if (p.status === "ready") actions.push(`<button class="ghost" data-vp-use="${esc(p.id)}" type="button">使用此音色</button>`);
+      actions.push(`<button class="ghost" data-vp-del="${esc(p.id)}" type="button">删除</button>`);
+      return `<div class="voice-row"><div><b>${esc(p.name)}</b> <span class="meta">${kind} · ${esc(p.id)}</span> ${st}${corpus}${err}</div><div class="row" style="gap:8px">${actions.join("")}</div></div>`;
+    })
+    .join("");
+}
+async function openVoices() {
+  const dlg = $("dlgVoices");
+  if (!dlg.open) dlg.showModal();
+  await refreshVoiceProfiles();
+  renderVoicesDialog();
+  if (state.voicePollTimer) clearInterval(state.voicePollTimer);
+  state.voicePollTimer = setInterval(async () => {
+    if (!dlg.open) { clearInterval(state.voicePollTimer); state.voicePollTimer = null; return; }
+    await refreshVoiceProfiles();
+    renderVoicesDialog();
+    if ((state.voiceProfiles || []).every((p) => p.status !== "training" && p.status !== "queued")) {
+      clearInterval(state.voicePollTimer);
+      state.voicePollTimer = null;
+    }
+  }, 2500);
+}
+function readFileB64(file) {
+  return new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => {
+      const s = String(r.result || "");
+      resolve(s.includes(",") ? s.slice(s.indexOf(",") + 1) : s);
+    };
+    r.onerror = () => reject(r.error || new Error("读取文件失败"));
+    r.readAsDataURL(file);
+  });
+}
+async function uploadCloneVoice(file) {
+  if (!file) return;
+  const name = ($("voiceName").value || "").trim() || file.name.replace(/\.[^.]+$/, "").slice(0, 30) || "我的音色";
+  if (file.size > 50_000_000) { showToast("参考音频过大（最大 50MB）"); return; }
+  try {
+    showToast("正在上传参考音频…");
+    const b64 = await readFileB64(file);
+    const ext = (file.name.split(".").pop() || "wav").toLowerCase();
+    const res = await fetch("/api/voice-profiles", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ name, kind: "clone", audio_b64: b64, ext }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    state.settings.voiceProfileId = data.profile.id;
+    state.settings.ttsEngine = "xtts";
+    $("selTtsEngine").value = "xtts";
+    persistSettingsDebounced();
+    await refreshVoiceProfiles();
+    renderVoicesDialog();
+    renderVoiceControls();
+    showToast("音色已创建并选中：" + data.profile.name);
+  } catch (e) {
+    showToast("上传失败：" + (e?.message || e));
+  }
+}
+async function addTrainedVoice() {
+  const corpus = ($("voiceCorpus").value || "").trim();
+  if (!corpus) { showToast("请填写语料目录（本机绝对路径）"); return; }
+  const name = ($("voiceName").value || "").trim() || "训练音色";
+  try {
+    const res = await fetch("/api/voice-profiles", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ name, kind: "trained", corpus_dir: corpus }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    await refreshVoiceProfiles();
+    renderVoicesDialog();
+    showToast("已登记语料训练，点击“开始训练”启动微调");
+  } catch (e) {
+    showToast("登记失败：" + (e?.message || e));
+  }
+}
+async function trainVoiceProfile(id) {
+  try {
+    showToast("正在启动 XTTS 语料训练…");
+    const res = await fetch(`/api/voice-profiles/${encodeURIComponent(id)}/train`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ epochs: 4 }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    await refreshVoiceProfiles();
+    renderVoicesDialog();
+    openVoices();
+    showToast("训练任务已启动（可能需要数十分钟，取决于语料量）");
+  } catch (e) {
+    showToast("训练启动失败：" + (e?.message || e));
+  }
 }
 function srSupported() {
   return typeof window !== "undefined" && !!(window.SpeechRecognition || window.webkitSpeechRecognition);
@@ -494,7 +742,7 @@ function refreshMic() {
   if (state.micMuted) hint.textContent = "已静音 · 点击恢复";
   else if (state.userSpeaking) hint.textContent = "正在听你说…";
   else if (state.assistantPlaying) hint.textContent = "AI 在说 · 直接开口可打断";
-  else hint.textContent = "点一下静音 · 直接开口说话";
+  else hint.textContent = state.provider === "local" ? "点一下静音 · 直接开口说话（Qwen3-ASR 识别）" : "点一下静音 · 直接开口说话";
 }
 
 /* ============================ 草稿 / 气泡渲染 ============================ */
@@ -592,14 +840,14 @@ function coachCardHtml(report, opts = {}) {
   } else {
     for (const c of corr) {
       parts.push(
-        `<div class="corr"><div class="line"><span class="orig">${esc(c.original)}</span> → <span class="fix">${esc(c.corrected)}</span>${c.type ? `<span class="tag">${esc(TYPE_LABEL[c.type] || c.type)}</span>` : ""}</div>${c.explanation_zh ? `<div class="zh">${esc(c.explanation_zh)}</div>` : ""}</div>`,
+        `<div class="corr"><div class="line"><span class="orig">${esc(c.original)}</span> → <span class="fix">${esc(c.corrected)}</span>${c.type ? `<span class="tag">${esc(TYPE_LABEL[c.type] || c.type)}</span>` : ""}${speakBtnHtml(c.corrected)}</div>${c.explanation_zh ? `<div class="zh">${esc(c.explanation_zh)}</div>` : ""}</div>`,
       );
     }
   }
   if (report.translation_zh) parts.push(`<div class="trans">中文意思：${esc(report.translation_zh)}</div>`);
   const vocab = (report.new_vocab || []).slice(0, 3);
   if (vocab.length) {
-    parts.push(`<div class="vocab">${vocab.map((v) => `<span class="chip">${esc(v.term)}${v.pos ? " · " + esc(v.pos) : ""} · ${esc(v.meaning_zh)}</span>`).join("")}</div>`);
+    parts.push(`<div class="vocab">${vocab.map((v) => `<span class="chip">${esc(v.term)}${v.pos ? " · " + esc(v.pos) : ""} · ${esc(v.meaning_zh)}${speakBtnHtml(v.term)}</span>`).join("")}</div>`);
   }
   if (report.next_hint_zh) parts.push(`<div class="hint-line">${esc(report.next_hint_zh)}</div>`);
   return parts.join("");
@@ -1070,7 +1318,7 @@ function onReady(msg) {
   const sysShort = systemShort(msg.evalSystem);
   const title = `${langName(msg.targetLang)} · ${scenarioLabel(msg.scenario)} · ${profileLabel(msg.level)}${sysShort ? "（" + sysShort + "）" : ""} · ${modeLabel(msg.mode)}`;
   $("sessTitle").textContent = `${flagOf(msg.targetLang)}  ${title}`;
-  $("sessSub").textContent = `${variantLabel(msg.targetLang, msg.variant)} · ${msg.voice === "browser" ? "浏览器朗读" : "音色 " + msg.voice} · 模型 ${msg.model}`;
+  $("sessSub").textContent = `${variantLabel(msg.targetLang, msg.variant)} · ${msg.voice === "browser" ? "浏览器朗读" : (state.provider === "local" ? "本地语音 " : "音色 ") + msg.voice} · 模型 ${msg.model}`;
   state.focus = msg.focus || [];
   state.docCoverage = msg.docCoverage || null;
   renderFocusBar();
@@ -1082,6 +1330,9 @@ function onReady(msg) {
   transcriptEl.querySelector(".empty")?.remove();
   if (state.textVoice) {
     showBanner("AI 语音模式：对话由文字模型生成，AI 回复会自动朗读；点麦克风按钮开启浏览器语音识别（也可直接打字）。", "", true);
+  }
+  if (state.provider === "local") {
+    showBanner(`本地语音模式：Qwen3-ASR 识别 + ${state.settings?.ttsEngine || "kokoro"} 朗读；对话由 ${msg.model} 生成，直接开口说话即可。`, "", true);
   }
   if (msg.mock) {
     if (state.meta?.hasKey) {
@@ -1123,6 +1374,7 @@ function onUpstreamClosed(msg) {
 /* ============================ 会话生命周期 ============================ */
 function resetSessionUI() {
   stopTts();
+  stopServerTts();
   stopRecog();
   transcriptEl.innerHTML = '<p class="empty">正在连接口语陪练…</p>';
   coachListEl.innerHTML = '<p class="empty">对话开始后，这里会出现逐轮纠错、中文翻译和生词。</p>';
@@ -1182,8 +1434,8 @@ async function startSession() {
     resetSessionUI();
     showView("session");
 
-    // 先准备好本地音频（实时语音模式）或浏览器语音（文字模型语音模式），再连 WS。
-    if (data.provider === "openai") {
+    // 先准备好本地音频（实时语音 / 本地语音模式）或浏览器语音（文字模型语音模式），再连 WS。
+    if (data.provider === "openai" || data.provider === "local") {
       state.audioError = null;
       try {
         await setupAudio();
@@ -1277,6 +1529,7 @@ function finalizeEnd(reason) {
   setTimeout(() => closeWs(), 200);
   teardownAudio();
   teardownTextVoice();
+  stopServerTts();
   updateLiveCaption("");
   showEndPanel(reason);
   refreshTodayUsageLater();
@@ -1328,6 +1581,7 @@ async function refreshMeta(opts = {}) {
     if (!res.ok) return;
     const meta = await res.json();
     state.meta = meta;
+    state.voiceProfiles = meta.voiceProfiles || [];
     updateUsagePill(meta.today.minutes, meta.today.costUsd, false);
     renderProviderInfo();
     if ((meta.docs || []).some((d) => d.status === "pending" || d.status === "extracting")) startDocsPolling();
@@ -1344,8 +1598,14 @@ function renderProviderInfo() {
   const el = $("providerInfo");
   const m = state.meta;
   if (!m) return;
+  const lv = m.localVoice || {};
   if (m.provider === "mock") {
-    el.innerHTML = '引擎：<b>模拟模式</b>（未检测到 <code>OPENAI_API_KEY</code>，仅文字演示；在 <code>.env</code> 填入后重启即可启用语音与纠错）';
+    el.innerHTML = '引擎：<b>模拟模式</b>（未检测到 API Key；在 <code>.env</code> 填入 OPENAI_API_KEY 或运行 <code>voice\\start_voice.cmd</code> 后重启）';
+  } else if (m.provider === "local") {
+    const asr = lv.available ? "Qwen3-ASR 就绪" : "语音 sidecar 未启动（将回退文字模式）";
+    el.innerHTML = `引擎：<b>本地语音</b> · ${esc(asr)} · TTS ${esc(lv.ttsEngine || "kokoro")} · 对话模型 ${esc(m.coachModel)} · 评估 ${esc(m.assessModel)} · <span style="color:var(--accent)">任一 Go 模型 → 语音</span>`;
+  } else if (m.provider === "text") {
+    el.innerHTML = `引擎：<b>文字模型语音</b>（浏览器识别 + 浏览器朗读）· 模型 ${esc(m.coachModel)} · 评估 ${esc(m.assessModel)}`;
   } else {
     el.innerHTML = `引擎：<b>OpenAI Realtime</b> · 模型 ${esc(m.model)} · 转写 ${esc(m.transcribeModel)} · 教练 ${esc(m.coachModel)} · 评估 ${esc(m.assessModel)} · <span style="color:var(--accent)">轮到才说，不打断</span>`;
   }
@@ -1395,6 +1655,7 @@ function renderSetup() {
   fillSelect($("selMinutes"), [5, 10, 15, 20, 30].map((n) => ({ value: String(n), label: `${n} 分钟` })), String(s.sessionMinutes));
   $("rngSpeed").value = String(s.speed);
   $("speedVal").textContent = `${Number(s.speed).toFixed(2).replace(/0$/, "")}×`;
+  renderVoiceControls();
   renderDocsPicker();
   updateScenarioHint();
 }
@@ -1422,6 +1683,10 @@ function collectSettings() {
     dailyMinutes: state.settings.dailyMinutes,
     dailyBudgetUsd: state.settings.dailyBudgetUsd,
     activeDocId: state.settings.activeDocId || "",
+    ttsEngine: $("selTtsEngine")?.value || state.settings.ttsEngine || "kokoro",
+    ttsVoice: $("selTtsVoice")?.value || state.settings.ttsVoice || "",
+    llmModel: $("selLlmModel")?.value || state.settings.llmModel || "",
+    voiceProfileId: state.settings.voiceProfileId || "",
   };
 }
 function persistSettingsDebounced() {
@@ -1558,8 +1823,8 @@ async function openDetail(id) {
       blocks
         .map((b) => {
           const parts = [];
-          if (b.user) parts.push(`<div class="d-user"><span class="who">你${b.user.interrupted ? " · 被打断" : ""}</span>${esc(b.user.text)}</div>`);
-          if (b.assistant) parts.push(`<div class="d-assistant"><span class="who">AI 陪练${b.assistant.interrupted ? " · 被打断" : ""}</span>${esc(b.assistant.text || "（无文字）")}</div>`);
+          if (b.user) parts.push(`<div class="d-user"><span class="who">你${b.user.interrupted ? " · 被打断" : ""}${speakBtnHtml(b.user.text)}</span>${esc(b.user.text)}</div>`);
+          if (b.assistant) parts.push(`<div class="d-assistant"><span class="who">AI 陪练${b.assistant.interrupted ? " · 被打断" : ""}${speakBtnHtml(b.assistant.text)}</span>${esc(b.assistant.text || "（无文字）")}</div>`);
           if (b.coach) parts.push(`<div class="d-coach">${coachCardHtml(b.coach, { youText: b.user?.text, turnLabel: "教练反馈" })}</div>`);
           return `<div class="detail-turn">${parts.join("")}</div>`;
         })
@@ -1580,7 +1845,7 @@ async function openVocab() {
     if (!vocab.length) { list.innerHTML = '<p class="empty">生词本还是空的。对话中出现的新词会自动收集到这里。</p>'; return; }
     list.innerHTML = vocab
       .map(
-        (v) => `<div class="vocab-row"><span class="term">${esc(v.term)}</span><span class="pos">${esc(v.pos || "")} · ${esc(v.lang)}</span><span>${esc(v.meaning_zh || "")}</span>${v.example ? `<span class="ex">例：${esc(v.example)}</span>` : ""}</div>`,
+        (v) => `<div class="vocab-row"><span class="term">${esc(v.term)}</span><span class="pos">${esc(v.pos || "")} · ${esc(v.lang)}</span><span>${esc(v.meaning_zh || "")}</span>${speakBtnHtml(v.term)}${v.example ? `<span class="ex">例：${esc(v.example)}</span>` : ""}</div>`,
       )
       .join("");
   } catch (e) {
@@ -1601,6 +1866,59 @@ function bindSetupControls() {
   $("selScenario").addEventListener("change", () => { updateScenarioHint(); persistSettingsDebounced(); });
   $("selMode").addEventListener("change", persistSettingsDebounced);
   $("selVoice").addEventListener("change", persistSettingsDebounced);
+  $("selTtsEngine").addEventListener("change", () => { state.settings.ttsEngine = $("selTtsEngine").value; renderVoiceControls(); persistSettingsDebounced(); });
+  $("selTtsVoice").addEventListener("change", () => {
+    const engine = $("selTtsEngine").value;
+    if (engine === "xtts") state.settings.voiceProfileId = $("selTtsVoice").value;
+    else state.settings.ttsVoice = $("selTtsVoice").value;
+    persistSettingsDebounced();
+  });
+  $("selLlmModel").addEventListener("change", () => { state.settings.llmModel = $("selLlmModel").value; persistSettingsDebounced(); });
+  $("btnTestTts").addEventListener("click", () => {
+    const sample = (state.settings?.targetLang || "es") === "es"
+      ? "Hola, ¿cómo estás hoy? Vamos a practicar español."
+      : "Hello! How are you today? Let's practice English.";
+    speakViaServer(sample, { lang: ttsLang() });
+  });
+  $("btnVoices").addEventListener("click", openVoices);
+  $("btnVoices2").addEventListener("click", openVoices);
+  $("btnCloseVoices").addEventListener("click", () => $("dlgVoices").close());
+  $("btnRefreshVoices").addEventListener("click", async () => { await refreshVoiceProfiles(); renderVoicesDialog(); });
+  $("btnPickRef").addEventListener("click", () => $("fileRef").click());
+  $("fileRef").addEventListener("change", () => {
+    const f = $("fileRef").files?.[0];
+    $("fileRef").value = "";
+    if (f) uploadCloneVoice(f);
+  });
+  $("btnAddTrained").addEventListener("click", addTrainedVoice);
+  document.addEventListener("click", (ev) => {
+    const sp = ev.target.closest?.("[data-speak]");
+    if (sp) { ev.preventDefault(); speakViaServer(sp.dataset.speak); return; }
+    const tr = ev.target.closest?.("[data-vp-train]");
+    if (tr) { trainVoiceProfile(tr.dataset.vpTrain); return; }
+    const del = ev.target.closest?.("[data-vp-del]");
+    if (del) {
+      const id = del.dataset.vpDel;
+      if (!confirm("确定删除这个音色吗？")) return;
+      fetch(`/api/voice-profiles/${encodeURIComponent(id)}`, { method: "DELETE" }).then(async () => {
+        if (state.settings.voiceProfileId === id) state.settings.voiceProfileId = "";
+        await refreshVoiceProfiles();
+        renderVoicesDialog();
+        renderVoiceControls();
+        showToast("已删除音色");
+      }).catch(() => showToast("删除失败"));
+      return;
+    }
+    const use = ev.target.closest?.("[data-vp-use]");
+    if (use) {
+      state.settings.voiceProfileId = use.dataset.vpUse;
+      state.settings.ttsEngine = "xtts";
+      $("selTtsEngine").value = "xtts";
+      persistSettingsDebounced();
+      renderVoiceControls();
+      showToast("已选中该音色（XTTS）");
+    }
+  });
   $("selMinutes").addEventListener("change", persistSettingsDebounced);
   $("selDoc").addEventListener("change", () => setActiveDoc($("selDoc").value));
   $("rngSpeed").addEventListener("input", () => {
@@ -1684,6 +2002,7 @@ async function init() {
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     state.meta = await res.json();
     state.settings = { ...state.meta.settings };
+    state.voiceProfiles = state.meta.voiceProfiles || [];
   } catch (e) {
     showBanner("无法连接本机后端（" + (e?.message || e) + "）。请确认 `npm start` 正在运行，并用 http://127.0.0.1:8787 打开。", "error", true);
     return;
@@ -1697,6 +2016,10 @@ async function init() {
     } else {
       showBanner("未检测到 OPENAI_API_KEY：当前为「模拟模式」，可体验文字对话流程；在项目根目录 .env 填入 OPENAI_API_KEY 并重启后，即可启用真实语音与逐轮纠错。", "", true);
     }
+  } else if (state.meta.provider === "local" && !state.meta.localVoice?.available) {
+    showBanner("本地语音 sidecar 未启动：运行 voice\\start_voice.cmd 后刷新即可启用 Qwen3-ASR + 本地 TTS；当前将回退为文字模式（浏览器朗读）。", "", true);
+  } else if (state.meta.provider === "local") {
+    showBanner(`本地语音已就绪：Qwen3-ASR 识别 + ${state.meta.localVoice?.ttsEngine || "kokoro"} 合成，对话模型 ${state.meta.coachModel}。`, "", true);
   }
 }
 

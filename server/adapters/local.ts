@@ -1,0 +1,490 @@
+import { coachPrice, textHeaders } from "../config.ts";
+import { b64PcmToFloat, floatToPcm16, pcmToWav, sidecarAsr, sidecarTts } from "../tts.ts";
+import type { AdapterEvent, AdapterOptions, VoiceAdapter } from "./types.ts";
+
+/**
+ * Local voice adapter (方案 A):
+ *   mic PCM (24 kHz, from browser) → server-side VAD → Qwen3-ASR sidecar → text LLM (OpenCode Go / OpenAI)
+ *   → streamed reply text → sentence-split → Kokoro / Edge / XTTS sidecar → PCM audio back to browser.
+ *
+ * The dialogue model can be ANY text model reachable through the OpenAI-compatible /responses API,
+ * so every OpenCode Go model's output can be spoken. Same event contract as the Realtime adapter.
+ */
+export interface LocalVoiceOptions extends AdapterOptions {
+  apiKey: string;
+  baseUrl: string;
+  chatModel: string;
+  sidecarUrl: string;
+  ttsEngine: string; // kokoro | edge | xtts
+  ttsVoice: string; // "" = engine default
+  langCode: string; // es | en
+  variant: string; // es-ES | es-MX | en-US | en-GB ...
+  refWav?: string; // XTTS clone reference audio
+  modelDir?: string; // XTTS fine-tuned model directory
+}
+
+interface ChatTurn {
+  role: "user" | "assistant";
+  content: string;
+}
+
+const SR = 24000;
+const FRAME = 480; // 20 ms
+const PREROLL_FRAMES = 15; // 300 ms before speech onset
+const SILENCE_FRAMES = 32; // 640 ms of silence ends the utterance
+const MIN_SPEECH_FRAMES = 8; // ignore blips shorter than 160 ms
+const MAX_UTTERANCE_FRAMES = 1000; // 20 s hard cap
+
+const ABBREV = new Set([
+  "sr", "sra", "srta", "dr", "dra", "mr", "mrs", "ms", "st", "vs", "etc", "ej", "p.ej", "ud", "uds", "av", "avda", "núm", "num",
+]);
+
+function cleanForTts(text: string): string {
+  return text
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/[*_`#>~]/g, "")
+    .replace(/\[[^\]]*\]\([^)]*\)/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/** Split off complete sentences from the buffer; returns [sentences, remainder]. */
+function takeSentences(buf: string): [string[], string] {
+  const out: string[] = [];
+  let start = 0;
+  for (let i = 0; i < buf.length; i++) {
+    const ch = buf[i];
+    if (ch === "\n") {
+      const s = buf.slice(start, i).trim();
+      if (s) out.push(s);
+      start = i + 1;
+      continue;
+    }
+    if (".!?…。！？".includes(ch)) {
+      let j = i;
+      while (j + 1 < buf.length && ".!?…。！？".includes(buf[j + 1])) j++;
+      const next = buf[j + 1];
+      if (next !== undefined && !/\s|["'”’)\]]/.test(next)) continue; // e.g. 3.5 or ellipsis mid-token
+      if (ch === ".") {
+        const word = (buf.slice(start, i).match(/([\p{L}.]+)$/u)?.[1] || "").toLowerCase().replace(/\./g, "");
+        if (ABBREV.has(word)) continue;
+      }
+      let end = j + 1;
+      while (end < buf.length && /["'”’)\]]/.test(buf[end])) end++;
+      const s = buf.slice(start, end).trim();
+      if (s) out.push(s);
+      start = end;
+      i = end - 1;
+    }
+  }
+  return [out, buf.slice(start)];
+}
+
+export class LocalVoiceAdapter implements VoiceAdapter {
+  readonly name = "local-voice";
+  private opts: LocalVoiceOptions;
+  private history: ChatTurn[] = [];
+  private instructions: string;
+  private closed = false;
+  private seq = 0;
+
+  // current generation
+  private abort: AbortController | null = null;
+  private current: { responseId: string; itemId: string; text: string; status: string } | null = null;
+  private ttsQueue: string[] = [];
+  private ttsRunning = false;
+  private ttsEpoch = 0;
+
+  // VAD state
+  private speaking = false;
+  private speechItemId = "";
+  private speechFrames: Float32Array[] = [];
+  private preRoll: Float32Array[] = [];
+  private silenceCount = 0;
+  private speechFrameCount = 0;
+  private noiseFloor = 0.004;
+  private loudFrames = 0;
+  private transcribing = false;
+  private speechStartedAt = 0;
+
+  constructor(opts: LocalVoiceOptions) {
+    this.opts = opts;
+    this.instructions = opts.instructions;
+  }
+
+  connect(): void {
+    this.opts.onEvent({
+      type: "notice",
+      message: `本地语音模式：Qwen3-ASR 识别 + ${this.opts.ttsEngine} 语音合成；对话由 ${this.opts.chatModel} 生成。`,
+    });
+    this.opts.onEvent({
+      type: "ready",
+      model: this.opts.chatModel,
+      voice: this.opts.ttsVoice || this.opts.ttsEngine,
+      mock: false,
+    });
+  }
+
+  begin(): void {
+    void this.generate(
+      "请用目标语言向学习者自然打招呼（1 句，简短，符合场景与等级），然后开始对话。只输出这一句话。",
+    );
+  }
+
+  sendAudio(b64: string): void {
+    if (this.closed || this.transcribing) return;
+    let samples: Float32Array;
+    try {
+      samples = b64PcmToFloat(b64);
+    } catch {
+      return;
+    }
+    if (!samples.length) return;
+    const assistantSpeaking = this.ttsRunning || this.ttsQueue.length > 0;
+    for (let off = 0; off < samples.length; off += FRAME) {
+      const frame = samples.subarray(off, Math.min(samples.length, off + FRAME));
+      if (frame.length < FRAME) break;
+      this.processFrame(frame, assistantSpeaking);
+    }
+  }
+
+  private frameRms(frame: Float32Array): number {
+    let sum = 0;
+    for (let i = 0; i < frame.length; i++) sum += frame[i] * frame[i];
+    return Math.sqrt(sum / frame.length);
+  }
+
+  private processFrame(frame: Float32Array, assistantSpeaking: boolean): void {
+    const rms = this.frameRms(frame);
+    if (!this.speaking) {
+      // adaptive noise floor (slow EMA), clamped
+      this.noiseFloor = Math.max(0.0015, Math.min(0.03, this.noiseFloor * 0.985 + rms * 0.015));
+      const threshold = assistantSpeaking
+        ? Math.max(0.05, this.noiseFloor * 4)
+        : Math.max(0.012, this.noiseFloor * 2.8);
+      if (rms > threshold) this.loudFrames += 1;
+      else this.loudFrames = 0;
+      const need = assistantSpeaking ? 6 : 2;
+      if (this.loudFrames >= need) {
+        // barge-in: stop the assistant before starting the new utterance
+        if (assistantSpeaking) this.abortCurrent("barge-in");
+        this.speaking = true;
+        this.speechItemId = `litem_${Date.now().toString(36)}_${++this.seq}`;
+        this.speechFrames = [...this.preRoll];
+        this.speechFrames.push(frame.slice());
+        this.preRoll = [];
+        this.silenceCount = 0;
+        this.speechFrameCount = 1;
+        this.loudFrames = 0;
+        this.speechStartedAt = Date.now();
+        this.opts.onEvent({ type: "speech_started", itemId: this.speechItemId });
+      } else {
+        this.preRoll.push(frame.slice());
+        if (this.preRoll.length > PREROLL_FRAMES) this.preRoll.shift();
+      }
+      return;
+    }
+
+    // currently in speech
+    this.speechFrames.push(frame.slice());
+    this.speechFrameCount += 1;
+    const endThreshold = Math.max(0.008, this.noiseFloor * 2.2);
+    if (rms < endThreshold) this.silenceCount += 1;
+    else this.silenceCount = 0;
+    if (this.silenceCount >= SILENCE_FRAMES || this.speechFrameCount >= MAX_UTTERANCE_FRAMES) {
+      this.endUtterance();
+    }
+  }
+
+  private endUtterance(): void {
+    const itemId = this.speechItemId;
+    const frames = this.speechFrames;
+    const speechFrames = this.speechFrameCount;
+    this.speaking = false;
+    this.speechFrames = [];
+    this.speechItemId = "";
+    this.silenceCount = 0;
+    this.speechFrameCount = 0;
+    this.loudFrames = 0;
+    this.preRoll = [];
+    this.opts.onEvent({ type: "speech_stopped", itemId });
+    if (speechFrames < MIN_SPEECH_FRAMES || !frames.length) return;
+    void this.transcribeAndReply(itemId, frames);
+  }
+
+  private async transcribeAndReply(itemId: string, frames: Float32Array[]): Promise<void> {
+    if (this.closed) return;
+    this.transcribing = true;
+    try {
+      const total = frames.reduce((n, f) => n + f.length, 0);
+      const all = new Float32Array(total);
+      let off = 0;
+      for (const f of frames) {
+        all.set(f, off);
+        off += f.length;
+      }
+      const wav = pcmToWav(floatToPcm16(all), SR);
+      const lang = this.opts.langCode || "en";
+      let text = "";
+      try {
+        const res = await sidecarAsr(this.opts.sidecarUrl, wav, lang);
+        text = res.text;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.opts.onEvent({ type: "transcript_failed", itemId, message: `语音识别失败：${msg}` });
+        return;
+      }
+      if (this.closed) return;
+      if (!text) {
+        this.opts.onEvent({ type: "transcript_failed", itemId, message: "没有识别到语音内容" });
+        return;
+      }
+      this.opts.onEvent({ type: "user_transcript", itemId, text });
+      await this.generate();
+    } finally {
+      this.transcribing = false;
+      this.preRoll = [];
+      this.loudFrames = 0;
+    }
+  }
+
+  sendUserText(text: string): void {
+    const clean = text.trim();
+    if (!clean || this.closed) return;
+    this.history.push({ role: "user", content: clean });
+    if (this.history.length > 12) this.history = this.history.slice(-12);
+    void this.generate();
+  }
+
+  interrupt(_opts: { itemId?: string; audioEndMs?: number }): void {
+    this.abortCurrent("interrupted");
+  }
+
+  updateInstructions(instructions: string): void {
+    this.instructions = instructions;
+  }
+
+  close(): void {
+    this.closed = true;
+    this.abortCurrent("closed");
+  }
+
+  private abortCurrent(status: string): void {
+    this.ttsEpoch += 1;
+    this.ttsQueue = [];
+    if (this.current) this.current.status = status;
+    if (this.abort) {
+      try {
+        this.abort.abort();
+      } catch {
+        /* ignore */
+      }
+      this.abort = null;
+    }
+  }
+
+  // ------------------------------------------------------------------ generation
+
+  private async generate(extraInstruction?: string): Promise<void> {
+    if (this.closed) return;
+    this.abortCurrent("cancelled");
+    const responseId = `lresp_${Date.now().toString(36)}_${++this.seq}`;
+    const itemId = `lout_${this.seq}`;
+    const current = { responseId, itemId, text: "", status: "completed" };
+    this.current = current;
+    const epoch = this.ttsEpoch;
+    this.opts.onEvent({ type: "response_started", responseId });
+
+    const ctrl = new AbortController();
+    this.abort = ctrl;
+    const timeout = setTimeout(() => ctrl.abort(), 90000);
+    const instructions = extraInstruction
+      ? `${this.instructions}\n\n# This turn\n${extraInstruction}`
+      : this.instructions;
+    const input: ChatTurn[] = [...this.history];
+    if (!input.length) input.push({ role: "user", content: "（请开始）" });
+
+    let usage: { input_tokens?: number; output_tokens?: number } | null = null;
+    let ttsBuf = "";
+    try {
+      const res = await fetch(`${this.opts.baseUrl}/responses`, {
+        method: "POST",
+        headers: textHeaders({ openaiApiKey: this.opts.apiKey, openaiBaseUrl: this.opts.baseUrl }),
+        body: JSON.stringify({
+          model: this.opts.chatModel,
+          instructions,
+          input,
+          stream: true,
+          max_output_tokens: 400,
+        }),
+        signal: ctrl.signal,
+      });
+      if (!res.ok || !res.body) {
+        const txt = await res.text().catch(() => "");
+        throw new Error(`chat HTTP ${res.status}: ${txt.slice(0, 200)}`);
+      }
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buf = "";
+      let done = false;
+      while (!done) {
+        const { value, done: rd } = await reader.read();
+        if (rd) break;
+        buf += decoder.decode(value, { stream: true });
+        let idx: number;
+        while ((idx = buf.indexOf("\n")) >= 0) {
+          const line = buf.slice(0, idx).trim();
+          buf = buf.slice(idx + 1);
+          if (!line.startsWith("data:")) continue;
+          const payload = line.slice(5).trim();
+          if (!payload || payload === "[DONE]") continue;
+          let ev: any;
+          try {
+            ev = JSON.parse(payload);
+          } catch {
+            continue;
+          }
+          const type = ev?.type;
+          if (type === "response.output_text.delta" && typeof ev.delta === "string" && ev.delta) {
+            if (this.closed) return;
+            if (this.current !== current) {
+              done = true;
+              break;
+            }
+            current.text += ev.delta;
+            this.opts.onEvent({ type: "assistant_transcript_delta", responseId, itemId, delta: ev.delta });
+            ttsBuf += ev.delta;
+            const [sents, rest] = takeSentences(ttsBuf);
+            ttsBuf = rest;
+            for (const s of sents) this.enqueueTts(s, responseId, itemId, epoch);
+          } else if (type === "response.completed" || type === "response.incomplete") {
+            const u = ev?.response?.usage;
+            if (u) usage = { input_tokens: u.input_tokens, output_tokens: u.output_tokens };
+            done = true;
+          } else if (type === "response.failed" || type === "error") {
+            throw new Error(ev?.response?.error?.message || ev?.message || "chat failed");
+          }
+        }
+      }
+      if (current.status === "completed" && current.text.trim()) {
+        this.history.push({ role: "assistant", content: current.text.trim() });
+      }
+    } catch (err) {
+      if (this.closed) return;
+      if (ctrl.signal.aborted || current.status !== "completed") {
+        current.status = current.text.trim() ? "cancelled" : "failed";
+      } else {
+        current.status = "failed";
+        const message = err instanceof Error ? err.message : String(err);
+        this.opts.onEvent({ type: "error", message: `AI 对话生成失败：${message}`, code: "chat_failed" });
+      }
+    } finally {
+      clearTimeout(timeout);
+      if (this.abort === ctrl) this.abort = null;
+    }
+    if (this.closed) return;
+
+    const text = current.text.trim();
+    if (current.status === "completed" && !text) current.status = "failed";
+    // flush remaining text to TTS
+    if (current.status !== "failed") {
+      const rest = cleanForTts(ttsBuf);
+      if (rest) this.enqueueTts(rest, responseId, itemId, epoch);
+      // also synthesize the whole text if nothing was split (very short reply)
+      if (!this.ttsRunning && !this.ttsQueue.length && text) {
+        this.enqueueTts(cleanForTts(text), responseId, itemId, epoch);
+      }
+    }
+    this.opts.onEvent({ type: "assistant_transcript_done", responseId, itemId, text });
+    if (usage) {
+      const p = coachPrice(this.opts.chatModel);
+      const usd = ((usage.input_tokens || 0) * p.in + (usage.output_tokens || 0) * p.out) / 1_000_000;
+      if (usd > 0) this.opts.onEvent({ type: "cost", usd });
+    }
+    // wait for this response's TTS queue to drain before signalling response_done
+    await this.drainTts(epoch);
+    if (this.closed) return;
+    this.opts.onEvent({
+      type: "response_done",
+      responseId,
+      status: current.status,
+      usage: null,
+      transcript: text,
+    });
+    if (this.current === current) this.current = null;
+  }
+
+  // ------------------------------------------------------------------ TTS
+
+  private enqueueTts(text: string, responseId: string, itemId: string, epoch: number): void {
+    const clean = cleanForTts(text);
+    if (!clean || clean.replace(/[^\p{L}\p{N}]/gu, "").length < 2) return;
+    if (epoch !== this.ttsEpoch) return;
+    this.ttsQueue.push(clean);
+    if (!this.ttsRunning) void this.runTtsLoop(responseId, itemId, epoch);
+  }
+
+  private ttsLang(): string {
+    return (this.opts.langCode || "en").toLowerCase();
+  }
+
+  private defaultVoice(): string {
+    if (this.opts.ttsVoice) return this.opts.ttsVoice;
+    const lang = this.ttsLang();
+    const variant = (this.opts.variant || "").toLowerCase();
+    if (this.opts.ttsEngine === "edge") {
+      if (lang === "es") return variant.includes("-mx") ? "es-MX-DaliaNeural" : "es-ES-ElviraNeural";
+      if (lang === "zh") return "zh-CN-XiaoxiaoNeural";
+      return variant.includes("gb") ? "en-GB-SoniaNeural" : "en-US-AriaNeural";
+    }
+    if (lang === "es") return "ef_dora";
+    if (lang === "zh") return "zf_xiaoxiao";
+    return "af_heart";
+  }
+
+  private async runTtsLoop(responseId: string, itemId: string, epoch: number): Promise<void> {
+    this.ttsRunning = true;
+    try {
+      while (this.ttsQueue.length) {
+        if (epoch !== this.ttsEpoch || this.closed) {
+          this.ttsQueue = [];
+          break;
+        }
+        const text = this.ttsQueue.shift()!;
+        let pcm: Buffer;
+        try {
+          pcm = await sidecarTts(this.opts.sidecarUrl, {
+            text,
+            engine: this.opts.ttsEngine,
+            voice: this.defaultVoice(),
+            lang: this.ttsLang(),
+            speed: this.opts.speed,
+            refWav: this.opts.refWav,
+            modelDir: this.opts.modelDir,
+          });
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          this.opts.onEvent({ type: "notice", message: `语音合成失败：${msg.slice(0, 160)}` });
+          continue;
+        }
+        if (epoch !== this.ttsEpoch || this.closed) break;
+        this.opts.onEvent({
+          type: "audio_delta",
+          responseId,
+          itemId,
+          b64: pcm.toString("base64"),
+        });
+      }
+    } finally {
+      this.ttsRunning = false;
+    }
+  }
+
+  private async drainTts(epoch: number): Promise<void> {
+    const deadline = Date.now() + 60000;
+    while ((this.ttsRunning || this.ttsQueue.length) && Date.now() < deadline) {
+      if (this.closed || epoch !== this.ttsEpoch) return;
+      await new Promise((r) => setTimeout(r, 40));
+    }
+  }
+}

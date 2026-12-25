@@ -220,3 +220,38 @@ test("clear keeps vocab/docs vs clears everything", () => {
   assert.equal(getSettings(defaultSettings("marin", 1)).targetLang, "es");
   closeDb();
 });
+
+test("v0.6 settings: tts engine / voice / llm model / voice profile + voice_profiles CRUD", async () => {
+  const db = await import("../server/db.ts");
+  const base = defaultSettings("marin", 1);
+  assert.equal(base.ttsEngine, "kokoro");
+  assert.equal(base.llmModel, "");
+  assert.equal(base.voiceProfileId, "");
+  const v = validateSettingsPatch({ ttsEngine: "xtts", ttsVoice: "ef_dora", llmModel: "gpt-5.6-luna", voiceProfileId: "vp-abc" }, base);
+  assert.equal(v.ttsEngine, "xtts");
+  assert.equal(v.ttsVoice, "ef_dora");
+  assert.equal(v.llmModel, "gpt-5.6-luna");
+  assert.equal(v.voiceProfileId, "vp-abc");
+  const bad = validateSettingsPatch({ ttsEngine: "nope" }, base);
+  assert.equal(bad.ttsEngine, "kokoro");
+  saveSettings({ ...base, ttsEngine: "xtts", ttsVoice: "ef_dora", llmModel: "gpt-5.6-luna", voiceProfileId: "vp-abc" });
+  const s2 = getSettings(base);
+  assert.equal(s2.ttsEngine, "xtts");
+  assert.equal(s2.ttsVoice, "ef_dora");
+  assert.equal(s2.llmModel, "gpt-5.6-luna");
+  assert.equal(s2.voiceProfileId, "vp-abc");
+
+  const p1 = db.createVoiceProfile({ id: "vp-clone", name: "我的克隆", kind: "clone", ref_wav: "x.wav", status: "ready" });
+  assert.equal(p1.kind, "clone");
+  const p2 = db.createVoiceProfile({ id: "vp-train", name: "语料训练", kind: "trained", corpus_dir: "D:/corpus", status: "draft" });
+  assert.equal(p2.corpus_dir, "D:/corpus");
+  assert.equal(db.listVoiceProfiles().length, 2);
+  db.updateVoiceProfile("vp-train", { status: "training" });
+  assert.equal(db.getVoiceProfile("vp-train").status, "training");
+  const exp = exportAll();
+  assert.equal(exp.voice_profiles.length, 2);
+  db.deleteVoiceProfile("vp-clone");
+  assert.equal(db.getVoiceProfile("vp-clone"), null);
+  clearAll();
+  assert.equal(db.listVoiceProfiles().length, 0);
+});

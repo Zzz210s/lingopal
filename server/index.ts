@@ -18,11 +18,64 @@ import {
 import { handleVoiceConnection } from "./hub.ts";
 import { chunkText, detectKind, parseDocument, startExtraction } from "./docs.ts";
 import { runPlacement } from "./assess.ts";
+import {
+  sidecarHealth,
+  sidecarTts,
+  sidecarVoices,
+  sidecarTrain,
+  sidecarTrainStatus,
+  type SidecarHealth,
+} from "./tts.ts";
+import { textHeaders } from "./config.ts";
 
 const cfg = loadConfig();
 const provider = resolveProvider(cfg);
 const webDir = path.join(ROOT, "web");
-const VERSION = "0.4.0";
+const VERSION = "0.6.0";
+const DATA_DIR = path.join(ROOT, "data");
+const VOICES_DIR = path.join(DATA_DIR, "voices");
+
+/* Cached sidecar health / voices / model list (refreshed lazily). */
+let healthCache: { at: number; value: SidecarHealth | null } = { at: 0, value: null };
+async function getSidecarHealth(force = false): Promise<SidecarHealth | null> {
+  if (!force && Date.now() - healthCache.at < 4000) return healthCache.value;
+  const value = await sidecarHealth(cfg.voiceSidecarUrl, 1800);
+  healthCache = { at: Date.now(), value };
+  return value;
+}
+let voicesCache: { at: number; value: unknown } = { at: 0, value: null };
+async function getSidecarVoices(force = false): Promise<unknown> {
+  if (!force && voicesCache.value && Date.now() - voicesCache.at < 30000) return voicesCache.value;
+  const value = await sidecarVoices(cfg.voiceSidecarUrl);
+  if (value) voicesCache = { at: Date.now(), value };
+  return value;
+}
+let modelsCache: { at: number; value: string[] } = { at: 0, value: [] };
+async function getLlmModels(force = false): Promise<string[]> {
+  if (!force && modelsCache.value.length && Date.now() - modelsCache.at < 120000) return modelsCache.value;
+  if (!cfg.openaiApiKey) return [];
+  try {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 4000);
+    const res = await fetch(`${cfg.openaiBaseUrl}/models`, {
+      headers: textHeaders(cfg),
+      signal: ctrl.signal,
+    });
+    clearTimeout(timer);
+    if (!res.ok) return modelsCache.value;
+    const data: any = await res.json();
+    const list: any[] = Array.isArray(data?.data) ? data.data : [];
+    const names = list
+      .filter((m) => !m?.type || m.type === "chat")
+      .map((m) => String(m?.id || ""))
+      .filter(Boolean)
+      .sort();
+    if (names.length) modelsCache = { at: Date.now(), value: names };
+    return names.length ? names : modelsCache.value;
+  } catch {
+    return modelsCache.value;
+  }
+}
 const VOICES = [
   { id: "marin", label: "Marin（推荐·自然）" },
   { id: "cedar", label: "Cedar（推荐·沉稳）" },
@@ -123,8 +176,12 @@ function serveStatic(req: http.IncomingMessage, res: http.ServerResponse, pathna
   return true;
 }
 
-function meta() {
+async function meta() {
   const today = db.todayUsage();
+  const health = await getSidecarHealth();
+  const settings = db.getSettings(defaults);
+  const voices = await getSidecarVoices();
+  const llmModels = await getLlmModels();
   return {
     version: VERSION,
     provider,
@@ -132,11 +189,29 @@ function meta() {
     realtimeKey: Boolean(cfg.realtimeApiKey),
     textEnabled: Boolean(cfg.openaiApiKey),
     textBaseUrl: cfg.openaiBaseUrl,
-    model: provider === "openai" ? cfg.realtimeModel : provider === "text" ? cfg.coachModel : "mock",
+    model:
+      provider === "openai"
+        ? cfg.realtimeModel
+        : provider === "local"
+          ? settings.llmModel || cfg.coachModel
+          : provider === "text"
+            ? settings.llmModel || cfg.coachModel
+            : "mock",
     transcribeModel: cfg.transcribeModel,
     coachModel: cfg.coachModel,
     assessModel: cfg.assessModel,
     extractModel: cfg.extractModel,
+    localVoice: {
+      sidecarUrl: cfg.voiceSidecarUrl,
+      available: Boolean(health?.ok),
+      asr: health?.asr || null,
+      tts: health?.tts || null,
+      ttsEngine: settings.ttsEngine || cfg.ttsEngine,
+      ttsVoice: settings.ttsVoice || cfg.ttsVoice,
+      voices: voices || null,
+      engines: ["kokoro", "edge", "xtts"],
+      llmModels,
+    },
     voices: VOICES,
     langs: Object.values(LANGS).map((l) => ({
       code: l.code,
@@ -150,8 +225,9 @@ function meta() {
     levelProfiles: LEVEL_PROFILES,
     scenarios: SCENARIOS,
     levels: LEVELS,
-    settings: db.getSettings(defaults),
+    settings,
     docs: db.listDocs(),
+    voiceProfiles: db.listVoiceProfiles(),
     today: {
       minutes: Math.round(today.minutes * 10) / 10,
       costUsd: Math.round(today.costUsd * 1e4) / 1e4,
@@ -172,7 +248,133 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 200, { ok: true, provider, hasKey: Boolean(cfg.openaiApiKey), version: VERSION });
       }
       if (method === "GET" && pathname === "/api/meta") {
-        return sendJson(res, 200, meta());
+        return sendJson(res, 200, await meta());
+      }
+      /* ---------------- local voice (sidecar) ---------------- */
+      if (method === "GET" && pathname === "/api/voices") {
+        const health = await getSidecarHealth(true);
+        const voices = await getSidecarVoices(true);
+        return sendJson(res, 200, { available: Boolean(health?.ok), voices: voices || null, health });
+      }
+      if (method === "GET" && pathname === "/api/models") {
+        const force = u.searchParams.get("refresh") === "1";
+        return sendJson(res, 200, { models: await getLlmModels(force), defaultModel: cfg.coachModel });
+      }
+      if (method === "POST" && pathname === "/api/tts") {
+        const body = await readJson(req, 200_000);
+        const text = String(body.text || "").trim().slice(0, 2000);
+        if (!text) return sendJson(res, 400, { error: "text required" });
+        const s = db.getSettings(defaults);
+        const engine = String(body.engine || s.ttsEngine || cfg.ttsEngine || "kokoro").toLowerCase();
+        let voice = String(body.voice ?? s.ttsVoice ?? cfg.ttsVoice ?? "").trim();
+        const lang = String(body.lang || s.targetLang || "es").toLowerCase();
+        const speed = Number(body.speed || s.speed || 1.0);
+        let refWav: string | undefined;
+        let modelDir: string | undefined;
+        const profileId = String(body.voiceProfileId || s.voiceProfileId || "").trim();
+        if (engine === "xtts" && profileId) {
+          const vp = db.getVoiceProfile(profileId);
+          if (vp) {
+            refWav = vp.ref_wav || undefined;
+            modelDir = vp.model_dir || undefined;
+          }
+        }
+        try {
+          const pcm = await sidecarTts(cfg.voiceSidecarUrl, {
+            text,
+            engine,
+            voice,
+            lang,
+            speed: Number.isFinite(speed) ? speed : 1.0,
+            refWav,
+            modelDir,
+          });
+          res.writeHead(200, {
+            "content-type": "audio/pcm",
+            "content-length": String(pcm.length),
+            "cache-control": "no-store",
+            "x-tts-engine": engine,
+          });
+          res.end(pcm);
+          return;
+        } catch (err) {
+          return sendJson(res, 502, { error: err instanceof Error ? err.message : String(err) });
+        }
+      }
+      /* ---------------- voice profiles (XTTS clone / corpus training) ---------------- */
+      if (method === "GET" && pathname === "/api/voice-profiles") {
+        const profiles = db.listVoiceProfiles();
+        for (const p of profiles) {
+          if (p.kind === "trained" && (p.status === "training" || p.status === "queued")) {
+            const st = await sidecarTrainStatus(cfg.voiceSidecarUrl, p.id);
+            if (st && st.status && st.status !== p.status) {
+              db.updateVoiceProfile(p.id, { status: String(st.status), error: st.error || null, model_dir: st.model_dir || p.model_dir });
+            }
+          }
+        }
+        return sendJson(res, 200, { profiles: db.listVoiceProfiles() });
+      }
+      if (method === "POST" && pathname === "/api/voice-profiles") {
+        const body = await readJson(req, 60_000_000);
+        const name = String(body.name || "我的音色").trim().slice(0, 60) || "我的音色";
+        const kind = body.kind === "trained" ? "trained" : "clone";
+        const id = `vp-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+        if (kind === "clone") {
+          const b64 = String(body.audio_b64 || "");
+          if (!b64) return sendJson(res, 400, { error: "缺少参考音频（audio_b64）" });
+          const extRaw = String(body.ext || "wav").toLowerCase().replace(/[^a-z0-9]/g, "");
+          const ext = ["wav", "mp3", "flac", "ogg", "m4a"].includes(extRaw) ? extRaw : "wav";
+          const buf = Buffer.from(b64, "base64");
+          if (!buf.length || buf.length > 50_000_000) return sendJson(res, 400, { error: "参考音频为空或过大（最大 50MB）" });
+          fs.mkdirSync(VOICES_DIR, { recursive: true });
+          const file = path.join(VOICES_DIR, `${id}.${ext}`);
+          fs.writeFileSync(file, buf);
+          const row = db.createVoiceProfile({ id, name, kind, ref_wav: file, status: "ready" });
+          return sendJson(res, 201, { profile: row });
+        }
+        const corpusDir = String(body.corpus_dir || "").trim();
+        if (!corpusDir) return sendJson(res, 400, { error: "语料训练需要提供本机语料目录路径（corpus_dir）" });
+        const row = db.createVoiceProfile({ id, name, kind, corpus_dir: corpusDir, status: "draft" });
+        return sendJson(res, 201, { profile: row });
+      }
+      const mVp = pathname.match(/^\/api\/voice-profiles\/([A-Za-z0-9-]+)$/);
+      if (mVp && method === "DELETE") {
+        const p = db.getVoiceProfile(mVp[1]);
+        if (!p) return sendJson(res, 404, { error: "profile not found" });
+        if (p.ref_wav) {
+          try { fs.unlinkSync(p.ref_wav); } catch { /* ignore */ }
+        }
+        db.deleteVoiceProfile(p.id);
+        const s = db.getSettings(defaults);
+        if (s.voiceProfileId === p.id) {
+          s.voiceProfileId = "";
+          db.saveSettings(s);
+        }
+        return sendJson(res, 200, { ok: true });
+      }
+      const mVpTrain = pathname.match(/^\/api\/voice-profiles\/([A-Za-z0-9-]+)\/train$/);
+      if (mVpTrain && method === "POST") {
+        const p = db.getVoiceProfile(mVpTrain[1]);
+        if (!p) return sendJson(res, 404, { error: "profile not found" });
+        if (!p.corpus_dir || !fs.existsSync(p.corpus_dir)) {
+          return sendJson(res, 400, { error: `语料目录不存在：${p.corpus_dir || "(未设置)"}` });
+        }
+        const body = await readJson(req, 10_000);
+        const epochs = Math.max(1, Math.min(20, Number(body.epochs) || 4));
+        fs.mkdirSync(VOICES_DIR, { recursive: true });
+        const outDir = path.join(VOICES_DIR, `${p.id}-model`);
+        try {
+          const job = await sidecarTrain(cfg.voiceSidecarUrl, {
+            profile_id: p.id,
+            corpus_dir: p.corpus_dir,
+            out_dir: outDir,
+            epochs,
+          });
+          db.updateVoiceProfile(p.id, { status: String((job as any)?.status || "queued"), error: null });
+          return sendJson(res, 200, { ok: true, job, profile: db.getVoiceProfile(p.id) });
+        } catch (err) {
+          return sendJson(res, 502, { error: err instanceof Error ? err.message : String(err) });
+        }
       }
       if (method === "GET" && pathname === "/api/settings") {
         return sendJson(res, 200, db.getSettings(defaults));
@@ -205,8 +407,19 @@ const server = http.createServer(async (req, res) => {
           mode: s.mode,
           provider,
           model:
-            provider === "openai" ? cfg.realtimeModel : provider === "text" ? cfg.coachModel : "mock",
-          voice: provider === "openai" ? s.voice : provider === "text" ? "browser" : "offline",
+            provider === "openai"
+              ? cfg.realtimeModel
+              : provider === "local" || provider === "text"
+                ? s.llmModel || cfg.coachModel
+                : "mock",
+          voice:
+            provider === "openai"
+              ? s.voice
+              : provider === "local"
+                ? s.ttsVoice || s.ttsEngine || cfg.ttsEngine
+                : provider === "text"
+                  ? "browser"
+                  : "offline",
           speed: s.speed,
         });
         return sendJson(res, 201, { session: row, provider, mock: provider === "mock" });
