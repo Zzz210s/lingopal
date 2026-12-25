@@ -240,6 +240,8 @@ export class LocalVoiceAdapter implements VoiceAdapter {
         return;
       }
       this.opts.onEvent({ type: "user_transcript", itemId, text });
+      this.history.push({ role: "user", content: text });
+      if (this.history.length > 12) this.history = this.history.slice(-12);
       await this.generate();
     } finally {
       this.transcribing = false;

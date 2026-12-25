@@ -30,9 +30,36 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
+ROOT = Path(__file__).resolve().parent
+
+
+def _preload_msvcrt() -> None:
+    """Windows: preload a recent MSVC runtime (14.4x+) bundled in voice/msvcrt.
+
+    Some Windows installs still ship msvcp140.dll 14.0.x (VS2017), which makes
+    torch / onnxruntime fail with WinError 1114. Preloading the newer DLLs by
+    absolute path pins them in the process so later loads resolve to them.
+    """
+    if os.name != "nt":
+        return
+    import ctypes
+
+    dll_dir = ROOT / "msvcrt"
+    if not dll_dir.is_dir():
+        return
+    for name in ("msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll", "concrt140.dll"):
+        p = dll_dir / name
+        if p.is_file():
+            try:
+                ctypes.WinDLL(str(p))
+            except OSError:
+                pass
+
+
+_preload_msvcrt()
+
 import numpy as np
 
-ROOT = Path(__file__).resolve().parent
 MODELS = Path(os.environ.get("LINGOPAL_VOICE_MODELS", ROOT / "models"))
 PORT = int(os.environ.get("VOICE_PORT", "8178"))
 HOST = os.environ.get("VOICE_HOST", "127.0.0.1")

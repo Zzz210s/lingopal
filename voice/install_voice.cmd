@@ -12,6 +12,20 @@ echo [LingoPal Voice] 安装 PyTorch (CUDA 12.8) + Qwen3-ASR + Kokoro + Edge TTS
 echo [LingoPal Voice] 下载模型（Qwen3-ASR-0.6B / Kokoro）...
 ".venv\Scripts\python.exe" download_models.py --asr --kokoro || goto :err
 echo.
+echo [LingoPal Voice] 检查 MSVC 运行库（旧版 msvcp140 会导致 torch/onnxruntime 加载失败）...
+if not exist "msvcrt\msvcp140.dll" (
+  for /d %%d in ("C:\Program Files (x86)\Microsoft\Edge\Application\*") do (
+    if exist "%%d\msvcp140.dll" (
+      if not exist "msvcrt\msvcp140.dll" (
+        mkdir "msvcrt" >nul 2>&1
+        copy /Y "%%d\msvcp140.dll" "msvcrt\" >nul 2>&1
+        copy /Y "%%d\vcruntime140.dll" "msvcrt\" >nul 2>&1
+        copy /Y "%%d\vcruntime140_1.dll" "msvcrt\" >nul 2>&1
+        copy /Y "%%d\concrt140.dll" "msvcrt\" >nul 2>&1
+      )
+    )
+  )
+)
 echo [LingoPal Voice] 安装完成。双击 voice\start_voice.cmd 启动语音服务。
 pause
 exit /b 0

@@ -94,6 +94,7 @@ EXTRACT_MODEL=gpt-5.6-luna
 - **朗读按钮**：教练纠错、生词、历史记录、生词本里的任意句子都可点 🔊 用当前引擎朗读。
 - **sidecar 接口**（`http://127.0.0.1:8178`，仅本机）：`GET /health`、`GET /voices`、`POST /asr?lang=es`、`POST /tts`、`POST /train`、`GET /train/status`。
 - **模型位置**：`voice/models/Qwen3-ASR-0.6B`、`voice/models/kokoro`、`voice/models/xtts_v2`；克隆参考音频保存在 `data/voices/`。
+- **本机实测**（RTX 3060 Laptop 6GB）：Qwen3-ASR-0.6B 首句约 7 秒（含预热），之后 2.7 秒西语语音约 0.6 秒识别完成；Kokoro 西语一句约 1–3 秒合成；Edge TTS 约 3 秒。完整链路（识别 → gpt-5.6-luna 回复 → TTS 播放 → 教练 → 评估）已用真实 Go Key 跑通。
 
 ---
 
@@ -290,6 +291,8 @@ npm run eval-levels    # 真实 API 的评估质量自检（需 Key，约几分�
 | 控制台报 `response_cancel_not_active` 等 | 上游可忽略事件，后端已过滤，不影响使用 |
 | 想重置数据 | 删除 `data/app.db`（或设置页"清空会话/全部数据"） |
 | 想确认服务在跑 | 浏览器访问 `http://127.0.0.1:8787/api/health` 应返回 `{"ok":true,...}` |
+| 本地语音 sidecar 启动报 `WinError 1114` / `c10.dll` / `onnxruntime` 加载失败 | 系统 `msvcp140.dll` 太旧（14.0.x）。`voice/msvcrt/` 已自带新版运行库（`voice_server.py` 启动时自动预加载），确保该目录存在；或安装微软最新 VC++ 2015–2022 运行库 |
+| 本地语音识别慢/没反应 | 打开 `voice\start_voice.cmd` 窗口看日志；首次加载 Qwen3-ASR 约需 20–60 秒；`/health` 中 `asr.loaded` 为 true 后再说话 |
 
 ---
 
@@ -319,6 +322,7 @@ D:\_APP\_program-LingoPal\
 │  ├─ pcm-worklet.js   麦克风 PCM 采集 AudioWorklet
 │  └─ app.js           界面逻辑、WS 协议、播放与打断
 ├─ voice/              本地语音 sidecar（Python）
+│  ├─ msvcrt/          新版 MSVC 运行库（修复旧系统 torch/onnxruntime 加载失败）
 │  ├─ voice_server.py  HTTP 服务：/health /voices /asr /tts /train
 │  ├─ download_models.py  下载 Qwen3-ASR / Kokoro / XTTS 模型
 │  ├─ train_xtts.py    XTTS 语料微调脚本（实验性）
