@@ -9,6 +9,7 @@ import {
 import { buildInstructions, resolveLevelProfile } from "./prompt.ts";
 import { OpenAIRealtimeAdapter } from "./adapters/openai.ts";
 import { MockAdapter } from "./adapters/mock.ts";
+import { TextChatAdapter } from "./adapters/textchat.ts";
 import { runCoach, type CoachResult } from "./coach.ts";
 import { mockAssessment, runAssessment } from "./assess.ts";
 import type { AdapterEvent, VoiceAdapter } from "./adapters/types.ts";
@@ -526,6 +527,11 @@ export function handleVoiceConnection(ws: WebSocket, sessionId: string, cfg: App
         send({ type: "notice", message: ev.message });
         return;
       }
+      case "cost": {
+        addCost(ev.usd);
+        sendUsage();
+        return;
+      }
       case "error": {
         send({ type: "error", message: ev.message, code: ev.code });
         return;
@@ -577,6 +583,13 @@ export function handleVoiceConnection(ws: WebSocket, sessionId: string, cfg: App
         message: cfg.openaiApiKey
           ? "未配置实时语音 Key：语音为模拟模式（仅文字对话）；文字教练、评估、文档抽取已启用。"
           : "未配置 OPENAI_API_KEY：当前为模拟模式（仅文字可用，无真实语音与纠错）。",
+      });
+    } else if (provider === "text") {
+      adapter = new TextChatAdapter({
+        ...opts,
+        apiKey: cfg.openaiApiKey,
+        baseUrl: cfg.openaiBaseUrl,
+        chatModel: cfg.coachModel,
       });
     } else {
       adapter = new OpenAIRealtimeAdapter({ ...opts, apiKey: cfg.realtimeApiKey, realtimeUrl: cfg.realtimeUrl });

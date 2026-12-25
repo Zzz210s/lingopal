@@ -31,7 +31,7 @@ npm start
 |---|---|---|
 | `OPENAI_API_KEY` | 无 | **必填**；用于文字层（教练/评估/文档抽取/定级）。留空则自动进入模拟模式（仅文字，无语音/纠错/评估） |
 | `REALTIME_API_KEY` | 沿用 `OPENAI_API_KEY` | 仅实时语音使用的 Key；使用 OpenCode Go 等纯文字网关时需单独填写才能启用真实语音 |
-| `VOICE_PROVIDER` | `auto` | `auto` 有 key 用 `openai`，否则 `mock`；可强制 `mock` 或 `openai` |
+| `VOICE_PROVIDER` | `auto` | `auto`：有实时 Key 用 `openai`；只有文字 Key 用 `text`（文字模型语音模式）；都没有用 `mock`。可强制 `mock` / `text` / `openai` |
 | `REALTIME_MODEL` | `gpt-realtime-2.1-mini` | 实时语音模型；可换 `gpt-realtime-2.1`（更贵、更聪明） |
 | `TRANSCRIBE_MODEL` | `gpt-transcribe` | 用户语音转写模型（`gpt-live-transcribe` 更快但无 VAD；`gpt-realtime-whisper` 支持 delay） |
 | `TRANSCRIBE_LANGUAGES` | `en,es,zh` | 转写提示语言列表；留空则只用模型自动识别 |
@@ -63,8 +63,9 @@ EXTRACT_MODEL=gpt-5.6-luna
 
 - Go 网关要求每个请求带 `x-opencode-session` 与自定义 User-Agent，程序检测到 `opencode.ai/inference/go` 会自动附带。
 - 模型需选 Go 列表里声明支持 `responses` 的模型（如 `gpt-5.6-luna` / `gpt-6-luna` / `grok-4.7`）；`deepseek-*`、`glm-*` 等仅支持 `chat/completions`，不能用于教练/评估。
-- 没有实时语音 Key 时：浏览器开麦按钮不可用，输入框打字即可完成对话，教练纠错、水平评估、定级、文档知识点抽取均为真实模型结果。
-- 想要语音：在 `platform.openai.com` 申请 Key 填入 `REALTIME_API_KEY`（约 $0.009/分钟，最省）；或给 OpenCode Zen 充值余额后用 `gpt-live-1`（约 $0.05/分钟音频输入，需另接 GPT-Live 协议适配器，尚未实现）。
+- 没有实时语音 Key 时自动进入 **文字模型语音模式（`text`）**：AI 对话由文字模型（`COACH_MODEL`）流式生成，浏览器用 `speechSynthesis` 把回复朗读出来；点麦克风按钮后浏览器用 Web Speech API 识别你的口语并自动发给 AI（也可直接打字）。语音识别/朗读语言跟随当前语言变体（如 `es-ES` / `en-US`），对话、教练纠错、水平评估、定级、文档知识点抽取均为真实模型结果。
+- 文字语音模式推荐 Chrome / Edge，需通过 `http://127.0.0.1:8787` 访问（安全上下文）。若系统没有对应语言的语音包，朗读可能缺失或使用默认音色。
+- 想要更低延迟的全双工语音：在 `platform.openai.com` 申请 Key 填入 `REALTIME_API_KEY`（约 $0.009/分钟，最省）；或给 OpenCode Zen 充值余额后用 `gpt-live-1`（约 $0.05/分钟音频输入，需另接 GPT-Live 协议适配器，尚未实现）。
 
 ---
 
@@ -246,6 +247,8 @@ npm run eval-levels    # 真实 API 的评估质量自检（需 Key，约几分�
 | 现象 | 处理 |
 |---|---|
 | 顶部提示"模拟模式" | `.env` 未填 `OPENAI_API_KEY` 或填错；填好后重启服务 |
+| 文字语音模式下麦克风按钮灰色 | 浏览器不支持 Web Speech 识别（用 Chrome/Edge）；或未通过 `127.0.0.1` 访问 |
+| AI 回复没有朗读 | 先点页面任意位置；确认系统有对应语言语音包（Windows 设置 → 时间和语言 → 语音）；可在对话中直接打字 |
 | 麦克风无反应 / 页面提示无法访问麦克风 | 浏览器地址需为 `http://127.0.0.1:8787`（不要用 `file://` 或局域网 IP）；检查 Windows 麦克风权限；用 Chrome/Edge 打开 |
 | 页面显示"未收到语音，请检查麦克风" | 检查系统默认输入设备；浏览器控制台是否有 AudioWorklet 报错（需 Chrome 66+） |
 | 服务启动报 `EADDRINUSE` | 端口被占用：`netstat -ano | findstr 8787` 找 PID 后 `taskkill /F /PID <pid>`，或改 `.env` 的 `PORT` |

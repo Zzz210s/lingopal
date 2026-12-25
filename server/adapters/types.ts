@@ -19,6 +19,7 @@ export type AdapterEvent =
       transcript: string;
     }
   | { type: "notice"; message: string }
+  | { type: "cost"; usd: number }
   | { type: "transcription_disabled" }
   | { type: "error"; message: string; code?: string }
   | { type: "closed"; code: number; reason: string };

@@ -20,6 +20,13 @@ const state = {
   costUsd: 0,
   audio: null,
   audioReady: false,
+  textVoice: false,
+  recog: null,
+  recogActive: false,
+  recogInterim: "",
+  recogError: null,
+  ttsVoices: [],
+  speakSeq: 0,
   micReady: false,
   audioError: null,
   micMuted: false,
@@ -201,6 +208,151 @@ function teardownAudio() {
   refreshMic();
 }
 
+/* ============================ 文本模型语音模式（浏览器朗读 + 语音识别） ============================ */
+function ttsLang() {
+  const lang = state.settings?.targetLang || "es";
+  return state.settings?.variant || (lang === "es" ? "es-ES" : "en-US");
+}
+function loadTtsVoices() {
+  if (!("speechSynthesis" in window)) return;
+  try { state.ttsVoices = window.speechSynthesis.getVoices() || []; } catch { state.ttsVoices = []; }
+}
+function pickTtsVoice() {
+  const lang = ttsLang().toLowerCase();
+  const vs = state.ttsVoices.length ? state.ttsVoices : (window.speechSynthesis?.getVoices?.() || []);
+  const exact = vs.find((v) => (v.lang || "").toLowerCase() === lang);
+  if (exact) return exact;
+  const base = lang.slice(0, 2);
+  const same = vs.filter((v) => (v.lang || "").toLowerCase().startsWith(base));
+  const natural = same.find((v) => /natural|online|neural/i.test(v.name || ""));
+  return natural || same[0] || null;
+}
+function stopTts() {
+  state.speakSeq += 1;
+  if ("speechSynthesis" in window) { try { window.speechSynthesis.cancel(); } catch { /* ignore */ } }
+  if (state.assistantPlaying) { state.assistantPlaying = false; refreshMic(); }
+}
+function speakText(text) {
+  const t = String(text || "").trim();
+  if (!t || !("speechSynthesis" in window)) return;
+  stopTts();
+  const seq = ++state.speakSeq;
+  const u = new SpeechSynthesisUtterance(t);
+  u.lang = ttsLang();
+  const v = pickTtsVoice();
+  if (v) u.voice = v;
+  u.rate = Math.min(1.5, Math.max(0.5, Number(state.settings?.voiceSpeed || 1) * 0.95));
+  u.onstart = () => { if (seq === state.speakSeq) { state.assistantPlaying = true; refreshMic(); } };
+  const finish = () => { if (seq === state.speakSeq) { state.assistantPlaying = false; refreshMic(); } };
+  u.onend = finish;
+  u.onerror = finish;
+  try { window.speechSynthesis.speak(u); } catch { finish(); }
+}
+function srSupported() {
+  return typeof window !== "undefined" && !!(window.SpeechRecognition || window.webkitSpeechRecognition);
+}
+function stopRecog() {
+  state.recogActive = false;
+  state.recogInterim = "";
+  state.userSpeaking = false;
+  const r = state.recog;
+  state.recog = null;
+  if (r) { try { r.onresult = r.onend = r.onerror = null; r.stop(); } catch { /* ignore */ } }
+  updateLiveCaption("");
+  refreshMic();
+}
+function startRecog() {
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!SR) { state.recogError = "此浏览器不支持语音识别（请用 Chrome / Edge，或直接打字）"; refreshMic(); return; }
+  stopRecog();
+  const r = new SR();
+  r.lang = ttsLang();
+  r.continuous = true;
+  r.interimResults = true;
+  r.maxAlternatives = 1;
+  state.recog = r;
+  state.recogActive = true;
+  state.recogError = null;
+  r.onresult = (ev) => {
+    let interim = "";
+    let finalText = "";
+    for (let i = ev.resultIndex; i < ev.results.length; i++) {
+      const res = ev.results[i];
+      const txt = res[0]?.transcript || "";
+      if (res.isFinal) finalText += txt; else interim += txt;
+    }
+    state.recogInterim = interim;
+    if (interim.trim()) {
+      state.userSpeaking = true;
+      updateLiveCaption("你说：" + interim.trim());
+      // 用户开口 → 立即打断 AI 朗读并通知后端取消当前生成
+      if (state.assistantPlaying) {
+        stopTts();
+        if (state.ws?.readyState === 1) state.ws.send(JSON.stringify({ type: "interrupt" }));
+        const d = state.drafts.find((x) => x.responseId && !x.done);
+        if (d) d.interrupted = true;
+      }
+      refreshMic();
+    }
+    if (finalText.trim()) {
+      state.userSpeaking = false;
+      state.recogInterim = "";
+      updateLiveCaption("");
+      sendSpokenText(finalText.trim());
+    }
+  };
+  r.onerror = (ev) => {
+    const err = ev?.error || "unknown";
+    if (err === "no-speech" || err === "aborted") return;
+    if (err === "not-allowed" || err === "service-not-allowed") {
+      state.recogError = "麦克风权限被拒绝：请在浏览器地址栏允许麦克风";
+      state.recogActive = false;
+    } else if (err === "network") {
+      state.recogError = "浏览器语音识别服务不可用（网络受限）：请改用输入框打字，AI 回复仍会朗读";
+      state.recogActive = false;
+    } else {
+      state.recogError = `语音识别出错（${err}），可改用输入框打字`;
+    }
+    refreshMic();
+  };
+  r.onend = () => {
+    if (state.recogActive && !state.ended && state.recog === r) {
+      try { r.start(); } catch { /* ignore */ }
+    } else {
+      refreshMic();
+    }
+  };
+  try { r.start(); } catch { /* ignore */ }
+  refreshMic();
+}
+function setupTextVoice() {
+  state.textVoice = true;
+  state.micReady = true;
+  state.audioError = null;
+  loadTtsVoices();
+  if ("speechSynthesis" in window) {
+    try { window.speechSynthesis.onvoiceschanged = () => loadTtsVoices(); } catch { /* ignore */ }
+  }
+  if (!srSupported()) state.recogError = "此浏览器不支持语音识别（请用 Chrome / Edge，或直接打字）";
+  refreshMic();
+}
+function teardownTextVoice() {
+  state.textVoice = false;
+  stopTts();
+  stopRecog();
+  state.micReady = false;
+  state.recogError = null;
+}
+function sendSpokenText(text) {
+  const t = String(text || "").trim();
+  if (!t) return;
+  if (state.ended || state.stopping) return;
+  if (!state.ws || state.ws.readyState !== 1) return;
+  const d = newDraft({ typed: true, userItemId: `speech-${Date.now()}`, userText: t, done: false });
+  appendUserBubble(d, t);
+  state.ws.send(JSON.stringify({ type: "user_text", text: t.slice(0, 500) }));
+}
+
 function onMicBuffer(ab) {
   const i16 = new Int16Array(ab);
   let sum = 0;
@@ -325,7 +477,17 @@ function refreshMic() {
   const hint = $("micHint");
   btn.classList.toggle("muted", !!state.micMuted);
   btn.classList.toggle("speaking", !!state.assistantPlaying);
-  btn.classList.toggle("listening", !!state.userSpeaking);
+  btn.classList.toggle("listening", !!state.userSpeaking || (state.textVoice && state.recogActive));
+  if (state.textVoice) {
+    btn.disabled = !srSupported();
+    if (!srSupported()) { hint.textContent = state.recogError || "此浏览器不支持语音识别 · 请用输入框打字（AI 回复会朗读）"; return; }
+    if (state.recogError) { hint.textContent = state.recogError; return; }
+    if (!state.recogActive) { hint.textContent = "点一下开启语音识别（AI 回复会自动朗读）"; return; }
+    if (state.userSpeaking) hint.textContent = "正在听你说…";
+    else if (state.assistantPlaying) hint.textContent = "AI 在说 · 直接开口可打断";
+    else hint.textContent = "正在听你说…（点一下关闭）";
+    return;
+  }
   btn.disabled = !state.micReady || state.mock;
   if (state.mock) { hint.textContent = "模拟模式 · 请用输入框打字"; return; }
   if (!state.micReady) { hint.textContent = state.audioError ? "麦克风不可用（可打字）" : "正在准备麦克风…"; return; }
@@ -739,6 +901,7 @@ function handleServerMessage(msg) {
     }
     case "session_ended": {
       state.stopping = false;
+      if (state.textVoice) { stopTts(); stopRecog(); }
       if (msg.doc_coverage) state.docCoverage = msg.doc_coverage;
       if (!state.ended) finalizeEnd(state.pendingEndReason || msg.reason || "user");
       return;
@@ -788,6 +951,7 @@ function handleServerMessage(msg) {
       updateLiveCaption("");
       ensureAssistantBubble(d, "");
       state.liveDraftResponse = d;
+      if (state.textVoice) stopTts();
       refreshMic();
       return;
     }
@@ -808,6 +972,7 @@ function handleServerMessage(msg) {
     case "assistant_transcript_done": {
       const d = findDraftByResponse(msg.responseId);
       if (d && msg.text) { d.assistantText = msg.text; ensureAssistantBubble(d, msg.text); }
+      if (state.textVoice && msg.text && !(d && d.interrupted)) speakText(msg.text);
       return;
     }
     case "response_done": {
@@ -824,6 +989,7 @@ function handleServerMessage(msg) {
           d.assistantEl = null;
         }
       }
+      if (state.textVoice && msg.status !== "completed") stopTts();
       return;
     }
     case "turn_saved": return onTurnSaved(msg);
@@ -904,7 +1070,7 @@ function onReady(msg) {
   const sysShort = systemShort(msg.evalSystem);
   const title = `${langName(msg.targetLang)} · ${scenarioLabel(msg.scenario)} · ${profileLabel(msg.level)}${sysShort ? "（" + sysShort + "）" : ""} · ${modeLabel(msg.mode)}`;
   $("sessTitle").textContent = `${flagOf(msg.targetLang)}  ${title}`;
-  $("sessSub").textContent = `${variantLabel(msg.targetLang, msg.variant)} · 音色 ${msg.voice} · 模型 ${msg.model}`;
+  $("sessSub").textContent = `${variantLabel(msg.targetLang, msg.variant)} · ${msg.voice === "browser" ? "浏览器朗读" : "音色 " + msg.voice} · 模型 ${msg.model}`;
   state.focus = msg.focus || [];
   state.docCoverage = msg.docCoverage || null;
   renderFocusBar();
@@ -914,6 +1080,9 @@ function onReady(msg) {
   tickTimer();
   refreshMic();
   transcriptEl.querySelector(".empty")?.remove();
+  if (state.textVoice) {
+    showBanner("AI 语音模式：对话由文字模型生成，AI 回复会自动朗读；点麦克风按钮开启浏览器语音识别（也可直接打字）。", "", true);
+  }
   if (msg.mock) {
     if (state.meta?.hasKey) {
       showBanner("语音为模拟模式：未配置实时语音 Key（OPENAI_API_KEY / REALTIME_API_KEY），当前仅文字对话；文字教练、评估与文档抽取已启用。", "", true);
@@ -953,6 +1122,8 @@ function onUpstreamClosed(msg) {
 
 /* ============================ 会话生命周期 ============================ */
 function resetSessionUI() {
+  stopTts();
+  stopRecog();
   transcriptEl.innerHTML = '<p class="empty">正在连接口语陪练…</p>';
   coachListEl.innerHTML = '<p class="empty">对话开始后，这里会出现逐轮纠错、中文翻译和生词。</p>';
   updateLiveCaption("");
@@ -1011,8 +1182,8 @@ async function startSession() {
     resetSessionUI();
     showView("session");
 
-    // 先准备好本地播放/采集，再连 WS：避免开场白的音频帧在前端还没就绪时被丢掉。
-    if (!data.mock) {
+    // 先准备好本地音频（实时语音模式）或浏览器语音（文字模型语音模式），再连 WS。
+    if (data.provider === "openai") {
       state.audioError = null;
       try {
         await setupAudio();
@@ -1022,6 +1193,8 @@ async function startSession() {
         refreshMic();
         showBanner(`麦克风不可用：${state.audioError}。仍可在下方用输入框打字练习。`, "error", true);
       }
+    } else if (data.provider === "text") {
+      setupTextVoice();
     } else {
       refreshMic();
     }
@@ -1084,6 +1257,7 @@ function closeWs() {
 function stopByUser() {
   if (state.ended || state.stopping) return;
   state.stopping = true;
+  if (state.textVoice) { stopTts(); stopRecog(); }
   state.pendingEndReason = "user";
   showBanner("正在生成水平评估并保存记录…", "", true);
   if (state.ws?.readyState === 1) {
@@ -1102,6 +1276,7 @@ function finalizeEnd(reason) {
   state.timerId = null;
   setTimeout(() => closeWs(), 200);
   teardownAudio();
+  teardownTextVoice();
   updateLiveCaption("");
   showEndPanel(reason);
   refreshTodayUsageLater();
@@ -1308,7 +1483,8 @@ function sendTypedText(text) {
   const aid = playedMs > 0
     ? state.currentAudioItemId || state.drafts.find((x) => x.assistantItemId)?.assistantItemId
     : undefined;
-  sendInterrupt(aid, playedMs);
+  if (state.textVoice) { stopTts(); if (state.ws?.readyState === 1) state.ws.send(JSON.stringify({ type: "interrupt" })); }
+  else sendInterrupt(aid, playedMs);
   const d = newDraft({ typed: true, userItemId: `typed-${Date.now()}`, userText: t, done: false });
   appendUserBubble(d, t);
   state.ws.send(JSON.stringify({ type: "user_text", text: t.slice(0, 500) }));
@@ -1451,6 +1627,11 @@ function bindSessionControls() {
     else backToSetup();
   });
   $("btnMic").addEventListener("click", () => {
+    if (state.textVoice) {
+      if (!srSupported()) { showToast(state.recogError || "此浏览器不支持语音识别，请用输入框打字"); return; }
+      if (state.recogActive) stopRecog(); else startRecog();
+      return;
+    }
     if (!state.micReady || state.mock) return;
     state.micMuted = !state.micMuted;
     if (state.micMuted) { state.bargeChunks = 0; }

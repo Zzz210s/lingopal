@@ -92,12 +92,16 @@ test("config: provider resolution follows key & preference", () => {
     assert.equal(resolveProvider(loadConfig()), "openai");
     process.env.VOICE_PROVIDER = "mock";
     assert.equal(resolveProvider(loadConfig()), "mock");
-    // OpenCode Go gateway is text-only: its key must not be used as a realtime key.
+    // OpenCode Go gateway is text-only: its key must not be used as a realtime key,
+    // and without a realtime key the provider falls back to the text-chat voice pipeline.
     process.env.VOICE_PROVIDER = "auto";
     process.env.OPENAI_BASE_URL = "https://opencode.ai/inference/go/openai/v1";
     const goCfg = loadConfig();
     assert.equal(goCfg.realtimeApiKey, "");
-    assert.equal(resolveProvider(goCfg), "mock");
+    assert.equal(resolveProvider(goCfg), "text");
+    process.env.VOICE_PROVIDER = "text";
+    assert.equal(resolveProvider(loadConfig()), "text");
+    process.env.VOICE_PROVIDER = "auto";
     process.env.REALTIME_API_KEY = "sk-realtime";
     assert.equal(resolveProvider(loadConfig()), "openai");
   } finally {

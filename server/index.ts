@@ -132,7 +132,7 @@ function meta() {
     realtimeKey: Boolean(cfg.realtimeApiKey),
     textEnabled: Boolean(cfg.openaiApiKey),
     textBaseUrl: cfg.openaiBaseUrl,
-    model: provider === "openai" ? cfg.realtimeModel : "mock",
+    model: provider === "openai" ? cfg.realtimeModel : provider === "text" ? cfg.coachModel : "mock",
     transcribeModel: cfg.transcribeModel,
     coachModel: cfg.coachModel,
     assessModel: cfg.assessModel,
@@ -204,8 +204,9 @@ const server = http.createServer(async (req, res) => {
           scenario: s.scenario,
           mode: s.mode,
           provider,
-          model: provider === "openai" ? cfg.realtimeModel : "mock",
-          voice: provider === "openai" ? s.voice : "offline",
+          model:
+            provider === "openai" ? cfg.realtimeModel : provider === "text" ? cfg.coachModel : "mock",
+          voice: provider === "openai" ? s.voice : provider === "text" ? "browser" : "offline",
           speed: s.speed,
         });
         return sendJson(res, 201, { session: row, provider, mock: provider === "mock" });
@@ -392,7 +393,9 @@ server.listen(port, cfg.host, () => {
   console.log(
     provider === "openai"
       ? `  → 引擎: OpenAI Realtime (${cfg.realtimeModel}) · 音色 ${cfg.voice} · 教练 ${cfg.coachModel} · 评估 ${cfg.assessModel}`
-      : "  → 引擎: 模拟模式（未检测到 OPENAI_API_KEY；在 .env 填入后重启即可启用真实语音）",
+      : provider === "text"
+        ? `  → 引擎: 文字模型语音模式 (${cfg.coachModel}) · AI 对话由模型生成，浏览器负责朗读与语音识别 · 评估 ${cfg.assessModel}`
+        : "  → 引擎: 模拟模式（未检测到 OPENAI_API_KEY；在 .env 填入后重启即可启用真实语音）",
   );
   console.log("  按 Ctrl+C 退出\n");
 });

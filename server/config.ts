@@ -27,7 +27,7 @@ function loadDotEnv(): void {
 
 loadDotEnv();
 
-export type VoiceProviderName = "openai" | "mock";
+export type VoiceProviderName = "openai" | "text" | "mock";
 
 export interface AppConfig {
   port: number;
@@ -85,9 +85,12 @@ export function loadConfig(): AppConfig {
 }
 
 export function resolveProvider(cfg: AppConfig): VoiceProviderName {
-  if (cfg.providerPreference === "mock") return "mock";
-  if (cfg.providerPreference === "openai") return cfg.realtimeApiKey ? "openai" : "mock";
-  return cfg.realtimeApiKey ? "openai" : "mock";
+  const pref = cfg.providerPreference;
+  if (pref === "mock") return "mock";
+  if (pref === "openai") return cfg.realtimeApiKey ? "openai" : cfg.openaiApiKey ? "text" : "mock";
+  if (pref === "text") return cfg.openaiApiKey ? "text" : "mock";
+  if (cfg.realtimeApiKey) return "openai";
+  return cfg.openaiApiKey ? "text" : "mock";
 }
 
 /** True when the text-layer base URL is the OpenCode Go gateway (needs its session header). */
@@ -101,7 +104,10 @@ let textSessionId = `lingopal-${process.pid}-${Math.random().toString(36).slice(
  * Headers for text-layer requests (coach / assess / extract / placement).
  * OpenCode Go asks clients to identify themselves and send a stable x-opencode-session.
  */
-export function textHeaders(cfg: AppConfig, contentType = "application/json"): Record<string, string> {
+export function textHeaders(
+  cfg: Pick<AppConfig, "openaiApiKey" | "openaiBaseUrl">,
+  contentType = "application/json",
+): Record<string, string> {
   const headers: Record<string, string> = {
     Authorization: `Bearer ${cfg.openaiApiKey}`,
     "Content-Type": contentType,
