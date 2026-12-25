@@ -13,7 +13,7 @@ import {
 import type { AssessmentPayload, PlacementPayload } from "./db.ts";
 import * as db from "./db.ts";
 import { extractOutputText } from "./coach.ts";
-import { coachPrice, type AppConfig } from "./config.ts";
+import { coachPrice, textHeaders, type AppConfig } from "./config.ts";
 
 function roundToStep(n: number, step: number): number {
   return Math.round(n / step) * step;
@@ -158,7 +158,7 @@ async function callStructured(
     };
     const res = await fetch(`${cfg.openaiBaseUrl}/responses`, {
       method: "POST",
-      headers: { Authorization: `Bearer ${cfg.openaiApiKey}`, "Content-Type": "application/json" },
+      headers: textHeaders(cfg),
       body: JSON.stringify(body),
       signal: AbortSignal.timeout(timeoutMs),
     });

@@ -33,6 +33,7 @@ export interface AppConfig {
   port: number;
   host: string;
   openaiApiKey: string;
+  realtimeApiKey: string;
   openaiBaseUrl: string;
   realtimeUrl: string;
   realtimeModel: string;
@@ -57,11 +58,16 @@ export const DOC_LIMITS = {
 
 export function loadConfig(): AppConfig {
   const key = (process.env.OPENAI_API_KEY || "").trim();
+  const baseUrl = (process.env.OPENAI_BASE_URL || "https://api.openai.com/v1").replace(/\/$/, "");
+  // OpenCode Go is a text-only gateway: its key cannot open an OpenAI Realtime session,
+  // so only an explicit REALTIME_API_KEY enables real voice there.
+  const realtimeKey = (process.env.REALTIME_API_KEY || (isOpenCodeGo(baseUrl) ? "" : key)).trim();
   return {
     port: Number(process.env.PORT || 8787),
     host: "127.0.0.1",
     openaiApiKey: key,
-    openaiBaseUrl: (process.env.OPENAI_BASE_URL || "https://api.openai.com/v1").replace(/\/$/, ""),
+    realtimeApiKey: realtimeKey,
+    openaiBaseUrl: baseUrl,
     realtimeUrl: (process.env.OPENAI_REALTIME_URL || "wss://api.openai.com/v1/realtime").replace(/\/$/, ""),
     realtimeModel: process.env.REALTIME_MODEL || "gpt-realtime-2.1-mini",
     transcribeModel: process.env.TRANSCRIBE_MODEL || "gpt-transcribe",
@@ -80,8 +86,29 @@ export function loadConfig(): AppConfig {
 
 export function resolveProvider(cfg: AppConfig): VoiceProviderName {
   if (cfg.providerPreference === "mock") return "mock";
-  if (cfg.providerPreference === "openai") return cfg.openaiApiKey ? "openai" : "mock";
-  return cfg.openaiApiKey ? "openai" : "mock";
+  if (cfg.providerPreference === "openai") return cfg.realtimeApiKey ? "openai" : "mock";
+  return cfg.realtimeApiKey ? "openai" : "mock";
+}
+
+/** True when the text-layer base URL is the OpenCode Go gateway (needs its session header). */
+export function isOpenCodeGo(baseUrl: string): boolean {
+  return /opencode\.ai\/inference\/go/i.test(baseUrl);
+}
+
+let textSessionId = `lingopal-${process.pid}-${Math.random().toString(36).slice(2, 10)}`;
+
+/**
+ * Headers for text-layer requests (coach / assess / extract / placement).
+ * OpenCode Go asks clients to identify themselves and send a stable x-opencode-session.
+ */
+export function textHeaders(cfg: AppConfig, contentType = "application/json"): Record<string, string> {
+  const headers: Record<string, string> = {
+    Authorization: `Bearer ${cfg.openaiApiKey}`,
+    "Content-Type": contentType,
+    "User-Agent": "LingoPal/0.4 (local language tutor)",
+  };
+  if (isOpenCodeGo(cfg.openaiBaseUrl)) headers["x-opencode-session"] = textSessionId;
+  return headers;
 }
 
 /** Per-1M-token prices (USD) on the OpenAI standard tier. Update if prices change. */

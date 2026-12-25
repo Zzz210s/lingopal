@@ -246,7 +246,7 @@ export function handleVoiceConnection(ws: WebSocket, sessionId: string, cfg: App
         meaningZh: k.meaning_zh,
         example: k.example,
       }));
-      if (session.provider === "mock") {
+      if (!cfg.openaiApiKey) {
         db.addCoach(sessionId, turnId, userText, MOCK_COACH.report);
         setTimeout(() => {
           if (!closed) send({ type: "coach", turnId: turnId!, data: MOCK_COACH.report });
@@ -298,7 +298,7 @@ export function handleVoiceConnection(ws: WebSocket, sessionId: string, cfg: App
     if (!detail) return { data: null, skipped: "会话不存在" };
     const userTurns = detail.turns.filter((t) => t.role === "user" && t.text && t.text !== "（未能识别）").length;
     if (!userTurns) return { data: null, skipped: "本会话没有可评估的学习者发言" };
-    if (session.provider === "mock") {
+    if (!cfg.openaiApiKey) {
       const payload = mockAssessment(profile, levelSignals, userTurns);
       db.addAssessment(sessionId, profile.system, profile.code, payload);
       return { data: payload };
@@ -572,9 +572,14 @@ export function handleVoiceConnection(ws: WebSocket, sessionId: string, cfg: App
     };
     if (provider === "mock") {
       adapter = new MockAdapter(opts);
-      send({ type: "notice", message: "未配置 OPENAI_API_KEY：当前为模拟模式（仅文字可用，无真实语音与纠错）。" });
+      send({
+        type: "notice",
+        message: cfg.openaiApiKey
+          ? "未配置实时语音 Key：语音为模拟模式（仅文字对话）；文字教练、评估、文档抽取已启用。"
+          : "未配置 OPENAI_API_KEY：当前为模拟模式（仅文字可用，无真实语音与纠错）。",
+      });
     } else {
-      adapter = new OpenAIRealtimeAdapter({ ...opts, apiKey: cfg.openaiApiKey, realtimeUrl: cfg.realtimeUrl });
+      adapter = new OpenAIRealtimeAdapter({ ...opts, apiKey: cfg.realtimeApiKey, realtimeUrl: cfg.realtimeUrl });
     }
     adapter.connect();
   }
@@ -643,7 +648,7 @@ export function handleVoiceConnection(ws: WebSocket, sessionId: string, cfg: App
       }
       db.endSession(sessionId, "ended");
       // Best-effort: still produce and store the assessment even though nobody is listening.
-      if (session.provider !== "mock") {
+      if (cfg.openaiApiKey) {
         assessAndSave().catch(() => { /* ignore */ });
       }
     }

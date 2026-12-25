@@ -915,7 +915,11 @@ function onReady(msg) {
   refreshMic();
   transcriptEl.querySelector(".empty")?.remove();
   if (msg.mock) {
-    showBanner("模拟模式：未配置 OPENAI_API_KEY，当前仅文字对话演示（无语音、无纠错）。在项目根 .env 填入 Key 并重启即可启用完整功能。", "", true);
+    if (state.meta?.hasKey) {
+      showBanner("语音为模拟模式：未配置实时语音 Key（OPENAI_API_KEY / REALTIME_API_KEY），当前仅文字对话；文字教练、评估与文档抽取已启用。", "", true);
+    } else {
+      showBanner("模拟模式：未配置 OPENAI_API_KEY，当前仅文字对话演示（无语音、无纠错）。在项目根 .env 填入 Key 并重启即可启用完整功能。", "", true);
+    }
   }
 }
 function tickTimer() {
@@ -1507,7 +1511,11 @@ async function init() {
   updateUsagePill(state.meta.today.minutes, state.meta.today.costUsd, false);
   if ((state.meta.docs || []).some((d) => d.status === "pending" || d.status === "extracting")) startDocsPolling();
   if (state.meta.provider === "mock") {
-    showBanner("未检测到 OPENAI_API_KEY：当前为「模拟模式」，可体验文字对话流程；在项目根目录 .env 填入 OPENAI_API_KEY 并重启后，即可启用真实语音与逐轮纠错。", "", true);
+    if (state.meta.hasKey) {
+      showBanner("未检测到实时语音 Key：语音为模拟模式（仅文字对话）；文字教练、评估、文档抽取已启用。在 .env 填入 OPENAI_API_KEY（或 REALTIME_API_KEY）并重启即可启用真实语音。", "", true);
+    } else {
+      showBanner("未检测到 OPENAI_API_KEY：当前为「模拟模式」，可体验文字对话流程；在项目根目录 .env 填入 OPENAI_API_KEY 并重启后，即可启用真实语音与逐轮纠错。", "", true);
+    }
   }
 }
 

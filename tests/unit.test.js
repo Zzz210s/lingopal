@@ -9,6 +9,8 @@ import {
   resolveProvider,
   realtimePrice,
   coachPrice,
+  textHeaders,
+  isOpenCodeGo,
   TRANSCRIBE_USD_PER_MIN,
 } from "../server/config.ts";
 import { parseCoachReport } from "../server/coach.ts";
@@ -79,7 +81,10 @@ test("config: transcription cost per minute", () => {
 
 test("config: provider resolution follows key & preference", () => {
   const saved = { ...process.env };
+  const keys = ["VOICE_PROVIDER", "OPENAI_API_KEY", "OPENAI_BASE_URL", "REALTIME_API_KEY"];
   try {
+    delete process.env.OPENAI_BASE_URL;
+    delete process.env.REALTIME_API_KEY;
     process.env.VOICE_PROVIDER = "auto";
     process.env.OPENAI_API_KEY = "";
     assert.equal(resolveProvider(loadConfig()), "mock");
@@ -87,8 +92,37 @@ test("config: provider resolution follows key & preference", () => {
     assert.equal(resolveProvider(loadConfig()), "openai");
     process.env.VOICE_PROVIDER = "mock";
     assert.equal(resolveProvider(loadConfig()), "mock");
+    // OpenCode Go gateway is text-only: its key must not be used as a realtime key.
+    process.env.VOICE_PROVIDER = "auto";
+    process.env.OPENAI_BASE_URL = "https://opencode.ai/inference/go/openai/v1";
+    const goCfg = loadConfig();
+    assert.equal(goCfg.realtimeApiKey, "");
+    assert.equal(resolveProvider(goCfg), "mock");
+    process.env.REALTIME_API_KEY = "sk-realtime";
+    assert.equal(resolveProvider(loadConfig()), "openai");
   } finally {
-    for (const k of ["VOICE_PROVIDER", "OPENAI_API_KEY"]) {
+    for (const k of keys) {
+      if (saved[k] === undefined) delete process.env[k];
+      else process.env[k] = saved[k];
+    }
+  }
+});
+
+test("config: OpenCode Go text headers carry session id and user agent", () => {
+  const saved = { ...process.env };
+  try {
+    process.env.OPENAI_API_KEY = "oc_sk_test";
+    process.env.OPENAI_BASE_URL = "https://opencode.ai/inference/go/openai/v1";
+    const cfg = loadConfig();
+    assert.equal(isOpenCodeGo(cfg.openaiBaseUrl), true);
+    const h = textHeaders(cfg);
+    assert.match(h["x-opencode-session"], /^lingopal-/);
+    assert.match(h["User-Agent"], /LingoPal/);
+    process.env.OPENAI_BASE_URL = "https://api.openai.com/v1";
+    const h2 = textHeaders(loadConfig());
+    assert.equal(h2["x-opencode-session"], undefined);
+  } finally {
+    for (const k of ["OPENAI_API_KEY", "OPENAI_BASE_URL"]) {
       if (saved[k] === undefined) delete process.env[k];
       else process.env[k] = saved[k];
     }

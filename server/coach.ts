@@ -8,7 +8,7 @@ import {
   evalSystemForLevel,
 } from "./prompt.ts";
 import type { CoachReport } from "./db.ts";
-import { coachPrice, type AppConfig } from "./config.ts";
+import { coachPrice, textHeaders, type AppConfig } from "./config.ts";
 
 export interface CoachInput {
   targetLang: "en" | "es";
@@ -141,10 +141,7 @@ async function callCoachOnce(input: CoachInput, cfg: AppConfig): Promise<CoachRe
   };
   const res = await fetch(`${cfg.openaiBaseUrl}/responses`, {
     method: "POST",
-    headers: {
-      Authorization: `Bearer ${cfg.openaiApiKey}`,
-      "Content-Type": "application/json",
-    },
+    headers: textHeaders(cfg),
     body: JSON.stringify(body),
     signal: AbortSignal.timeout(25000),
   });

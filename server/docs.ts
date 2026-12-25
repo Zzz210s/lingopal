@@ -1,5 +1,5 @@
 import { unzipSync } from "fflate";
-import { DOC_LIMITS, coachPrice, type AppConfig } from "./config.ts";
+import { DOC_LIMITS, coachPrice, textHeaders, type AppConfig } from "./config.ts";
 import * as db from "./db.ts";
 import { EXTRACT_INSTRUCTIONS, EXTRACT_SCHEMA } from "./prompt.ts";
 import { extractOutputText } from "./coach.ts";
@@ -189,7 +189,7 @@ async function callExtract(
     };
     const res = await fetch(`${cfg.openaiBaseUrl}/responses`, {
       method: "POST",
-      headers: { Authorization: `Bearer ${cfg.openaiApiKey}`, "Content-Type": "application/json" },
+      headers: textHeaders(cfg),
       body: JSON.stringify(body),
       signal: AbortSignal.timeout(60000),
     });

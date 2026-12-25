@@ -29,7 +29,8 @@ npm start
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
-| `OPENAI_API_KEY` | 无 | **必填**；留空则自动进入模拟模式（仅文字，无语音/纠错/评估） |
+| `OPENAI_API_KEY` | 无 | **必填**；用于文字层（教练/评估/文档抽取/定级）。留空则自动进入模拟模式（仅文字，无语音/纠错/评估） |
+| `REALTIME_API_KEY` | 沿用 `OPENAI_API_KEY` | 仅实时语音使用的 Key；使用 OpenCode Go 等纯文字网关时需单独填写才能启用真实语音 |
 | `VOICE_PROVIDER` | `auto` | `auto` 有 key 用 `openai`，否则 `mock`；可强制 `mock` 或 `openai` |
 | `REALTIME_MODEL` | `gpt-realtime-2.1-mini` | 实时语音模型；可换 `gpt-realtime-2.1`（更贵、更聪明） |
 | `TRANSCRIBE_MODEL` | `gpt-transcribe` | 用户语音转写模型（`gpt-live-transcribe` 更快但无 VAD；`gpt-realtime-whisper` 支持 delay） |
@@ -45,6 +46,25 @@ npm start
 | `LINGOPAL_DB` | `<项目>/data/app.db` | SQLite 数据库文件（测试用） |
 
 > **费用提醒**：实时语音按 token 计费（`gpt-realtime-2.1-mini` 约 $0.009/分钟音频往返，`gpt-realtime-2.1` 约 $0.03/分钟），另有转写约 $0.0045/分钟与教练/评估的小额费用。顶栏"今日"实时显示估算花费；在设置页可设**每日时长/预算**，到达后只提醒不强制中断。
+
+### 使用 OpenCode Go（或其它 OpenAI 兼容文字网关）
+
+OpenCode Go 订阅 Key（`oc_sk_...`）只能用于**文字层**（OpenAI 兼容 `/responses` 接口），不能开 OpenAI Realtime 语音。配置如下：
+
+```ini
+OPENAI_API_KEY=oc_sk_...
+OPENAI_BASE_URL=https://opencode.ai/inference/go/openai/v1
+COACH_MODEL=gpt-5.6-luna
+ASSESS_MODEL=gpt-5.6-luna
+EXTRACT_MODEL=gpt-5.6-luna
+# 语音需另外提供 OpenAI 官方 Key（不填则语音为模拟模式，仅文字对话 + 真实教练/评估/抽取）
+# REALTIME_API_KEY=sk-...
+```
+
+- Go 网关要求每个请求带 `x-opencode-session` 与自定义 User-Agent，程序检测到 `opencode.ai/inference/go` 会自动附带。
+- 模型需选 Go 列表里声明支持 `responses` 的模型（如 `gpt-5.6-luna` / `gpt-6-luna` / `grok-4.7`）；`deepseek-*`、`glm-*` 等仅支持 `chat/completions`，不能用于教练/评估。
+- 没有实时语音 Key 时：浏览器开麦按钮不可用，输入框打字即可完成对话，教练纠错、水平评估、定级、文档知识点抽取均为真实模型结果。
+- 想要语音：在 `platform.openai.com` 申请 Key 填入 `REALTIME_API_KEY`（约 $0.009/分钟，最省）；或给 OpenCode Zen 充值余额后用 `gpt-live-1`（约 $0.05/分钟音频输入，需另接 GPT-Live 协议适配器，尚未实现）。
 
 ---
 
@@ -199,7 +219,7 @@ npm test               # 单元 + 数据库 + 文档 + 端到端（mock 模式�
 npm run eval-levels    # 真实 API 的评估质量自检（需 Key，约几分钱；验证不同级别区分度）
 ```
 
-- `tests/unit.test.js`（10 个用例）：提示构建（含水平契约、西语变体、脚手架模式）、目录完整性、费用估算（含缓存音频 token）、provider 解析、教练价格、教练报告解析、设置校验等。
+- `tests/unit.test.js`（11 个用例）：提示构建（含水平契约、西语变体、脚手架模式）、目录完整性、费用估算（含缓存音频 token）、provider 解析、教练价格、教练报告解析、设置校验等。
 - `tests/db.test.js`（4 个用例）：设置校验与跨体系等级映射、文档/知识点/掌握度规则/覆盖度、会话/评估/定级/导出/清空、等级归一化。
 - `tests/docs.test.js`（6 个用例）：等级归一化、评价体系元数据（含 IELTS 各级别通过线）、指令含水平契约与知识点、教练载荷与解析、评估解析与模拟评估（三体系）、文档类型识别/docx 解析/切块/知识点抽取解析与合并。
 - `tests/e2e.test.js`（1 个用例）：起真实 HTTP 服务（mock 引擎）跑完设置 → 上传文档 → 建会话 → WS 对话（问候、两轮文字对话、教练、ping）→ 结束（评估 + session_ended + 连接关闭）→ 详情/列表/导出 → 定级 400 → 清空。
