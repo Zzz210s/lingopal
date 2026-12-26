@@ -108,6 +108,25 @@ EXTRACT_MODEL=gpt-5.6-luna
 - **模型位置**：`voice/models/Qwen3-ASR-0.6B`、`voice/models/kokoro`、`voice/models/xtts_v2`；克隆参考音频保存在 `data/voices/`。
 - **本机实测**（RTX 3060 Laptop 6GB）：Qwen3-ASR-0.6B 首句约 7 秒（含预热），之后 2.7 秒西语语音约 0.6 秒识别完成；Kokoro 西语一句约 1–3 秒合成；Edge TTS 约 3 秒。完整链路（识别 → gpt-5.6-luna 回复 → TTS 播放 → 教练 → 评估）已用真实 Go Key 跑通。
 
+### 芙宁娜（Furina）预置音色（v0.7.1）
+
+项目已内置《原神》角色芙宁娜（英语配音）的本地音色，用于英语与西班牙语陪练：
+
+- **数据来源**：HuggingFace 数据集 `simon3000/genshin-voice` 的 Furina 英语语音包（1183 条 wav + 转写 json，48kHz）。官方语音仅有中/英/日/韩，**没有官方西语语音包**（粉丝西语配音质量不一且不可再分发），因此西语采用 XTTS-v2 跨语种克隆同一芙宁娜参考音色（`language=es`）。语音数据仅限本机个人使用，请勿再分发；`voice/corpora/`、`voice/models/`、`data/voices/` 均已被 `.gitignore` 排除。
+- **预置档案**（已写入 `data/app.db` 并在「音色库」中显示）：
+  - `furina-en` 芙宁娜 · 英语（参考克隆）：6 秒参考片段（`data/voices/furina-en.wav`，来自语音 `e01cc5b4ebf91d21.wav`），XTTS 零样本克隆；
+  - `furina-es` 芙宁娜 · 西语（微调模型跨语种）：同一参考音频 + 微调后的模型（`data/voices/furina-trained-model/`）以 `language=es` 跨语种合成，长句经 ASR 回识逐字一致；
+  - `furina-trained` 芙宁娜 · 英语（语料微调）：用筛选出的 93 条语音（约 9.7 分钟，`voice/corpora/furina-en/wavs/` + `metadata.csv`）对 XTTS GPT 微调 2 epoch（batch 1、梯度累积 8、lr 5e-6），产物在 `data/voices/furina-trained-model/`（`model.pth` 已去除优化器状态，约 2.1GB）。
+- **启用方式**：设置 → 语音合成引擎选 `xtts` → 本地音色下拉选「芙宁娜 · …」（`.env` 无需改动）。当前默认配置已设为 `xtts` +「芙宁娜 · 西语（微调模型跨语种）」，可在「设置」或「音色库」对话框中切换/删除。
+- **实测**（RTX 3060 Laptop 6GB）：微调模型加载约 15 秒；英文 6.0 秒音频合成约 3.1 秒、西语 6.0 秒音频约 3.1 秒（Qwen3-ASR 首次加载约 5 秒）；生成音频经 Qwen3-ASR 回识：英文与西语句子均逐字还原（微调模型英文 6.0 秒 → `Hello, I am Furina, the star of the stage. How are you today?`；西语 6.0 秒 → `Hola, soy Furina, la estrella del escenario. ¿Cómo estás hoy?`）。训练在 6GB 显存上约 14 分钟（含保存 checkpoint）。
+- **复现/重新训练**：
+  ```powershell
+  # 语料已放在 voice/corpora/furina-en（metadata.csv 为 stem|text），直接启动训练：
+  voice\.venv\Scripts\python.exe voice\train_xtts.py --corpus D:\_APP\_program-LingoPal\voice\corpora\furina-en --out D:\_APP\_program-LingoPal\data\voices\furina-trained-model --epochs 2 --batch-size 1 --grad-accum 8
+  ```
+  也可在「音色库」里登记语料目录后点训练（后端会调用同一个脚本）。训练依赖：`coqui-tts`、`torchaudio`（+cu128）、`torchcodec`、`voice/ffmpeg/bin` 的 FFmpeg 8.1 DLL、`voice/msvcrt` 的 MSVC 14.51 运行库（`voice/native_dlls.py` 在启动时统一预加载）。
+- **语料筛选规则**：转写非空、无括号/省略号/歌词符号、5–32 词、3.5–11.5 秒、有效语音占比 >55%、首尾静音 <0.8 秒、字符速率 7–26 字符/秒、RMS>0.02；从 630 条候选里挑最接近 6.5 秒且响度较高的 90 条 + 3 条参考片段。
+
 ---
 
 ## 2. 怎么用

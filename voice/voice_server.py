@@ -40,26 +40,13 @@ LOG_DIR = Path(__file__).resolve().parent.parent / "data" / "logs"
 
 
 def _preload_msvcrt() -> None:
-    """Windows: preload a recent MSVC runtime (14.4x+) bundled in voice/msvcrt.
+    """Windows: pin a recent MSVC runtime + FFmpeg shared DLLs (see native_dlls.py)."""
+    try:
+        from native_dlls import preload_windows_dlls
 
-    Some Windows installs still ship msvcp140.dll 14.0.x (VS2017), which makes
-    torch / onnxruntime fail with WinError 1114. Preloading the newer DLLs by
-    absolute path pins them in the process so later loads resolve to them.
-    """
-    if os.name != "nt":
-        return
-    import ctypes
-
-    dll_dir = ROOT / "msvcrt"
-    if not dll_dir.is_dir():
-        return
-    for name in ("msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll", "concrt140.dll"):
-        p = dll_dir / name
-        if p.is_file():
-            try:
-                ctypes.WinDLL(str(p))
-            except OSError:
-                pass
+        preload_windows_dlls()
+    except Exception:
+        pass
 
 
 _preload_msvcrt()
@@ -88,6 +75,13 @@ PROFILE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 LANG_RE = re.compile(r"^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*$")
 VOICE_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 ALLOWED_ENGINES = ("kokoro", "edge", "xtts")
+# model_dir may live in the base XTTS drop, the jobs dir, or the server voice store
+_XTTS_MODEL_ROOTS = [
+    XTTS_DIR.resolve(),
+    (MODELS / "train_jobs").resolve(),
+    VOICES_STORE.resolve(),
+    DATA_DIR.resolve(),
+]
 _ALLOWED_ROOTS = [MODELS.resolve(), DATA_DIR.resolve()]
 
 
@@ -483,7 +477,7 @@ def _load_xtts(model_dir: str = ""):
 
             device = "cuda" if _cuda_available() else "cpu"
             if model_dir:
-                d = _resolve_under_roots(model_dir, [XTTS_DIR.resolve(), (MODELS / "train_jobs").resolve()], "model_dir")
+                d = _resolve_under_roots(model_dir, _XTTS_MODEL_ROOTS, "model_dir")
                 if not (d / "model.pth").exists() or not (d / "config.json").exists():
                     raise RuntimeError(f"XTTS model dir missing model.pth/config.json: {d.name}")
                 d_label = d.name
@@ -493,7 +487,10 @@ def _load_xtts(model_dir: str = ""):
             else:
                 log(f"loading XTTS-v2 ({key}) from {XTTS_DIR.name} on {device} ...")
                 t0 = time.time()
-                tts = TTS("tts_models/multilingual/multi-dataset/xtts_v2").to(device)
+                if (XTTS_DIR / "model.pth").is_file() and (XTTS_DIR / "config.json").is_file():
+                    tts = TTS(model_path=str(XTTS_DIR / "model.pth"), config_path=str(XTTS_DIR / "config.json")).to(device)
+                else:
+                    tts = TTS("tts_models/multilingual/multi-dataset/xtts_v2").to(device)
             _xtts_models[key] = tts
             _xtts = tts
             log(f"XTTS loaded in {time.time() - t0:.1f}s")
@@ -505,7 +502,7 @@ def _load_xtts(model_dir: str = ""):
 
 def xtts_tts(text: str, ref_wav: str, lang: str, speed: float, model_dir: str = "") -> np.ndarray:
     if model_dir:
-        model_dir = str(_resolve_under_roots(model_dir, [XTTS_DIR.resolve(), (MODELS / "train_jobs").resolve()], "model_dir"))
+        model_dir = str(_resolve_under_roots(model_dir, _XTTS_MODEL_ROOTS, "model_dir"))
     _load_xtts(model_dir)
     key = model_dir or "default"
     tts = _xtts_models.get(key)

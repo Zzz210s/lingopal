@@ -396,6 +396,19 @@ const server = http.createServer(async (req, res) => {
           if (vp) {
             refWav = vp.ref_wav || undefined;
             modelDir = vp.model_dir || undefined;
+            // A trained (fine-tuned) XTTS model still needs a reference clip for
+            // speaker conditioning. Profiles created before ref_wav existed (or
+            // without an uploaded reference) fall back to the first clip in the
+            // training corpus so "语料微调" voices are usable out of the box.
+            if (!refWav && vp.corpus_dir) {
+              for (const sub of ["wavs", ""]) {
+                const dir = sub ? path.join(vp.corpus_dir, sub) : vp.corpus_dir;
+                try {
+                  const f = fs.readdirSync(dir).filter((n) => /\.(wav|flac|mp3)$/i.test(n)).sort()[0];
+                  if (f) { refWav = path.join(dir, f); break; }
+                } catch { /* try next */ }
+              }
+            }
           }
         }
         try {
@@ -464,7 +477,21 @@ const server = http.createServer(async (req, res) => {
         } catch {
           return sendJson(res, 400, { error: "corpus_dir 目录不存在" });
         }
-        const row = db.createVoiceProfile({ id, name, kind, corpus_dir: corpusDir, status: "draft" });
+        // Optional reference clip for the trained profile. Fine-tuned XTTS still
+        // conditions on a reference wav; if omitted we fall back to a corpus clip
+        // at synthesis time.
+        let trainedRef: string | null = null;
+        const tB64 = String(body.audio_b64 || "");
+        if (tB64) {
+          const tExtRaw = String(body.ext || "wav").toLowerCase().replace(/[^a-z0-9]/g, "");
+          const tExt = ["wav", "mp3", "flac", "ogg", "m4a"].includes(tExtRaw) ? tExtRaw : "wav";
+          const tBuf = Buffer.from(tB64, "base64");
+          if (!tBuf.length || tBuf.length > 50_000_000) return sendJson(res, 400, { error: "参考音频为空或过大（最大 50MB）" });
+          await fs.promises.mkdir(VOICES_DIR, { recursive: true });
+          trainedRef = path.join(VOICES_DIR, `${id}-ref.${tExt}`);
+          await fs.promises.writeFile(trainedRef, tBuf);
+        }
+        const row = db.createVoiceProfile({ id, name, kind, ref_wav: trainedRef, corpus_dir: corpusDir, status: "draft" });
         return sendJson(res, 201, { profile: row });
       }
       const mVp = pathname.match(/^\/api\/voice-profiles\/([A-Za-z0-9-]+)$/);

@@ -28,6 +28,13 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 MODELS = Path(os.environ.get("LINGOPAL_VOICE_MODELS", ROOT / "models"))
 BASE_XTTS = MODELS / "xtts_v2"
+sys.path.insert(0, str(ROOT))
+try:
+    from native_dlls import preload_windows_dlls
+
+    preload_windows_dlls()
+except Exception:
+    pass
 
 
 def find_metadata(corpus: Path) -> Path:
@@ -99,7 +106,7 @@ def main():
             sf.write(str(dst), data, sr)
         except Exception:
             shutil.copyfile(wav, dst)
-        lines.append(f"clip_{i:04d}|{text}")
+        lines.append(f"clip_{i:04d}|{text}|{text}")
     (ds / "metadata.csv").write_text("\n".join(lines), encoding="utf-8")
 
     if not (BASE_XTTS / "model.pth").exists():
@@ -153,13 +160,17 @@ def main():
     config.num_loader_workers = 0
     config.num_eval_loader_workers = 0
     config.epochs = args.epochs
-    config.save_step = max(1, args.epochs // 2)
-    config.save_n_checkpoints = 2
+    config.save_step = max(1, args.epochs * 45)
+    config.save_n_checkpoints = 1
     config.print_step = 10
     config.lr = args.lr
+    config.optimizer_params = {}
     config.grad_accum_elements = args.grad_accum
     config.run_name = "lingopal_voice"
-    config.test_sentences = ["Hola, ¿cómo estás hoy?", "Hello, how are you today?"]
+    # Skip the trainer's built-in eval synthesis (its 0.29 format is a list of
+    # dicts, and in-trainer synthesis is slow/unstable); we verify the final
+    # model separately by loading it in the sidecar and transcribing back.
+    config.test_sentences = []
 
     dataset_config = BaseDatasetConfig(
         formatter="ljspeech",
@@ -167,8 +178,9 @@ def main():
         path=str(ds),
         language=args.language,
     )
+    config.datasets = [dataset_config]
     train_samples, eval_samples = load_tts_samples(
-        dataset_config,
+        config,
         eval_split=True,
         eval_split_max_size=2,
         eval_split_size=0.1,
@@ -195,12 +207,15 @@ def main():
         best = p
         break
     if best is None:
-        for p in sorted(out.rglob("model.pth"), key=lambda x: x.stat().st_mtime, reverse=True):
-            # never pick the output file we are about to write
-            if p.resolve() == (out / "model.pth").resolve():
-                continue
-            best = p
-            break
+        for pat in ("checkpoint_*.pth", "model.pth"):
+            for p in sorted(out.rglob(pat), key=lambda x: x.stat().st_mtime, reverse=True):
+                # never pick the output file we are about to write
+                if p.resolve() == (out / "model.pth").resolve():
+                    continue
+                best = p
+                break
+            if best is not None:
+                break
     if best is None:
         raise SystemExit("training finished but no checkpoint was found")
     if best.resolve() != (out / "model.pth").resolve():

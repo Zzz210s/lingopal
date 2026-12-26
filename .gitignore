@@ -10,3 +10,5 @@ voice/corpora/
 corpora/
 __pycache__/
 *.pyc
+
+voice/ffmpeg/
