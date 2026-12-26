@@ -73,7 +73,12 @@ function variantLabel(lang, code) {
   return l?.variants?.find((v) => v.code === code)?.label || code;
 }
 function systemInfo(id) { return state.meta?.systems?.find((s) => s.id === id); }
-function systemShort(id) { return systemInfo(id)?.short || id || ""; }
+function systemShort(id) { return systemInfo(id)?.name || id || ""; }
+function systemLabel(sys) {
+  if (!sys) return "";
+  if (!sys.nameZh) return sys.name || "";
+  return sys.nameZh.includes(sys.name || "") ? sys.nameZh : `${sys.nameZh}（${sys.name}）`;
+}
 function profileOf(code) { return state.meta?.levelProfiles?.[code]; }
 function profileLabel(code) { return profileOf(code)?.labelZh || code; }
 function scenarioLabel(id) {
@@ -902,7 +907,7 @@ function assessmentCardHtml(a, coverage) {
   parts.push(
     `<div class="assess-head"><div class="assess-score">${esc(String(ov.score ?? "—"))}${max ? `<small>/${esc(String(max))}</small>` : ""}</div>` +
       `<div class="assess-meta"><div class="assess-level">${esc(ov.label || "")}</div>` +
-      `<div class="assess-sub">${esc(sys ? `${sys.nameZh}（${sys.short || sys.name}）` : "")}${sys ? ` · 达标线 ${esc(String(sys.passThreshold))}` : ""}${a.estimated_level ? ` · 估计水平 ${esc(profileLabel(a.estimated_level))}` : ""}</div>` +
+      `<div class="assess-sub">${esc(sys ? systemLabel(sys) : "")}${sys ? ` · 达标线 ${esc(String(sys.passThreshold))}` : ""}${a.estimated_level ? ` · 估计水平 ${esc(profileLabel(a.estimated_level))}` : ""}</div>` +
       `<div class="assess-badges"><span class="badge ${pass ? "pass" : "fail"}">${pass ? "达到所选水平" : "未达所选水平"}</span>` +
       `<span class="badge">可信度：${esc(confidenceLabel(a.confidence))}</span></div></div></div>`,
   );
@@ -1614,14 +1619,14 @@ function renderSystems(lang, current) {
   const ids = state.meta.langs.find((x) => x.code === lang)?.systems || [];
   const items = ids.map((id) => {
     const s = systemInfo(id);
-    return { value: id, label: s ? `${s.name}（${s.short}）` : id };
+    return { value: id, label: s ? systemLabel(s) : id };
   });
   fillSelect($("selSystem"), items, current);
 }
 function renderLevels(systemId, current) {
   const sys = systemInfo(systemId);
-  const items = (sys?.levels || []).map((l) => ({ value: l.code, label: l.labelZh || l.code }));
-  const val = items.some((i) => i.value === current) ? current : sys?.defaultLevel;
+  const items = (sys?.levels || []).map((code) => ({ value: code, label: profileLabel(code) }));
+  const val = items.some((i) => i.value === current) ? current : items[0]?.value || current;
   fillSelect($("selLevel"), items, val);
 }
 function renderLevelCard() {
@@ -1630,13 +1635,29 @@ function renderLevelCard() {
   const prof = profileOf(s.level);
   const sys = systemInfo(s.evalSystem);
   if (!prof || !sys) { el.innerHTML = ""; return; }
-  const rubric = (sys.rubric || []).map((r) => `<li>${esc(r)}</li>`).join("");
-  const contract = (prof.contract || []).map((r) => `<li>${esc(r)}</li>`).join("");
+  const c = prof.contract || {};
+  const contractItems = [];
+  if (Array.isArray(c.sentenceWords) && c.sentenceWords.length >= 2) contractItems.push(`句长：每句约 ${esc(String(c.sentenceWords[0]))}–${esc(String(c.sentenceWords[1]))} 个词`);
+  if (Array.isArray(c.grammarCeiling) && c.grammarCeiling.length) contractItems.push(`语法上限：${c.grammarCeiling.map((x) => esc(String(x))).join("；")}`);
+  if (Array.isArray(c.grammarTargets) && c.grammarTargets.length) contractItems.push(`重点语法：${c.grammarTargets.map((x) => esc(String(x))).join("；")}`);
+  if (c.vocabBand) contractItems.push(`词汇范围：${esc(String(c.vocabBand))}`);
+  if (c.pace) contractItems.push(`语速节奏：${esc(String(c.pace))}`);
+  if (c.questionStyle) contractItems.push(`提问方式：${esc(String(c.questionStyle))}`);
+  if (c.idiomUse) contractItems.push(`习语使用：${esc(String(c.idiomUse))}`);
+  if (!contractItems.length) contractItems.push(esc(JSON.stringify(c)));
+  const rubricSrc = prof.rubric && prof.rubric.length ? prof.rubric : (sys.criteria || []).map((x) => ({ labelZh: x.labelZh }));
+  const rubric = rubricSrc.map((r) => {
+    if (typeof r === "string") return `<li>${esc(r)}</li>`;
+    const head = r.labelZh ? `<b>${esc(r.labelZh)}</b>` : esc(String(r.key || ""));
+    return `<li>${head}${r.descriptorZh ? `：${esc(r.descriptorZh)}` : ""}</li>`;
+  }).join("");
+  const pr = prof.passRule || {};
+  const passText = `达标线：${pr.threshold ?? sys.passThreshold} 分（满分 ${pr.scaleMax ?? sys.scaleMax}${pr.step ? `，步长 ${pr.step}` : ""}）${sys.noteZh ? ` · ${sys.noteZh}` : ""}`;
   el.innerHTML = `
-    <div class="lv-head"><b>${esc(prof.labelZh)}</b><span class="tag">${esc(sys.short)}</span><span class="tag">${esc(prof.cefr)}</span></div>
+    <div class="lv-head"><b>${esc(prof.labelZh)}</b><span class="tag">${esc(sys.name)}</span><span class="tag">${esc(prof.cefr)}</span></div>
     <div class="lv-grid">
-      <div><div class="lv-title">AI 陪练必须遵守的${esc(prof.cefr)}水平契约</div><ul>${contract}</ul></div>
-      <div><div class="lv-title">评估标准（${esc(sys.short)} 口试）</div><ul>${rubric}</ul><div class="lv-pass">${esc(sys.passRule)}</div></div>
+      <div><div class="lv-title">AI 陪练必须遵守的${esc(prof.cefr)}水平契约</div><ul>${contractItems.map((x) => `<li>${x}</li>`).join("")}</ul></div>
+      <div><div class="lv-title">评估标准（${esc(systemLabel(sys))} 口试）</div><ul>${rubric}</ul><div class="lv-pass">${esc(passText)}</div></div>
     </div>`;
 }
 function renderSetup() {
@@ -1711,8 +1732,8 @@ function onLangChange(lang) {
     state.settings.evalSystem = ids[0];
     const cur = profileOf(state.settings.level);
     const sys = systemInfo(ids[0]);
-    const match = sys?.levels?.find((l) => profileOf(l.code)?.cefr === cur?.cefr);
-    state.settings.level = match ? match.code : sys?.defaultLevel || state.settings.level;
+    const match = sys?.levels?.find((code) => profileOf(code)?.cefr === cur?.cefr);
+    state.settings.level = match || sys?.levels?.[0] || state.settings.level;
   }
   const def = state.meta.langs.find((x) => x.code === lang)?.defaultVariant;
   renderVariants(lang, def);
@@ -1722,10 +1743,10 @@ function onLangChange(lang) {
 function onSystemChange(systemId) {
   state.settings.evalSystem = systemId;
   const sys = systemInfo(systemId);
-  if (sys && !sys.levels.some((l) => l.code === state.settings.level)) {
+  if (sys && !sys.levels.includes(state.settings.level)) {
     const cur = profileOf(state.settings.level);
-    const match = sys.levels.find((l) => profileOf(l.code)?.cefr === cur?.cefr);
-    state.settings.level = match ? match.code : sys.defaultLevel;
+    const match = sys.levels.find((code) => profileOf(code)?.cefr === cur?.cefr);
+    state.settings.level = match || sys.levels[0];
   }
   renderSetup();
   persistSettingsDebounced();
