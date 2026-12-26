@@ -8,3 +8,5 @@ voice/models/
 *.part
 voice/corpora/
 corpora/
+__pycache__/
+*.pyc

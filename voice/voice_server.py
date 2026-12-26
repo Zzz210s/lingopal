@@ -23,7 +23,11 @@ import io
 import json
 import os
 import re
+import shutil
+import signal
+import subprocess
 import sys
+import tempfile
 import threading
 import time
 import traceback
@@ -32,6 +36,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 ROOT = Path(__file__).resolve().parent
+LOG_DIR = Path(__file__).resolve().parent.parent / "data" / "logs"
 
 
 def _preload_msvcrt() -> None:
@@ -75,6 +80,7 @@ VOICES_STORE = DATA_DIR / "voices"
 # Request size limits
 MAX_JSON_BODY = 256 * 1024          # JSON endpoints
 MAX_ASR_BODY = 16 * 1024 * 1024     # ~5 min of 16 kHz s16le WAV
+MAX_ASR_FILE_BODY = 25 * 1024 * 1024  # /asr_file uploads (raw audio bytes)
 MAX_TTS_TEXT = 5000                 # characters per TTS request
 MAX_ASR_SECONDS = 60.0
 MIN_ASR_SECONDS = 0.25
@@ -126,9 +132,12 @@ EDGE_VOICES = {
     "es": ["es-ES-ElviraNeural", "es-ES-AlvaroNeural", "es-MX-DaliaNeural", "es-MX-JorgeNeural", "es-AR-ElenaNeural"],
     "en": ["en-US-AriaNeural", "en-US-GuyNeural", "en-GB-SoniaNeural", "en-GB-RyanNeural", "en-US-JennyNeural"],
     "zh": ["zh-CN-XiaoxiaoNeural", "zh-CN-YunxiNeural", "zh-CN-XiaoyiNeural", "zh-CN-YunyangNeural"],
+    "fr": ["fr-FR-DeniseNeural", "fr-FR-HenriNeural", "fr-FR-EloiseNeural", "fr-CA-SylvieNeural", "fr-CA-AntoineNeural"],
+    "ja": ["ja-JP-NanamiNeural", "ja-JP-KeitaNeural", "ja-JP-MayuNeural", "ja-JP-DaichiNeural", "ja-JP-AoiNeural"],
 }
 
-KOKORO_LANG = {"es": "es", "en": "en-us", "zh": "zh-cn"}
+# kokoro-onnx v1.0 lang codes (espeak-ng): en-us, es, fr-fr, ja, zh-cn ...
+KOKORO_LANG = {"es": "es", "en": "en-us", "zh": "zh-cn", "fr": "fr-fr", "ja": "ja"}
 
 _state_lock = threading.Lock()
 _asr_lock = threading.Lock()
@@ -148,9 +157,53 @@ _xtts = None
 _xtts_error: str | None = None
 _xtts_latents: dict[str, tuple] = {}
 
+_SECRET_RE = re.compile(
+    r"(?:sk-|oc_)[A-Za-z0-9_\-]{4,}|(?i:Bearer)\s+[A-Za-z0-9._~+/=\-]+"
+)
+_log_lock = threading.Lock()
+
+
+def mask_secrets(text: str) -> str:
+    """Mask API keys / bearer tokens before they reach logs."""
+    def _repl(m: re.Match) -> str:
+        s = m.group(0)
+        if s.lower().startswith("bearer"):
+            return "Bearer ***"
+        return s[:3] + "***"
+
+    return _SECRET_RE.sub(_repl, str(text))
+
+
+def _log_to_file_enabled() -> bool:
+    return os.environ.get("VOICE_LOG_TO_FILE", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def _write_log_line(line: str) -> None:
+    if not _log_to_file_enabled():
+        return
+    try:
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        path = LOG_DIR / f"voice-{time.strftime('%Y-%m-%d')}.log"
+        with _log_lock:
+            with open(path, "a", encoding="utf-8", errors="replace") as fh:
+                fh.write(line + "\n")
+    except Exception:
+        pass
+
 
 def log(*a):
-    print("[voice]", *a, flush=True)
+    msg = mask_secrets(" ".join(str(x) for x in a))
+    line = f"[voice] {msg}"
+    try:
+        print(line, flush=True)
+    except Exception:
+        pass
+    _write_log_line(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {line}")
 
 
 # ------------------------------------------------------------------ audio utils
@@ -180,8 +233,48 @@ def resample(arr: np.ndarray, orig_sr: int, target_sr: int) -> np.ndarray:
         return np.interp(x, xp, arr).astype(np.float32)
 
 
+def _decode_with_ffmpeg(data: bytes, target_sr: int = 16000) -> tuple[np.ndarray, int]:
+    """Decode arbitrary audio via ffmpeg (if on PATH) into 16 kHz mono wav."""
+    exe = shutil.which("ffmpeg")
+    if not exe:
+        raise RuntimeError("ffmpeg not available")
+    import soundfile as sf
+
+    with tempfile.TemporaryDirectory(prefix="lingopal_audio_") as td:
+        src = Path(td) / "input.bin"
+        dst = Path(td) / "decoded.wav"
+        src.write_bytes(data)
+        proc = subprocess.run(
+            [
+                exe,
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-i",
+                str(src),
+                "-ac",
+                "1",
+                "-ar",
+                str(int(target_sr)),
+                "-f",
+                "wav",
+                str(dst),
+            ],
+            capture_output=True,
+            timeout=60,
+        )
+        if proc.returncode != 0 or not dst.exists():
+            raise RuntimeError("ffmpeg decode failed")
+        arr, sr = sf.read(str(dst), dtype="float32", always_2d=False)
+    arr = np.asarray(arr, dtype=np.float32)
+    if arr.ndim > 1:
+        arr = arr.mean(axis=1)
+    return arr.astype(np.float32), int(sr)
+
+
 def decode_audio(data: bytes, target_sr: int | None = None) -> tuple[np.ndarray, int]:
-    """Decode WAV/MP3/FLAC/OGG bytes to mono float32. Raises ValueError on undecodable data."""
+    """Decode WAV/MP3/FLAC/OGG/M4A bytes to mono float32. Raises ValueError on undecodable data."""
     if not data:
         raise ValueError("empty audio")
     arr = None
@@ -192,6 +285,11 @@ def decode_audio(data: bytes, target_sr: int | None = None) -> tuple[np.ndarray,
         arr, sr = sf.read(io.BytesIO(data), dtype="float32", always_2d=False)
     except Exception:
         arr = None
+    if arr is None:
+        try:
+            arr, sr = _decode_with_ffmpeg(data, int(target_sr or 16000))
+        except Exception:
+            arr = None
     if arr is None:
         try:
             import librosa
@@ -247,12 +345,11 @@ def _load_asr():
             _asr_loading = False
 
 
-def asr_transcribe(wav_bytes: bytes, lang: str | None) -> dict:
-    if _asr_model is None and _asr_error is None:
-        _load_asr()
-    if _asr_model is None:
-        raise RuntimeError(_asr_error or "ASR model not loaded")
-    arr, sr = decode_audio(wav_bytes, target_sr=16000)
+def _transcribe_array(arr: np.ndarray, lang: str | None) -> dict:
+    """Run the Qwen3-ASR pipeline on a 16 kHz mono float32 array."""
+    arr = np.asarray(arr, dtype=np.float32)
+    if arr.ndim > 1:
+        arr = arr.mean(axis=1)
     if arr.size == 0:
         return {"text": "", "language": ""}
     dur = arr.size / 16000.0
@@ -271,6 +368,25 @@ def asr_transcribe(wav_bytes: bytes, lang: str | None) -> dict:
         results = _asr_model.transcribe(audio=(arr, 16000), language=lang_name)
     r = results[0]
     return {"text": (r.text or "").strip(), "language": getattr(r, "language", "") or ""}
+
+
+def asr_transcribe(wav_bytes: bytes, lang: str | None) -> dict:
+    if _asr_model is None and _asr_error is None:
+        _load_asr()
+    if _asr_model is None:
+        raise RuntimeError(_asr_error or "ASR model not loaded")
+    arr, sr = decode_audio(wav_bytes, target_sr=16000)
+    return _transcribe_array(arr, lang)
+
+
+def asr_file_transcribe(data: bytes, lang: str | None) -> dict:
+    """Uploaded audio file -> decode to 16k mono float -> same ASR pipeline."""
+    arr, sr = decode_audio(data, target_sr=16000)
+    if _asr_model is None and _asr_error is None:
+        _load_asr()
+    if _asr_model is None:
+        raise RuntimeError(_asr_error or "ASR model not loaded")
+    return _transcribe_array(arr, lang)
 
 
 # ------------------------------------------------------------------ TTS engines
@@ -313,7 +429,7 @@ def kokoro_tts(text: str, voice: str, lang: str, speed: float) -> np.ndarray:
     voices = set(kokoro_voices())
     if voice not in voices:
         # default voice per language prefix
-        prefix = {"es": "ef_", "en": "af_", "zh": "zf_"}.get((lang or "en").split("-")[0].lower(), "af_")
+        prefix = {"es": "ef_", "en": "af_", "zh": "zf_", "fr": "ff_", "ja": "jf_"}.get((lang or "en").split("-")[0].lower(), "af_")
         cand = [v for v in sorted(voices) if v.startswith(prefix)]
         voice = cand[0] if cand else (sorted(voices)[0] if voices else "af_heart")
     samples, sr = _kokoro.create(text, voice=voice, speed=float(speed or 1.0), lang=lang_code)
@@ -593,18 +709,30 @@ class Handler(BaseHTTPRequestHandler):
         qs = parse_qs(u.query)
         try:
             if u.path == "/health":
+                models_loaded = []
+                if _asr_model is not None:
+                    models_loaded.append("qwen3-asr")
+                if _kokoro is not None:
+                    models_loaded.append("kokoro")
+                if _xtts_models:
+                    models_loaded.append("xtts")
+                tts_ready = [m for m in models_loaded if m in ("kokoro", "xtts")]
                 return self._send_json(
                     200,
                     {
                         "ok": True,
                         "port": PORT,
+                        "pid": os.getpid(),
+                        "asr_ready": _asr_model is not None,
+                        "tts_ready": tts_ready,
+                        "models_loaded": models_loaded,
                         "asr": {
                             "model": ASR_DIR.name,
                             "present": ASR_DIR.exists(),
                             "loaded": _asr_model is not None,
                             "loading": _asr_loading,
                             "error": _asr_error,
-                            "device": "cuda" if _cuda_available() else "cpu",
+                            "device": "cuda" if _cuda_ok else "cpu",
                         },
                         "tts": {
                             "kokoro": {
@@ -630,6 +758,8 @@ class Handler(BaseHTTPRequestHandler):
                             "es": [v for v in kv if v.startswith("e")],
                             "en": [v for v in kv if v.startswith("a")],
                             "zh": [v for v in kv if v.startswith("z")],
+                            "fr": [v for v in kv if v.startswith("f")],
+                            "ja": [v for v in kv if v.startswith("j")],
                         },
                         "edge": EDGE_VOICES,
                     },
@@ -655,6 +785,26 @@ class Handler(BaseHTTPRequestHandler):
         u = urlparse(self.path)
         qs = parse_qs(u.query)
         try:
+            if u.path == "/asr_file":
+                body = self._read_body(MAX_ASR_FILE_BODY)
+                if not body:
+                    raise _HttpError(400, "audio body required")
+                ct = str(self.headers.get("Content-Type") or "").strip().lower()
+                if not (ct.startswith("audio/") or ct.startswith("application/octet-stream")):
+                    raise _HttpError(415, "Content-Type must be audio/* or application/octet-stream")
+                lang = (qs.get("lang") or [""])[0]
+                if lang and not LANG_RE.match(lang):
+                    raise _HttpError(400, "invalid lang")
+                t0 = time.time()
+                try:
+                    res = asr_file_transcribe(body, lang)
+                except ValueError as e:
+                    raise _HttpError(400, str(e))
+                except RuntimeError as e:
+                    log("ASR unavailable:", e)
+                    raise _HttpError(503, "ASR model not ready")
+                res["ms"] = int((time.time() - t0) * 1000)
+                return self._send_json(200, res)
             if u.path == "/asr":
                 body = self._read_body(MAX_ASR_BODY)
                 if not body:
@@ -779,21 +929,113 @@ class _HttpError(Exception):
         self.message = message
 
 
+class VoiceHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+_server: VoiceHTTPServer | None = None
+_shutdown_started = False
+_shutdown_lock = threading.Lock()
+
+
+def _release_resources() -> None:
+    """Drop model references and release GPU memory (best effort)."""
+    global _asr_model, _kokoro, _xtts
+    try:
+        with _state_lock:
+            _asr_model = None
+            _kokoro = None
+            _xtts = None
+        _xtts_models.clear()
+    except Exception:
+        pass
+    try:
+        import gc
+        gc.collect()
+    except Exception:
+        pass
+    try:
+        import torch
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
+
+
+def _handle_exit_signal(signum, frame=None) -> None:
+    global _shutdown_started
+    with _shutdown_lock:
+        if _shutdown_started:
+            return
+        _shutdown_started = True
+    try:
+        log(f"received signal {signum}, shutting down ...")
+    except Exception:
+        pass
+
+    def _cleanup() -> None:
+        try:
+            _release_resources()
+        except Exception:
+            pass
+        try:
+            srv = _server
+            if srv is not None:
+                srv.shutdown()
+                srv.server_close()
+        except Exception:
+            pass
+        os._exit(0)
+
+    threading.Thread(target=_cleanup, name="voice-shutdown", daemon=True).start()
+    # Never hang on exit: force quit after at most 3 seconds.
+    try:
+        watchdog = threading.Timer(3.0, lambda: os._exit(0))
+        watchdog.daemon = True
+        watchdog.start()
+    except Exception:
+        pass
+
+
+def _install_signal_handlers() -> None:
+    for sig_name in ("SIGINT", "SIGTERM", "SIGBREAK"):
+        sig = getattr(signal, sig_name, None)
+        if sig is None:
+            continue
+        try:
+            signal.signal(sig, _handle_exit_signal)
+        except (ValueError, OSError):
+            pass
+
+
 def main():
+    global _server
     log(f"sidecar starting on http://{HOST}:{PORT}")
     log(f"models dir: {MODELS}")
     log(f"asr present: {ASR_DIR.exists()} | kokoro present: {(KOKORO_DIR / 'kokoro-v1.0.onnx').exists()} | xtts present: {(XTTS_DIR / 'model.pth').exists()}")
-    # Warm-load ASR in background so first utterance is fast.
-    threading.Thread(target=_load_asr, daemon=True).start()
     try:
-        srv = ThreadingHTTPServer((HOST, PORT), Handler)
-        srv.daemon_threads = True
-        srv.serve_forever()
-    except KeyboardInterrupt:
-        pass
+        srv = VoiceHTTPServer((HOST, PORT), Handler)
     except OSError as e:
         log(f"failed to start server on {HOST}:{PORT}: {e}")
         sys.exit(1)
+    _server = srv
+    _install_signal_handlers()
+    # Warm-load ASR in background so first utterance is fast.
+    threading.Thread(target=_load_asr, daemon=True).start()
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        if not _shutdown_started:
+            _handle_exit_signal("SIGINT")
+            return
+    finally:
+        if not _shutdown_started:
+            _release_resources()
+            try:
+                srv.server_close()
+            except Exception:
+                pass
 
 
 if __name__ == "__main__":

@@ -14,7 +14,7 @@ import {
 } from "./prompt.ts";
 
 export interface Settings {
-  targetLang: "en" | "es";
+  targetLang: string;
   variant: string;
   evalSystem: EvalSystem;
   level: string;
@@ -170,7 +170,10 @@ export interface PlacementPayload {
   rationale_zh: string[];
 }
 
+export const SCHEMA_VERSION = 2;
+
 let db: DatabaseSync | null = null;
+let currentDbFile: string | null = null;
 
 function ensureColumn(d: DatabaseSync, table: string, column: string, decl: string): void {
   const cols = d.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[];
@@ -179,15 +182,8 @@ function ensureColumn(d: DatabaseSync, table: string, column: string, decl: stri
   }
 }
 
-export function initDb(file?: string): DatabaseSync {
-  if (db) return db;
-  const dir = path.join(ROOT, "data");
-  fs.mkdirSync(dir, { recursive: true });
-  const dbFile = file || path.join(dir, "app.db");
-  if (dbFile !== ":memory:") fs.mkdirSync(path.dirname(dbFile), { recursive: true });
-  db = new DatabaseSync(dbFile);
-  db.exec(`
-    PRAGMA journal_mode = WAL;
+function migrateToV1(d: DatabaseSync): void {
+  d.exec(`
     CREATE TABLE IF NOT EXISTS sessions (
       id TEXT PRIMARY KEY,
       target_lang TEXT NOT NULL,
@@ -329,9 +325,80 @@ export function initDb(file?: string): DatabaseSync {
     CREATE INDEX IF NOT EXISTS idx_kpstate_doc ON kp_state(doc_id, status);
     CREATE INDEX IF NOT EXISTS idx_assess_session ON assessments(session_id);
   `);
-  ensureColumn(db, "sessions", "eval_system", "TEXT");
-  ensureColumn(db, "sessions", "doc_id", "TEXT");
+  ensureColumn(d, "sessions", "eval_system", "TEXT");
+  ensureColumn(d, "sessions", "doc_id", "TEXT");
+}
+
+function migrateToV2(d: DatabaseSync): void {
+  d.exec(`
+    CREATE TABLE IF NOT EXISTS kp_embeddings (
+      kp_id INTEGER PRIMARY KEY,
+      doc_id TEXT NOT NULL,
+      model TEXT NOT NULL,
+      dim INTEGER NOT NULL,
+      vec BLOB NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_kpemb_doc ON kp_embeddings(doc_id, model);
+  `);
+}
+
+function runMigrations(d: DatabaseSync): void {
+  const row = d.prepare("PRAGMA user_version").get() as { user_version?: number } | undefined;
+  const current = Number(row?.user_version ?? 0) || 0;
+  if (current >= SCHEMA_VERSION) {
+    ensureColumn(d, "sessions", "eval_system", "TEXT");
+    ensureColumn(d, "sessions", "doc_id", "TEXT");
+    return;
+  }
+  d.exec("BEGIN IMMEDIATE");
+  try {
+    if (current < 1) migrateToV1(d);
+    if (current < 2) migrateToV2(d);
+    ensureColumn(d, "sessions", "eval_system", "TEXT");
+    ensureColumn(d, "sessions", "doc_id", "TEXT");
+    d.exec(`PRAGMA user_version = ${SCHEMA_VERSION};`);
+    d.exec("COMMIT");
+  } catch (err) {
+    try {
+      d.exec("ROLLBACK");
+    } catch {
+      /* ignore rollback failure */
+    }
+    throw err;
+  }
+}
+
+export function initDb(file?: string): DatabaseSync {
+  if (db) return db;
+  const dir = path.join(ROOT, "data");
+  fs.mkdirSync(dir, { recursive: true });
+  const dbFile = file || path.join(dir, "app.db");
+  if (dbFile !== ":memory:") fs.mkdirSync(path.dirname(dbFile), { recursive: true });
+  const d = new DatabaseSync(dbFile);
+  try {
+    d.exec("PRAGMA journal_mode = WAL;");
+    runMigrations(d);
+  } catch (err) {
+    try {
+      d.close();
+    } catch {
+      /* ignore close failure */
+    }
+    throw err;
+  }
+  db = d;
+  currentDbFile = dbFile;
   return db;
+}
+
+export function getDbFilePath(): string {
+  return currentDbFile || path.join(ROOT, "data", "app.db");
+}
+
+/** Consistent snapshot of the live DB (includes WAL contents) written to `file`. */
+export function backupTo(file: string): void {
+  getDb().prepare("VACUUM INTO ?").run(path.resolve(file));
 }
 
 export function closeDb(): void {
@@ -339,6 +406,7 @@ export function closeDb(): void {
     db.close();
     db = null;
   }
+  currentDbFile = null;
 }
 
 function getDb(): DatabaseSync {
@@ -367,17 +435,32 @@ export function defaultSettings(cfgVoice: string, cfgSpeed: number): Settings {
   };
 }
 
+function systemsOf(lang: string): EvalSystem[] {
+  return systemsForLang(lang as any) as EvalSystem[];
+}
+
+function firstLevelOf(system: string): string | null {
+  const info = (EVAL_SYSTEMS as Record<string, { levels?: string[] } | undefined>)[system];
+  const first = info?.levels?.[0];
+  return typeof first === "string" && first ? first : null;
+}
+
 /** Make sure evalSystem/level/variant are coherent with targetLang (also migrates legacy CEFR values). */
 export function coerceSettings(s: Settings): Settings {
   const out: Settings = { ...s };
-  if (out.targetLang !== "en" && out.targetLang !== "es") out.targetLang = "es";
-  const systems = systemsForLang(out.targetLang);
-  if (!systems.includes(out.evalSystem)) out.evalSystem = systems[0];
+  const langKeys = Object.keys(LANGS);
+  if (!LANGS[out.targetLang]) out.targetLang = LANGS.es ? "es" : langKeys[0];
+  const systems = systemsOf(out.targetLang);
+  if (!systems.includes(out.evalSystem)) out.evalSystem = systems[0] as EvalSystem;
   const prof = LEVEL_PROFILES[out.level];
-  if (!prof || prof.system !== out.evalSystem) {
-    out.level = normalizeLevelCode(out.targetLang, out.level, out.evalSystem);
+  if (!prof || prof.system !== out.evalSystem || !systems.includes(prof.system as EvalSystem)) {
+    out.level = normalizeLevelCode(out.targetLang as any, out.level, out.evalSystem);
     const p2 = LEVEL_PROFILES[out.level];
-    if (p2 && systems.includes(p2.system)) out.evalSystem = p2.system;
+    if (p2 && systems.includes(p2.system as EvalSystem)) out.evalSystem = p2.system as EvalSystem;
+    else {
+      const first = firstLevelOf(out.evalSystem);
+      if (first) out.level = first;
+    }
   }
   const langDef = LANGS[out.targetLang];
   if (!langDef.variants.some((v) => v.code === out.variant)) out.variant = langDef.defaultVariant;
@@ -403,7 +486,6 @@ export function getSettings(defaults: Settings): Settings {
   return coerceSettings(out);
 }
 
-const ALLOWED_LANGS = ["en", "es"];
 const ALLOWED_MODES = ["immersion", "scaffold"];
 
 export function validateSettingsPatch(patch: Record<string, unknown>, base: Settings): Settings {
@@ -412,31 +494,35 @@ export function validateSettingsPatch(patch: Record<string, unknown>, base: Sett
     const n = Number(v);
     return Number.isFinite(n) && n >= min && n <= max ? n : null;
   };
-  if (typeof patch.targetLang === "string" && ALLOWED_LANGS.includes(patch.targetLang)) {
-    out.targetLang = patch.targetLang as Settings["targetLang"];
+  if (typeof patch.targetLang === "string" && LANGS[patch.targetLang]) {
+    out.targetLang = patch.targetLang;
   }
-  const systems = systemsForLang(out.targetLang);
+  const systems = systemsOf(out.targetLang);
   if (typeof patch.evalSystem === "string" && systems.includes(patch.evalSystem as EvalSystem)) {
     out.evalSystem = patch.evalSystem as EvalSystem;
     const prof = LEVEL_PROFILES[out.level];
     if (!prof || prof.system !== out.evalSystem) {
-      out.level = normalizeLevelCode(out.targetLang, prof?.cefr ?? out.level, out.evalSystem);
+      out.level = normalizeLevelCode(out.targetLang as any, prof?.cefr ?? out.level, out.evalSystem);
     }
   } else if (!systems.includes(out.evalSystem)) {
-    out.evalSystem = systems[0];
+    out.evalSystem = systems[0] as EvalSystem;
   }
   if (typeof patch.level === "string") {
-    const prof = LEVEL_PROFILES[patch.level.trim()];
-    if (prof && systems.includes(prof.system)) {
+    const raw = patch.level.trim();
+    const prof = LEVEL_PROFILES[raw];
+    if (prof && systems.includes(prof.system as EvalSystem)) {
       out.level = prof.code;
-      out.evalSystem = prof.system;
+      out.evalSystem = prof.system as EvalSystem;
     } else {
       // Legacy CEFR value or unknown: map to the current system.
-      const mapped = normalizeLevelCode(out.targetLang, patch.level, out.evalSystem);
+      let mapped = normalizeLevelCode(out.targetLang as any, raw, out.evalSystem);
       const p2 = LEVEL_PROFILES[mapped];
-      if (p2 && systems.includes(p2.system)) {
+      if (p2 && systems.includes(p2.system as EvalSystem)) {
         out.level = mapped;
-        out.evalSystem = p2.system;
+        out.evalSystem = p2.system as EvalSystem;
+      } else {
+        const first = firstLevelOf(out.evalSystem);
+        if (first) out.level = first;
       }
     }
   }
@@ -728,11 +814,80 @@ export function getDocCoverage(docId: string): DocCoverage {
   return { total, mastered, learning, unseen };
 }
 
+/* ------------------------------------------------------------------ */
+/* Knowledge point embeddings (v2)                                      */
+/* ------------------------------------------------------------------ */
+
+function blobToFloat32(blob: unknown): Float32Array {
+  let bytes: Uint8Array | null = null;
+  if (blob instanceof Uint8Array) bytes = blob;
+  else if (typeof blob === "string" && blob.length > 0) {
+    try {
+      bytes = Buffer.from(blob, "base64");
+    } catch {
+      bytes = null;
+    }
+  }
+  if (!bytes) return new Float32Array(0);
+  const n = Math.floor(bytes.byteLength / 4);
+  const out = new Float32Array(n);
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  for (let i = 0; i < n; i++) out[i] = dv.getFloat32(i * 4, true);
+  return out;
+}
+
+function float32ToBlob(vec: Float32Array): Buffer {
+  const out = Buffer.alloc(vec.length * 4);
+  for (let i = 0; i < vec.length; i++) {
+    const v = Number.isFinite(vec[i]) ? vec[i] : 0;
+    out.writeFloatLE(v, i * 4);
+  }
+  return out;
+}
+
+export function getKpEmbeddings(docId: string, model: string): { kp_id: number; vec: Float32Array }[] {
+  const rows = getDb()
+    .prepare("SELECT kp_id, vec FROM kp_embeddings WHERE doc_id = ? AND model = ? ORDER BY kp_id ASC")
+    .all(docId, model) as { kp_id: number; vec: unknown }[];
+  return rows.map((r) => ({ kp_id: Number(r.kp_id), vec: blobToFloat32(r.vec) }));
+}
+
+export function upsertKpEmbeddings(
+  docId: string,
+  model: string,
+  rows: { kp_id: number; vec: Float32Array }[],
+): void {
+  if (!rows || rows.length === 0) return;
+  const d = getDb();
+  const now = new Date().toISOString();
+  const stmt = d.prepare(
+    `INSERT INTO kp_embeddings(kp_id, doc_id, model, dim, vec, updated_at) VALUES(?, ?, ?, ?, ?, ?)
+     ON CONFLICT(kp_id) DO UPDATE SET doc_id = excluded.doc_id, model = excluded.model, dim = excluded.dim, vec = excluded.vec, updated_at = excluded.updated_at`,
+  );
+  d.exec("BEGIN IMMEDIATE");
+  try {
+    for (const r of rows) {
+      if (!r || typeof r.kp_id !== "number" || !Number.isFinite(r.kp_id)) continue;
+      const vec = r.vec instanceof Float32Array ? r.vec : Float32Array.from(r.vec as ArrayLike<number>);
+      stmt.run(r.kp_id, docId, model, vec.length, float32ToBlob(vec), now);
+    }
+    d.exec("COMMIT");
+  } catch (err) {
+    try {
+      d.exec("ROLLBACK");
+    } catch {
+      /* ignore rollback failure */
+    }
+    throw err;
+  }
+}
+
 export function deleteDoc(id: string): boolean {
   const d = getDb();
   const doc = getDocRow(id);
   if (!doc) return false;
   d.prepare("DELETE FROM kp_state WHERE doc_id = ?").run(id);
+  d.prepare("DELETE FROM kp_embeddings WHERE doc_id = ?").run(id);
   d.prepare("DELETE FROM kp WHERE doc_id = ?").run(id);
   d.prepare("DELETE FROM doc_chunks WHERE doc_id = ?").run(id);
   d.prepare("DELETE FROM docs WHERE id = ?").run(id);
@@ -885,17 +1040,66 @@ export function getSessionDetail(
   };
 }
 
-export function listSessions(limit = 100): (SessionRow & { turn_count: number; preview: string; overall_score: number | null; estimated_level: string | null })[] {
+export interface SessionListOptions {
+  limit?: number;
+  offset?: number;
+  q?: string;
+}
+
+function escapeLike(s: string): string {
+  return s.replace(/\\/g, "\\\\").replace(/%/g, "\\%").replace(/_/g, "\\_");
+}
+
+function normalizeSessionQuery(q: unknown): string {
+  if (typeof q !== "string") return "";
+  return q.trim().slice(0, 100);
+}
+
+function sessionSearchWhere(q: string): { clause: string; params: string[] } {
+  if (!q) return { clause: "", params: [] };
+  const pat = `%${escapeLike(q)}%`;
+  const clause =
+    "WHERE (s.target_lang LIKE ? ESCAPE '\\' OR s.level LIKE ? ESCAPE '\\' OR s.scenario LIKE ? ESCAPE '\\' OR s.model LIKE ? ESCAPE '\\' OR COALESCE((SELECT t.text FROM turns t WHERE t.session_id = s.id AND t.role = 'user' ORDER BY t.idx ASC LIMIT 1), '') LIKE ? ESCAPE '\\')";
+  return { clause, params: [pat, pat, pat, pat, pat] };
+}
+
+export function listSessions(
+  limitOrOpts?: number | SessionListOptions,
+): (SessionRow & { turn_count: number; preview: string; overall_score: number | null; estimated_level: string | null })[] {
+  let limit: number;
+  let offset = 0;
+  let q = "";
+  if (typeof limitOrOpts === "object" && limitOrOpts !== null) {
+    const rawLimit = limitOrOpts.limit;
+    limit = typeof rawLimit === "number" && Number.isFinite(rawLimit) ? Math.trunc(rawLimit) : 50;
+    const rawOffset = Number(limitOrOpts.offset);
+    offset = Number.isFinite(rawOffset) ? Math.max(0, Math.trunc(rawOffset)) : 0;
+    q = normalizeSessionQuery(limitOrOpts.q);
+  } else {
+    const rawLimit = typeof limitOrOpts === "number" && Number.isFinite(limitOrOpts) ? Math.trunc(limitOrOpts) : 100;
+    limit = rawLimit;
+  }
+  limit = Math.min(200, Math.max(1, limit));
+  const where = sessionSearchWhere(q);
   const rows = getDb()
     .prepare(
       `SELECT s.*, (SELECT COUNT(*) FROM turns t WHERE t.session_id = s.id) AS turn_count,
               COALESCE((SELECT t.text FROM turns t WHERE t.session_id = s.id AND t.role = 'user' ORDER BY t.idx ASC LIMIT 1), '') AS preview,
               (SELECT a.overall_score FROM assessments a WHERE a.session_id = s.id ORDER BY a.id DESC LIMIT 1) AS overall_score,
               (SELECT a.estimated_level FROM assessments a WHERE a.session_id = s.id ORDER BY a.id DESC LIMIT 1) AS estimated_level
-       FROM sessions s ORDER BY s.started_at DESC LIMIT ?`,
+       FROM sessions s ${where.clause} ORDER BY s.started_at DESC LIMIT ? OFFSET ?`,
     )
-    .all(limit) as unknown as (SessionRow & { turn_count: number; preview: string; overall_score: number | null; estimated_level: string | null })[];
+    .all(...where.params, limit, offset) as unknown as (SessionRow & { turn_count: number; preview: string; overall_score: number | null; estimated_level: string | null })[];
   return rows.map((r) => ({ ...r }));
+}
+
+export function countSessions(q?: string): number {
+  const query = normalizeSessionQuery(q);
+  const where = sessionSearchWhere(query);
+  const row = getDb()
+    .prepare(`SELECT COUNT(*) AS n FROM sessions s ${where.clause}`)
+    .get(...where.params) as { n?: number } | undefined;
+  return Number(row?.n) || 0;
 }
 
 /** Minutes used today (by sessions started today). */
@@ -929,6 +1133,8 @@ export function exportAll(): Record<string, unknown> {
   const d = getDb();
   return {
     exported_at: new Date().toISOString(),
+    export_version: 2,
+    schema_version: 2,
     settings: d.prepare("SELECT * FROM settings").all(),
     sessions: d.prepare("SELECT * FROM sessions ORDER BY started_at").all(),
     turns: d.prepare("SELECT * FROM turns ORDER BY id").all(),
@@ -944,10 +1150,219 @@ export function exportAll(): Record<string, unknown> {
   };
 }
 
+interface ImportTableSpec {
+  key: string;
+  table: string;
+  columns: string[];
+  defaults?: Record<string, unknown>;
+}
+
+const IMPORT_TABLES: ImportTableSpec[] = [
+  { key: "settings", table: "settings", columns: ["key", "value"] },
+  {
+    key: "sessions",
+    table: "sessions",
+    columns: [
+      "id", "target_lang", "variant", "level", "eval_system", "doc_id", "scenario", "mode",
+      "provider", "model", "voice", "speed", "started_at", "ended_at", "cost_usd", "status", "summary",
+    ],
+    defaults: { eval_system: null, doc_id: null, ended_at: null, cost_usd: 0, status: "active", summary: null },
+  },
+  {
+    key: "turns",
+    table: "turns",
+    columns: ["id", "session_id", "idx", "role", "text", "interrupted", "audio_ms", "ts"],
+    defaults: { id: null, interrupted: 0, audio_ms: 0 },
+  },
+  {
+    key: "coaches",
+    table: "coaches",
+    columns: ["id", "session_id", "turn_id", "original", "corrections_json", "translation_zh", "new_vocab_json", "next_hint_zh", "created_at"],
+    defaults: { id: null },
+  },
+  {
+    key: "vocab",
+    table: "vocab",
+    columns: ["id", "term", "lang", "pos", "meaning_zh", "example", "first_seen"],
+    defaults: { id: null, pos: null, meaning_zh: null, example: null },
+  },
+  {
+    key: "docs",
+    table: "docs",
+    columns: ["id", "title", "filename", "mime", "size_bytes", "char_count", "lang", "status", "progress_done", "progress_total", "kp_count", "cost_usd", "error", "created_at", "updated_at"],
+    defaults: { mime: "", size_bytes: 0, char_count: 0, lang: "other", status: "pending", progress_done: 0, progress_total: 0, kp_count: 0, cost_usd: 0, error: null },
+  },
+  {
+    key: "doc_chunks",
+    table: "doc_chunks",
+    columns: ["id", "doc_id", "idx", "text", "char_count"],
+    defaults: { id: null, char_count: 0 },
+  },
+  {
+    key: "kp",
+    table: "kp",
+    columns: ["id", "doc_id", "seq", "kind", "term", "meaning_zh", "example", "note", "level_hint", "source_chunk_idx", "source_quote"],
+    defaults: { id: null, meaning_zh: "", example: "", note: "", level_hint: "", source_chunk_idx: null, source_quote: "" },
+  },
+  {
+    key: "kp_state",
+    table: "kp_state",
+    columns: ["kp_id", "doc_id", "status", "exposures", "attempts", "productions", "last_seen", "last_ok", "sessions_seen", "next_review"],
+    defaults: { status: 0, exposures: 0, attempts: 0, productions: 0, last_seen: null, last_ok: null, sessions_seen: "[]", next_review: null },
+  },
+  {
+    key: "kp_embeddings",
+    table: "kp_embeddings",
+    columns: ["kp_id", "doc_id", "model", "dim", "vec", "updated_at"],
+  },
+  {
+    key: "assessments",
+    table: "assessments",
+    columns: ["id", "session_id", "system", "level_code", "payload_json", "overall_score", "estimated_level", "created_at"],
+    defaults: { id: null, system: null, level_code: null, overall_score: null, estimated_level: "" },
+  },
+  {
+    key: "placements",
+    table: "placements",
+    columns: ["id", "session_id", "system", "estimated_level", "recommended_level", "payload_json", "created_at"],
+    defaults: { id: null, session_id: null, system: null, estimated_level: "", recommended_level: "" },
+  },
+  {
+    key: "voice_profiles",
+    table: "voice_profiles",
+    columns: ["id", "name", "kind", "ref_wav", "corpus_dir", "model_dir", "status", "error", "created_at", "updated_at"],
+    defaults: { ref_wav: null, corpus_dir: null, model_dir: null, status: "ready", error: null },
+  },
+];
+
+function toSqlValue(v: unknown): unknown {
+  if (v === undefined) return null;
+  if (typeof v === "boolean") return v ? 1 : 0;
+  if (v !== null && typeof v === "object" && !(v instanceof Uint8Array)) {
+    try {
+      return JSON.stringify(v);
+    } catch {
+      return String(v);
+    }
+  }
+  return v;
+}
+
+function embeddingBlobFromImport(vec: unknown, dim: unknown): Buffer | null {
+  if (vec instanceof Uint8Array) return Buffer.from(vec);
+  if (Array.isArray(vec)) {
+    const nums = vec.map((x) => Number(x));
+    if (nums.some((x) => !Number.isFinite(x))) return null;
+    const d = typeof dim === "number" && Number.isFinite(dim) ? Math.trunc(dim) : 0;
+    if (d > 0 && nums.length === d * 4 && nums.every((x) => Number.isInteger(x) && x >= 0 && x <= 255)) {
+      return Buffer.from(nums as number[]);
+    }
+    const out = Buffer.alloc(nums.length * 4);
+    for (let i = 0; i < nums.length; i++) out.writeFloatLE(nums[i], i * 4);
+    return out;
+  }
+  if (vec && typeof vec === "object") {
+    const obj = vec as { type?: string; data?: unknown };
+    if (Array.isArray(obj.data)) {
+      const nums = obj.data.map((x) => Number(x));
+      if (nums.every((x) => Number.isInteger(x) && x >= 0 && x <= 255)) return Buffer.from(nums as number[]);
+    }
+  }
+  if (typeof vec === "string" && vec.length > 0) {
+    try {
+      const buf = Buffer.from(vec, "base64");
+      if (buf.length > 0 && buf.length % 4 === 0) return buf;
+    } catch {
+      /* ignore */
+    }
+  }
+  return null;
+}
+
+export function importAll(data: Record<string, unknown>): { imported: Record<string, number> } {
+  if (!data || typeof data !== "object" || Array.isArray(data)) {
+    throw new Error("无效的备份文件：缺少 sessions 数组");
+  }
+  const obj = data as Record<string, unknown>;
+  if (!Array.isArray(obj.sessions)) {
+    throw new Error("无效的备份文件：缺少 sessions 数组");
+  }
+  const specsByKey = new Map(IMPORT_TABLES.map((s) => [s.key, s]));
+  for (const [key, value] of Object.entries(obj)) {
+    if (!specsByKey.has(key)) continue;
+    if (!Array.isArray(value)) throw new Error(`无效的备份文件：${key} 必须是数组`);
+  }
+  for (const spec of IMPORT_TABLES) {
+    const rows = obj[spec.key];
+    if (rows === undefined) continue;
+    if (!Array.isArray(rows)) throw new Error(`无效的备份文件：${spec.key} 必须是数组`);
+    for (const row of rows) {
+      if (!row || typeof row !== "object" || Array.isArray(row)) {
+        throw new Error(`无效的备份文件：${spec.key} 包含无效行`);
+      }
+    }
+  }
+
+  const d = getDb();
+  const imported: Record<string, number> = {};
+  d.exec("BEGIN IMMEDIATE");
+  try {
+    for (const spec of IMPORT_TABLES) {
+      const rows = obj[spec.key];
+      if (rows === undefined) continue;
+      const list = rows as Record<string, unknown>[];
+      const placeholders = spec.columns.map(() => "?").join(", ");
+      const stmt = d.prepare(
+        `INSERT OR REPLACE INTO ${spec.table}(${spec.columns.join(", ")}) VALUES(${placeholders})`,
+      );
+      let n = 0;
+      for (const r of list) {
+        let values: unknown[];
+        if (spec.key === "kp_embeddings") {
+          const blob = embeddingBlobFromImport(r.vec, r.dim);
+          if (!blob) throw new Error("无效的备份文件：kp_embeddings.vec 无效");
+          const dim = typeof r.dim === "number" && Number.isFinite(r.dim) ? Math.trunc(r.dim) : Math.floor(blob.length / 4);
+          values = [
+            toSqlValue(r.kp_id),
+            toSqlValue(r.doc_id),
+            toSqlValue(r.model),
+            dim,
+            blob,
+            toSqlValue(r.updated_at ?? new Date().toISOString()),
+          ];
+        } else {
+          values = spec.columns.map((col) => {
+            const raw = r[col] !== undefined ? r[col] : spec.defaults?.[col];
+            return toSqlValue(raw);
+          });
+        }
+        stmt.run(...(values as any[]));
+        n += 1;
+      }
+      imported[spec.key] = n;
+    }
+    d.exec("COMMIT");
+  } catch (err) {
+    try {
+      d.exec("ROLLBACK");
+    } catch {
+      /* ignore rollback failure */
+    }
+    // Make sure the schema/version stays healthy after a failed import.
+    try {
+      runMigrations(d);
+    } catch {
+      /* ignore */
+    }
+    throw err;
+  }
+  return { imported };
+}
+
 export function clearAll(): void {
   const d = getDb();
   d.exec(
-    "DELETE FROM coaches; DELETE FROM turns; DELETE FROM assessments; DELETE FROM placements; DELETE FROM sessions; DELETE FROM vocab; DELETE FROM kp_state; DELETE FROM kp; DELETE FROM doc_chunks; DELETE FROM docs; DELETE FROM voice_profiles;",
+    "DELETE FROM coaches; DELETE FROM turns; DELETE FROM assessments; DELETE FROM placements; DELETE FROM sessions; DELETE FROM vocab; DELETE FROM kp_state; DELETE FROM kp_embeddings; DELETE FROM kp; DELETE FROM doc_chunks; DELETE FROM docs; DELETE FROM voice_profiles;",
   );
   d.prepare("UPDATE settings SET value = ? WHERE key = 'activeDocId'").run(JSON.stringify(""));
 }

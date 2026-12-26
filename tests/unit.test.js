@@ -44,7 +44,7 @@ test("prompt: English scaffold mode mentions Chinese hints", () => {
 });
 
 test("prompt: catalogue integrity", () => {
-  assert.deepEqual(Object.keys(LANGS).sort(), ["en", "es"]);
+  assert.deepEqual(Object.keys(LANGS).sort(), ["en", "es", "fr", "ja"]);
   assert.equal(LANGS.es.defaultVariant, "es-ES");
   assert.ok(LANGS.es.variants.some((v) => v.code === "es-ES"));
   assert.ok(LANGS.en.variants.some((v) => v.code === "en-US"));

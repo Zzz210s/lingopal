@@ -5,6 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { ROOT } from "../server/config.ts";
+import { isBudgetExceeded, budgetMessage } from "../server/budget.ts";
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -67,6 +68,18 @@ class WsClient {
   }
 }
 
+test("budget: pure helpers", () => {
+  assert.equal(isBudgetExceeded(1, 0), false, "budget 0 = unlimited");
+  assert.equal(isBudgetExceeded(100, -5), false, "negative budget = unlimited");
+  assert.equal(isBudgetExceeded(0.99, 1), false);
+  assert.equal(isBudgetExceeded(1, 1), true, "reaching the budget counts as exceeded");
+  assert.equal(isBudgetExceeded(1.5, 1), true);
+  const msg = budgetMessage(1, 2);
+  assert.match(msg, /1\.00/);
+  assert.match(msg, /2\.00/);
+  assert.match(msg, /预算/);
+});
+
 test("e2e: mock voice session, settings, history, export, docs", async () => {
   const port = 19000 + Math.floor(Math.random() * 1000);
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "lingopal-e2e-"));
@@ -107,11 +120,15 @@ test("e2e: mock voice session, settings, history, export, docs", async () => {
 
     const meta = await (await fetch(`${base}/api/meta`)).json();
     assert.equal(meta.provider, "mock");
-    assert.equal(meta.version, "0.6.1");
+    assert.equal(meta.version, "0.7.0");
     assert.deepEqual(
       meta.systems.map((s) => s.id).sort(),
-      ["cambridge", "dele", "ielts"],
+      ["cambridge", "dele", "delf", "ielts", "jlpt", "siele", "toefl"],
     );
+    assert.equal(typeof meta.today.budgetExceeded, "boolean");
+    assert.equal(meta.today.dailyBudgetUsd, meta.settings.dailyBudgetUsd);
+    assert.ok(Array.isArray(meta.docs));
+    assert.ok(meta.docsQueue && Array.isArray(meta.docsQueue.queued));
     assert.ok(meta.systems.every((s) => Array.isArray(s.levels) && s.levels.length >= 5));
     assert.ok(Array.isArray(meta.langs));
     assert.ok(meta.langs.every((l) => Array.isArray(l.systems)));
@@ -222,12 +239,82 @@ test("e2e: mock voice session, settings, history, export, docs", async () => {
     assert.equal(list.sessions[0].turn_count, detail.turns.length);
     assert.equal(list.sessions[0].overall_score, detail.assessment.overall.score);
 
+    // History pagination + search: create a second session and verify limit/offset/q.
+    const sess2Res = await fetch(`${base}/api/sessions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ targetLang: "en", evalSystem: "ielts", level: "ielts-6.5", scenario: "restaurant" }),
+    });
+    assert.equal(sess2Res.status, 201);
+    const sess2 = await sess2Res.json();
+    assert.ok(sess2.session.id);
+
+    const page = await (await fetch(`${base}/api/sessions?limit=1&offset=0`)).json();
+    assert.equal(page.limit, 1);
+    assert.equal(page.offset, 0);
+    assert.equal(page.total, 2);
+    assert.equal(page.hasMore, true);
+    assert.ok(page.sessions.length <= 1);
+    const page2 = await (await fetch(`${base}/api/sessions?limit=1&offset=1`)).json();
+    assert.equal(page2.hasMore, false);
+    assert.equal(page2.sessions.length, 1);
+
+    const miss = await (await fetch(`${base}/api/sessions?q=${encodeURIComponent("不存在的关键字xyz")}`)).json();
+    assert.equal(miss.total, 0);
+    assert.equal(miss.sessions.length, 0);
+    const qEn = await (await fetch(`${base}/api/sessions?q=ielts`)).json();
+    assert.equal(qEn.total, 1);
+    assert.equal(qEn.sessions.length, 1);
+    assert.equal(qEn.sessions[0].id, sess2.session.id);
+    const qCafe = await (await fetch(`${base}/api/sessions?q=${encodeURIComponent("café")}`)).json();
+    assert.equal(qCafe.total, 1);
+    assert.equal(qCafe.sessions[0].id, sessionId);
+
     const vocab = await (await fetch(`${base}/api/vocab`)).json();
     assert.ok(Array.isArray(vocab.vocab));
 
     const dump = await (await fetch(`${base}/api/export`)).json();
+    assert.equal(dump.export_version, 2);
     for (const key of ["sessions", "turns", "coaches", "vocab", "docs", "kp", "assessments", "placements"]) {
       assert.ok(Array.isArray(dump[key]), `export has ${key}`);
+    }
+
+    // Backup export → clear sessions → import round-trip.
+    const clearBeforeImport = await fetch(`${base}/api/data/clear`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ scope: "sessions" }),
+    });
+    assert.equal(clearBeforeImport.status, 200);
+    assert.equal((await (await fetch(`${base}/api/sessions?limit=10`)).json()).sessions.length, 0);
+    const badImport = await fetch(`${base}/api/import`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ notASessionsArray: true }),
+    });
+    assert.equal(badImport.status, 400);
+    assert.ok((await badImport.json()).error);
+    const impRes = await fetch(`${base}/api/import`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(dump),
+    });
+    assert.equal(impRes.status, 200);
+    const imported = await impRes.json();
+    assert.equal(imported.ok, true);
+    assert.ok(imported.imported.sessions >= 2);
+    assert.ok(imported.backup === null || typeof imported.backup === "string");
+    const restored = await (await fetch(`${base}/api/sessions?limit=10`)).json();
+    assert.equal(restored.sessions.length, 2);
+    assert.ok(restored.sessions.some((s) => s.id === sessionId));
+    const detailRestored = await (await fetch(`${base}/api/sessions/${sessionId}`)).json();
+    assert.equal(detailRestored.turns.length, detail.turns.length);
+    const dump2 = await (await fetch(`${base}/api/export`)).json();
+    assert.equal(dump2.sessions.length, 2);
+    if (imported.backup) {
+      try {
+        fs.rmSync(path.join(ROOT, imported.backup), { force: true });
+      } catch {}
     }
 
     // Placement without a key → clean 400
@@ -270,7 +357,109 @@ test("e2e: mock voice session, settings, history, export, docs", async () => {
     console.error("--- server log ---\n" + serverLog);
     throw err;
   } finally {
-    child.kill();
+    const exit = new Promise((resolve) => child.once("exit", resolve));
+    child.kill("SIGTERM");
+    await Promise.race([exit, sleep(3000)]);
+    await sleep(100);
+    try {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    } catch {}
+  }
+});
+
+test("e2e: daily budget hard limit returns 402 and budget 0 disables it", async () => {
+  const port = 19000 + Math.floor(Math.random() * 1000);
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "lingopal-budget-"));
+  const dbFile = path.join(tmpDir, "budget.db");
+
+  // Seed today's spend before starting the server.
+  const db = await import("../server/db.ts");
+  db.initDb(dbFile);
+  const seeded = db.createSession({
+    target_lang: "es",
+    variant: "es-ES",
+    level: "dele-a2",
+    eval_system: "dele",
+    doc_id: "",
+    scenario: "cafe",
+    mode: "immersion",
+    provider: "mock",
+    model: "mock",
+    voice: "offline",
+    speed: 1,
+  });
+  db.addCost(seeded.id, 1);
+  db.closeDb();
+
+  const child = spawn(process.execPath, ["server/index.ts"], {
+    cwd: ROOT,
+    env: {
+      ...process.env,
+      PORT: String(port),
+      LINGOPAL_DB: dbFile,
+      VOICE_PROVIDER: "auto",
+      OPENAI_API_KEY: "",
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let serverLog = "";
+  child.stdout.on("data", (d) => (serverLog += d));
+  child.stderr.on("data", (d) => (serverLog += d));
+  const base = `http://127.0.0.1:${port}`;
+  try {
+    await waitUntil(async () => {
+      try {
+        return (await fetch(`${base}/api/health`)).ok;
+      } catch {
+        return false;
+      }
+    }, 15000);
+
+    const putBudget = await fetch(`${base}/api/settings`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ dailyBudgetUsd: 0.01 }),
+    });
+    assert.equal(putBudget.status, 200);
+    assert.equal((await putBudget.json()).dailyBudgetUsd, 0.01);
+
+    const blocked = await fetch(`${base}/api/sessions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ targetLang: "es", evalSystem: "dele", level: "dele-a2", scenario: "cafe" }),
+    });
+    assert.equal(blocked.status, 402);
+    const blockedBody = await blocked.json();
+    assert.equal(blockedBody.code, "budget_exceeded");
+    assert.match(blockedBody.error, /1\.00/);
+    assert.match(blockedBody.error, /0\.01/);
+
+    const meta = await (await fetch(`${base}/api/meta`)).json();
+    assert.equal(meta.today.budgetExceeded, true);
+    assert.equal(meta.today.dailyBudgetUsd, 0.01);
+
+    const putZero = await fetch(`${base}/api/settings`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ dailyBudgetUsd: 0 }),
+    });
+    assert.equal(putZero.status, 200);
+    const allowed = await fetch(`${base}/api/sessions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ targetLang: "es", evalSystem: "dele", level: "dele-a2", scenario: "cafe" }),
+    });
+    assert.equal(allowed.status, 201);
+    const meta2 = await (await fetch(`${base}/api/meta`)).json();
+    assert.equal(meta2.today.budgetExceeded, false);
+    assert.equal(meta2.today.dailyBudgetUsd, 0);
+  } catch (err) {
+    console.error("--- budget server log ---\n" + serverLog);
+    throw err;
+  } finally {
+    const exit = new Promise((resolve) => child.once("exit", resolve));
+    child.kill("SIGTERM");
+    await Promise.race([exit, sleep(3000)]);
     await sleep(100);
     try {
       fs.rmSync(tmpDir, { recursive: true, force: true });

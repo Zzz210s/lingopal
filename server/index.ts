@@ -1,6 +1,7 @@
 import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
+import { spawn } from "node:child_process";
 import { WebSocketServer } from "ws";
 import { ROOT, DOC_LIMITS, loadConfig, resolveProvider } from "./config.ts";
 import * as db from "./db.ts";
@@ -14,10 +15,20 @@ import {
   resolveLevelProfile,
   evalSystemForLevel,
   type EvalSystem,
+  type LangCode,
 } from "./prompt.ts";
-import { handleVoiceConnection, endVoiceSession, isVoiceActive, closeAllVoiceSessions } from "./hub.ts";
-import { chunkText, detectKind, parseDocument, startExtraction } from "./docs.ts";
+import {
+  handleVoiceConnection,
+  endVoiceSession,
+  isVoiceActive,
+  closeAllVoiceSessionsGracefully,
+  waitForPendingSessions,
+  activeVoiceCount,
+} from "./hub.ts";
+import { chunkText, detectKind, parseDocument, startExtraction, getQueueState, recoverStaleExtractions } from "./docs.ts";
 import { runPlacement } from "./assess.ts";
+import { isBudgetExceeded, budgetMessage } from "./budget.ts";
+import { log, logError } from "./logger.ts";
 import {
   sidecarHealth,
   sidecarTts,
@@ -31,9 +42,10 @@ import { textHeaders } from "./config.ts";
 const cfg = loadConfig();
 const provider = resolveProvider(cfg);
 const webDir = path.join(ROOT, "web");
-const VERSION = "0.6.1";
+const VERSION = "0.7.0";
 const DATA_DIR = path.join(ROOT, "data");
 const VOICES_DIR = path.join(DATA_DIR, "voices");
+const BACKUPS_DIR = path.join(DATA_DIR, "backups");
 
 /* Cached sidecar health / voices / model list (refreshed lazily). */
 let healthCache: { at: number; value: SidecarHealth | null } = { at: 0, value: null };
@@ -81,6 +93,52 @@ async function getLlmModels(force = false): Promise<string[]> {
     clearTimeout(timer);
   }
 }
+let sidecarSpawnAttempted = false;
+const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function maybeSpawnSidecar(): Promise<void> {
+  if (sidecarSpawnAttempted) return;
+  if (provider !== "local" || !cfg.sidecarAutostart) return;
+  sidecarSpawnAttempted = true;
+  try {
+    const existing = await getSidecarHealth(true);
+    if (existing) {
+      log("debug", "sidecar", "本地语音 sidecar 已在运行", { url: cfg.voiceSidecarUrl });
+      return;
+    }
+  } catch (err) {
+    logError("sidecar", err, { stage: "health_before_spawn" });
+  }
+  try {
+    const script = path.join(ROOT, "voice", process.platform === "win32" ? "start_voice.cmd" : "voice_server.py");
+    const child =
+      process.platform === "win32"
+        ? spawn("cmd.exe", ["/c", script], { detached: true, stdio: "ignore", windowsHide: true })
+        : spawn("python3", [script], { detached: true, stdio: "ignore" });
+    child.on("error", (err) => {
+      log("warn", "sidecar", "本地语音 sidecar 启动失败", { error: err instanceof Error ? err.message : String(err) });
+    });
+    child.unref();
+    log("info", "sidecar", "正在启动本地语音 sidecar", { script });
+  } catch (err) {
+    log("warn", "sidecar", "本地语音 sidecar 启动失败", { error: err instanceof Error ? err.message : String(err) });
+    return;
+  }
+  for (let attempt = 0; attempt < 10; attempt++) {
+    await sleep(2000);
+    try {
+      const health = await getSidecarHealth(true);
+      if (health?.ok) {
+        log("info", "sidecar", "本地语音 sidecar 已就绪", { url: cfg.voiceSidecarUrl });
+        return;
+      }
+    } catch (err) {
+      logError("sidecar", err, { stage: "health_poll", attempt });
+    }
+  }
+  log("warn", "sidecar", "本地语音 sidecar 启动超时（20s），仍不可用", { url: cfg.voiceSidecarUrl });
+}
+
 const VOICES = [
   { id: "marin", label: "Marin（推荐·自然）" },
   { id: "cedar", label: "Cedar（推荐·沉稳）" },
@@ -274,19 +332,24 @@ async function meta() {
     levels: LEVELS,
     settings,
     docs: db.listDocs(),
+    docsQueue: getQueueState(),
     voiceProfiles: db.listVoiceProfiles(),
     today: {
       minutes: Math.round(today.minutes * 10) / 10,
       costUsd: Math.round(today.costUsd * 1e4) / 1e4,
+      budgetExceeded: isBudgetExceeded(today.costUsd, settings.dailyBudgetUsd),
+      dailyBudgetUsd: settings.dailyBudgetUsd,
     },
   };
 }
 
 const server = http.createServer(async (req, res) => {
+  let method = req.method || "GET";
+  let pathname = "";
   try {
     const u = new URL(req.url || "/", "http://localhost");
-    const pathname = u.pathname;
-    const method = req.method || "GET";
+    pathname = u.pathname;
+    method = req.method || "GET";
 
     if (pathname.startsWith("/api/")) {
       if (!hostAllowed(req)) return sendJson(res, 403, { error: "forbidden host/origin" });
@@ -477,6 +540,17 @@ const server = http.createServer(async (req, res) => {
           else s.activeDocId = "";
         }
         db.saveSettings(s);
+        const today = db.todayUsage();
+        if (s.dailyBudgetUsd > 0 && isBudgetExceeded(today.costUsd, s.dailyBudgetUsd)) {
+          log("info", "http", "每日预算已超限，拒绝创建会话", {
+            todayCostUsd: today.costUsd,
+            dailyBudgetUsd: s.dailyBudgetUsd,
+          });
+          return sendJson(res, 402, {
+            error: budgetMessage(today.costUsd, s.dailyBudgetUsd),
+            code: "budget_exceeded",
+          });
+        }
         const row = db.createSession({
           target_lang: s.targetLang,
           variant: s.variant,
@@ -502,11 +576,26 @@ const server = http.createServer(async (req, res) => {
                   : "offline",
           speed: s.speed,
         });
+        log("info", "http", "会话已创建", {
+          sessionId: row.id,
+          provider,
+          targetLang: s.targetLang,
+          level: s.level,
+          scenario: s.scenario,
+        });
         return sendJson(res, 201, { session: row, provider, mock: provider === "mock" });
       }
       if (method === "GET" && pathname === "/api/sessions") {
-        const limit = Math.min(200, Math.max(1, Number(u.searchParams.get("limit")) || 50));
-        return sendJson(res, 200, { sessions: db.listSessions(limit) });
+        const rawLim = u.searchParams.get("limit");
+        const parsedLim = rawLim === null || rawLim.trim() === "" ? NaN : Number(rawLim);
+        const limit = Number.isFinite(parsedLim) ? Math.min(200, Math.max(1, Math.trunc(parsedLim))) : 30;
+        const rawOff = u.searchParams.get("offset");
+        const parsedOff = rawOff === null || rawOff.trim() === "" ? NaN : Number(rawOff);
+        const offset = Number.isFinite(parsedOff) && parsedOff > 0 ? Math.trunc(parsedOff) : 0;
+        const q = String(u.searchParams.get("q") || "").trim().slice(0, 100);
+        const sessions = db.listSessions({ limit, offset, q });
+        const total = db.countSessions(q);
+        return sendJson(res, 200, { sessions, total, limit, offset, hasMore: offset + sessions.length < total });
       }
       const mSession = pathname.match(/^\/api\/sessions\/([A-Za-z0-9-]+)$/);
       if (mSession && method === "GET") {
@@ -523,20 +612,23 @@ const server = http.createServer(async (req, res) => {
       }
       /* ---------------- documents ---------------- */
       if (method === "GET" && pathname === "/api/docs") {
-        return sendJson(res, 200, { docs: db.listDocs() });
+        return sendJson(res, 200, { docs: db.listDocs(), queue: getQueueState() });
       }
       if (method === "POST" && pathname === "/api/docs") {
         const filename = String(u.searchParams.get("name") || "document.txt").slice(0, 200);
         const mime = String(req.headers["content-type"] || "");
         if (!detectKind(filename, mime)) {
-          return sendJson(res, 400, { error: "不支持的文件类型：请上传 PDF、DOCX、TXT 或 Markdown 文件" });
+          return sendJson(res, 400, {
+            error: "不支持的文件类型：请上传 PDF、DOCX、EPUB、PPTX、TXT/Markdown/SRT/VTT 文件，或音频文件（需本地语音）",
+          });
         }
         const buf = await readRaw(req, DOC_LIMITS.maxBytes);
         if (!buf.length) return sendJson(res, 400, { error: "文件内容为空" });
         let parsed: Awaited<ReturnType<typeof parseDocument>>;
         try {
-          parsed = await parseDocument(filename, mime, buf);
+          parsed = await parseDocument(filename, mime, buf, cfg);
         } catch (err) {
+          logError("http", err, { stage: "parse_document", filename });
           return sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) });
         }
         const { text } = parsed;
@@ -546,6 +638,13 @@ const server = http.createServer(async (req, res) => {
         db.addDocChunks(doc.id, chunks);
         db.updateDoc(doc.id, { progress_total: chunks.length });
         startExtraction(doc.id, cfg);
+        log("info", "http", "文档已上传", {
+          docId: doc.id,
+          filename,
+          kind: parsed.kind,
+          chars: text.length,
+          chunks: chunks.length,
+        });
         return sendJson(res, 201, { doc: db.getDocRow(doc.id), chunk_count: chunks.length });
       }
       const mDoc = pathname.match(/^\/api\/docs\/([A-Za-z0-9-]+)$/);
@@ -579,16 +678,16 @@ const server = http.createServer(async (req, res) => {
         if (!cfg.openaiApiKey) return sendJson(res, 400, { error: "未配置 OPENAI_API_KEY：无法进行定级评估" });
         const body = await readJson(req);
         let transcript: { role: string; text: string }[] = [];
-        let lang: "en" | "es" = "en";
+        let lang: LangCode = "en";
         let system: EvalSystem = "ielts";
         if (typeof body.sessionId === "string") {
           const detail = db.getSessionDetail(body.sessionId);
           if (!detail) return sendJson(res, 404, { error: "session not found" });
           transcript = detail.turns.map((t) => ({ role: t.role, text: t.text }));
-          lang = detail.target_lang === "es" ? "es" : "en";
+          lang = (detail.target_lang in LANGS ? detail.target_lang : "en") as LangCode;
           system = (detail.eval_system as EvalSystem) || (evalSystemForLevel(detail.level) as EvalSystem) || systemsForLang(lang)[0];
         } else {
-          lang = body.targetLang === "es" ? "es" : "en";
+          lang = (typeof body.targetLang === "string" && body.targetLang in LANGS ? body.targetLang : "en") as LangCode;
           const sys = String(body.evalSystem || "");
           if (systemsForLang(lang).includes(sys as EvalSystem)) system = sys as EvalSystem;
           else system = systemsForLang(lang)[0];
@@ -602,11 +701,55 @@ const server = http.createServer(async (req, res) => {
           if (result.costUsd > 0 && typeof body.sessionId === "string") db.addCost(body.sessionId, result.costUsd);
           return sendJson(res, 200, { placement: result.payload, costUsd: result.costUsd });
         } catch (err) {
+          logError("http", err, { stage: "placement" });
           return sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) });
         }
       }
       if (method === "GET" && pathname === "/api/vocab") {
         return sendJson(res, 200, { vocab: db.listVocab(500) });
+      }
+      if (method === "POST" && pathname === "/api/import") {
+        const body = await readJson(req, 50_000_000);
+        if (!body || typeof body !== "object" || Array.isArray(body) || !Array.isArray((body as Record<string, unknown>).sessions)) {
+          return sendJson(res, 400, { error: "无效的备份文件：缺少 sessions 数组" });
+        }
+        const queue = getQueueState();
+        if (queue.running || queue.queued.length > 0 || activeVoiceCount() > 0) {
+          return sendJson(res, 409, { error: "有进行中的会话或文档处理任务，请结束后再导入备份" });
+        }
+        let backupRel: string | null = null;
+        let dbFile = "";
+        try {
+          dbFile = db.getDbFilePath();
+        } catch {
+          dbFile = "";
+        }
+        if (dbFile && dbFile !== ":memory:" && fs.existsSync(dbFile)) {
+          try {
+            fs.mkdirSync(BACKUPS_DIR, { recursive: true });
+            const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+            const backupFile = path.join(BACKUPS_DIR, `app-${stamp}.db`);
+            db.backupTo(backupFile);
+            backupRel = path.relative(ROOT, backupFile).replace(/\\/g, "/");
+          } catch (err) {
+            logError("http", err, { stage: "import_backup" });
+            return sendJson(res, 500, {
+              error: `备份当前数据库失败，已取消导入：${err instanceof Error ? err.message : String(err)}`,
+            });
+          }
+        }
+        try {
+          const result = db.importAll(body);
+          const st = db.getSettings(db.defaultSettings(cfg.voice, cfg.speed));
+          if (st.activeDocId && !db.getDocRow(st.activeDocId)) {
+            db.saveSettings({ ...st, activeDocId: "" });
+          }
+          log("info", "http", "备份导入完成", { imported: result.imported, backup: backupRel });
+          return sendJson(res, 200, { ok: true, imported: result.imported, backup: backupRel });
+        } catch (err) {
+          logError("http", err, { stage: "import" });
+          return sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) });
+        }
       }
       if (method === "GET" && pathname === "/api/export") {
         const data = JSON.stringify(db.exportAll(), null, 2);
@@ -643,6 +786,7 @@ const server = http.createServer(async (req, res) => {
     }
     res.writeHead(405, { "content-type": "text/plain; charset=utf-8" }).end("method not allowed");
   } catch (err) {
+    logError("http", err, { method, pathname });
     const status = (err as { status?: number }).status || 500;
     const msg = err instanceof Error ? err.message : String(err);
     if (!res.headersSent) sendJson(res, status, { error: msg });
@@ -657,10 +801,12 @@ server.on("upgrade", (req, socket, head) => {
   try {
     pathname = new URL(req.url || "/", "http://localhost").pathname;
   } catch {
+    log("debug", "ws", "拒绝 WebSocket 升级：URL 无效");
     socket.destroy();
     return;
   }
   if (pathname !== "/ws/voice" || !hostAllowed(req)) {
+    log("debug", "ws", "拒绝 WebSocket 升级：路径或来源不允许", { pathname });
     socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
     socket.destroy();
     return;
@@ -668,16 +814,19 @@ server.on("upgrade", (req, socket, head) => {
   const sid = new URL(req.url || "/", "http://localhost").searchParams.get("sessionId") || "";
   const row = /^[A-Za-z0-9-]{8,64}$/.test(sid) ? db.getSessionRow(sid) : undefined;
   if (!row) {
+    log("debug", "ws", "拒绝 WebSocket 升级：会话不存在", { pathname });
     socket.write("HTTP/1.1 404 Not Found\r\n\r\n");
     socket.destroy();
     return;
   }
   if (row.status === "ended" || row.ended_at) {
+    log("debug", "ws", "拒绝 WebSocket 升级：会话已结束", { sessionId: sid });
     socket.write("HTTP/1.1 409 Conflict\r\n\r\n");
     socket.destroy();
     return;
   }
   if (isVoiceActive(sid)) {
+    log("debug", "ws", "拒绝 WebSocket 升级：会话已有活动连接", { sessionId: sid });
     socket.write("HTTP/1.1 409 Conflict\r\n\r\n");
     socket.destroy();
     return;
@@ -688,12 +837,23 @@ server.on("upgrade", (req, socket, head) => {
 });
 
 server.on("error", (err) => {
+  logError("server", err, { stage: "server_error" });
   console.error("[server] error:", err.message);
   process.exitCode = 1;
 });
 
 const port = Number.isFinite(cfg.port) && cfg.port > 0 ? cfg.port : 8787;
 server.listen(port, cfg.host, () => {
+  const settings = db.getSettings(defaults);
+  const today = db.todayUsage();
+  log("info", "server", `服务已启动 v${VERSION}`, {
+    host: cfg.host,
+    port,
+    provider,
+    todayCostUsd: today.costUsd,
+    dailyBudgetUsd: settings.dailyBudgetUsd,
+    budgetExceeded: isBudgetExceeded(today.costUsd, settings.dailyBudgetUsd),
+  });
   console.log(`\n  本地 AI 口语陪练已启动  v${VERSION}`);
   console.log(`  → http://${cfg.host}:${port}`);
   console.log(
@@ -704,21 +864,63 @@ server.listen(port, cfg.host, () => {
         : "  → 引擎: 模拟模式（未检测到 OPENAI_API_KEY；在 .env 填入后重启即可启用真实语音）",
   );
   console.log("  按 Ctrl+C 退出\n");
+  void maybeSpawnSidecar();
+  recoverStaleExtractions(cfg);
 });
 
-function shutdown(): void {
-  try { closeAllVoiceSessions(); } catch { /* ignore */ }
-  for (const ws of wss.clients) {
-    try { ws.close(1001, "server shutting down"); } catch { /* ignore */ }
+let shuttingDown = false;
+async function shutdown(signal = "shutdown"): Promise<void> {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  log("info", "server", "收到退出信号，正在保存数据…", { signal });
+  const force = setTimeout(() => {
+    log("warn", "server", "退出超时，强制退出");
+    try {
+      db.closeDb();
+    } catch {
+      /* ignore */
+    }
+    process.exit(0);
+  }, 10_000);
+  force.unref();
+  try {
+    for (const ws of wss.clients) {
+      try {
+        ws.close(1000, "server shutting down");
+      } catch {
+        /* ignore */
+      }
+    }
+    await closeAllVoiceSessionsGracefully(6000);
+    await waitForPendingSessions(4000);
+    await new Promise<void>((resolve) => {
+      server.close(() => resolve());
+    });
+    try {
+      db.closeDb();
+    } catch (err) {
+      logError("server", err, { stage: "closeDb" });
+    }
+    log("info", "server", "数据已保存，服务已退出");
+  } catch (err) {
+    logError("server", err, { stage: "shutdown" });
+    try {
+      db.closeDb();
+    } catch {
+      /* ignore */
+    }
   }
-  server.close(() => {
-    try { db.closeDb(); } catch { /* ignore */ }
-    process.exit(0);
-  });
-  setTimeout(() => {
-    try { db.closeDb(); } catch { /* ignore */ }
-    process.exit(0);
-  }, 1500).unref();
+  process.exit(0);
 }
-process.on("SIGINT", shutdown);
-process.on("SIGTERM", shutdown);
+process.on("SIGINT", () => {
+  void shutdown("SIGINT");
+});
+process.on("SIGTERM", () => {
+  void shutdown("SIGTERM");
+});
+process.on("uncaughtException", (err) => {
+  logError("process", err, { event: "uncaughtException" });
+});
+process.on("unhandledRejection", (reason) => {
+  logError("process", reason, { event: "unhandledRejection" });
+});

@@ -1,6 +1,7 @@
 import { coachPrice, textHeaders } from "../config.ts";
 import { b64PcmToFloat, floatToPcm16, pcmToWav, sidecarAsr, sidecarTts } from "../tts.ts";
 import type { AdapterEvent, AdapterOptions, VoiceAdapter } from "./types.ts";
+import type { LangCode } from "../prompt.ts";
 
 /**
  * Local voice adapter (方案 A):
@@ -17,7 +18,7 @@ export interface LocalVoiceOptions extends AdapterOptions {
   sidecarUrl: string;
   ttsEngine: string; // kokoro | edge | xtts
   ttsVoice: string; // "" = engine default
-  langCode: string; // es | en
+  langCode: LangCode; // en | es | fr | ja
   variant: string; // es-ES | es-MX | en-US | en-GB ...
   refWav?: string; // XTTS clone reference audio
   modelDir?: string; // XTTS fine-tuned model directory

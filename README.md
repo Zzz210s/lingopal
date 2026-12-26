@@ -1,11 +1,14 @@
-# LingoPal · 本地 AI 口语陪练（英语 / 西班牙语）
+# LingoPal · 本地 AI 口语陪练（英语 / 西班牙语 / 法语 / 日语，v0.7.0）
 
 一个**本地运行**的实时语音口语陪练 Web 应用：浏览器开麦 → 你的电脑后端 → AI 实时语音对话。
-AI 以你选择的**评价体系与等级**（英语：IELTS / 剑桥；西班牙语：DELE）为准扮演陪练，
+AI 以你选择的**评价体系与等级**（英语：IELTS / Cambridge / TOEFL iBT；西班牙语：DELE / SIELE；法语：DELF/DALF；日语：JLPT 口语准备度）为准扮演陪练，
 **保证对话质量与等级真实匹配**；每轮结束在侧栏给出 ≤2 条纠错 + 1 条口头自然重述（不打断），
-对话中若上传了学习文档，AI 会自动覆盖文档内知识点并在结束时给出评估与覆盖度。
+对话中若上传了学习文档（PDF / DOCX / EPUB / PPTX / TXT / MD / SRT / VTT / 音频），AI 会自动覆盖文档内知识点并在结束时给出评估与覆盖度。
 
 > 设计评审文档：`PROPOSAL.md`（v0.2 基础方案）、`PROPOSAL-v0.3.md`（v0.4 评价体系 + 文档巩固方案）、`PROPOSAL-voice.md`（v0.6 本地语音方案）。
+> 评测体系中的 TOEFL iBT / SIELE / DELF/DALF / JLPT 口语准备度均为**本地模拟评估，非官方成绩**；JLPT 官方无口语考试，本项目以 0–5 模拟口语准备度。
+
+> **v0.7.0 重点**：每日预算**硬拦截**（HTTP 402 / WS `budget_exceeded`）、文档格式扩展与全局串行抽取队列、本地语音 sidecar 自动拉起与自检、SQLite 版本化迁移（v2 + `kp_embeddings`）、历史搜索分页与备份导入导出、前端 ES Modules 拆分、语义检索知识点（BM25 + 可选 embedding）、结构化日志与优雅退出、Playwright 冒烟测试。
 
 > **v0.6 本地语音**：对话内容可由 OpenCode Go 上**任一文字模型**生成（SSE 流式），语音识别用本机 **Qwen3-ASR**，语音合成可选 **Kokoro（本地）/ Edge TTS / XTTS（零样本克隆或语料微调）**——即「Go 套餐任一 AI 输出内容都能直接语音给你」。
 
@@ -13,7 +16,7 @@ AI 以你选择的**评价体系与等级**（英语：IELTS / 剑桥；西班�
 
 ## 1. 快速开始
 
-**环境要求**：Windows 10/11（或 macOS/Linux）、Node.js ≥ 22.18（本机 v26 验证）、一个现代浏览器（Chrome / Edge / Safari 新版，支持 WebSocket 与 AudioWorklet）。
+**环境要求**：Windows 10/11（或 macOS/Linux）、Node.js ≥ 24（`package.json` engines；本机 Node 26 直接运行 TypeScript）、一个现代浏览器（Chrome / Edge / Safari 新版，支持 WebSocket 与 AudioWorklet）。
 
 ```powershell
 cd D:\_APP\_program-LingoPal
@@ -27,11 +30,13 @@ npm start
 
 ```powershell
 voice\install_voice.cmd     # 一次性：创建 voice\.venv，装 PyTorch CUDA + Qwen3-ASR + Kokoro + Edge TTS，下载模型（约 3–4 GB）
-voice\start_voice.cmd       # 每次：启动本地语音服务 http://127.0.0.1:8178（识别 + 合成）
+voice\start_voice.cmd       # 可选：手动启动本地语音服务 http://127.0.0.1:8178（识别 + 合成；加 --quiet 静默）
 npm start                   # 启动 LingoPal 后端（也可直接双击项目根目录 LingoPal.cmd，一键启动语音 + 后端 + 浏览器）
 ```
 
-- 本地语音 sidecar 未启动时，后端会自动回退为「文字模式」（浏览器语音识别 + 浏览器朗读），不会报错。
+- **自动拉起 sidecar**：`VOICE_AUTOSTART` 默认开启（`1`）；当 `VOICE_PROVIDER=local` 且 sidecar `/health` 失败时，后端自动启动 `voice/start_voice.cmd`（Windows）或 `python3 voice/voice_server.py`，并轮询 health 最多 20 秒。设 `VOICE_AUTOSTART=0` 可关闭。手动自检：`voice\.venv\Scripts\python.exe voice\selftest_voice.py`，成功输出 `SELFTEST OK`。
+- 本地语音 sidecar 未启动且自动拉起失败时，后端会自动回退为「文字模式」（浏览器语音识别 + 浏览器朗读），不会报错。
+- sidecar 日志写入 `data/logs/voice-YYYY-MM-DD.log`（设 `VOICE_LOG_TO_FILE=0` 关闭），敏感信息自动脱敏。
 - 语音引擎 / 本地音色 / 对话模型在设置页选择；「音色库」里可上传参考音频做 **XTTS 零样本克隆**，或登记语料目录做 **XTTS 微调训练**（实验性，需 GPU）。
 
 ### 环境变量（`.env`，可选）
@@ -44,6 +49,7 @@ npm start                   # 启动 LingoPal 后端（也可直接双击项目�
 | `REALTIME_API_KEY` | 沿用 `OPENAI_API_KEY` | 仅实时语音使用的 Key；使用 OpenCode Go 等纯文字网关时需单独填写才能启用真实语音 |
 | `VOICE_PROVIDER` | `auto` | `auto`：有实时 Key 用 `openai`；只有文字 Key 用 `local`（本地语音：Qwen3-ASR + 本地 TTS，sidecar 未启动时自动回退文字模式）；都没有用 `mock`。可强制 `mock` / `text` / `local` / `openai` |
 | `VOICE_SIDECAR_URL` | `http://127.0.0.1:8178` | 本地语音 sidecar 地址（`voice/voice_server.py`） |
+| `VOICE_AUTOSTART` | `1` | 当 `VOICE_PROVIDER=local` 且 sidecar health 失败时自动拉起本地语音 sidecar（Windows 用 `voice/start_voice.cmd`）；`0` 关闭 |
 | `TTS_ENGINE` | `kokoro` | 默认语音合成引擎：`kokoro`（本地）/ `edge`（在线）/ `xtts`（克隆/训练音色） |
 | `TTS_VOICE` | 空（自动） | 默认本地音色（留空按引擎与语言自动选） |
 | `REALTIME_MODEL` | `gpt-realtime-2.1-mini` | 实时语音模型；可换 `gpt-realtime-2.1`（更贵、更聪明） |
@@ -51,15 +57,18 @@ npm start                   # 启动 LingoPal 后端（也可直接双击项目�
 | `TRANSCRIBE_LANGUAGES` | `en,es,zh` | 转写提示语言列表；留空则只用模型自动识别 |
 | `COACH_MODEL` | `gpt-4o-mini` | 文字教练模型（纠错 + 重述） |
 | `ASSESS_MODEL` | `gpt-5.4-mini` | 水平评估 / 定级模型（评估质量的关键） |
-| `EXTRACT_MODEL` | `gpt-5.4-mini` | 文档知识点抽取模型 |
+| `EXTRACT_MODEL` | `gpt-5.4-mini` | 文档/音频知识点抽取模型 |
 | `VOICE` | `marin` | 音色：`alloy ash ballad coral echo sage shimmer verse marin cedar`（推荐 `marin` / `cedar`） |
 | `VOICE_SPEED` | `1.0` | 0.25–1.5 |
 | `PORT` | `8787` | 只监听 `127.0.0.1`（或 `::1`），不对外暴露 |
 | `OPENAI_BASE_URL` | `https://api.openai.com/v1` | 兼容代理地址（教练 / 评估 / 抽取走这里） |
 | `OPENAI_REALTIME_URL` | `wss://api.openai.com/v1/realtime` | 兼容代理地址（语音走这里） |
 | `LINGOPAL_DB` | `<项目>/data/app.db` | SQLite 数据库文件（测试用） |
+| `LOG_LEVEL` | `info` | 日志级别：`debug` / `info` / `warn` / `error`；日志写入 `data/logs/app-YYYY-MM-DD.log` |
+| `LINGOPAL_LOG_DIR` | `<项目>/data/logs` | 覆盖日志输出目录（测试用） |
+| `EMBED_MODEL` | 空 | 设置后启用知识点 embedding 语义检索（需文字层接口支持 `/embeddings`）；不可用时自动回退 BM25 词法 |
 
-> **费用提醒**：实时语音按 token 计费（`gpt-realtime-2.1-mini` 约 $0.009/分钟音频往返，`gpt-realtime-2.1` 约 $0.03/分钟），另有转写约 $0.0045/分钟与教练/评估的小额费用。顶栏"今日"实时显示估算花费；在设置页可设**每日时长/预算**，到达后只提醒不强制中断。
+> **费用提醒**：实时语音按 token 计费（`gpt-realtime-2.1-mini` 约 $0.009/分钟音频往返，`gpt-realtime-2.1` 约 $0.03/分钟），另有转写约 $0.0045/分钟与教练/评估的小额费用。顶栏"今日"实时显示估算花费；在设置页可设**每日时长/每日预算（`dailyBudgetUsd`）**。预算为**硬限制**：今日花费达到预算后，`POST /api/sessions` 返回 HTTP 402 `{error, code:"budget_exceeded"}`；进行中的会话会收到 WS `{type:"budget_exceeded", dailyBudgetUsd, todayCostUsd}` 并自动结束（`session_ended`，`reason:"budget"`）；`dailyBudgetUsd<=0` 表示不限。顶栏花费胶囊会变黄提示（`#usagePill.warn`），结束面板也会提示预算原因。
 
 ### 使用 OpenCode Go（或其它 OpenAI 兼容文字网关）
 
@@ -71,7 +80,7 @@ OPENAI_BASE_URL=https://opencode.ai/inference/go/openai/v1
 COACH_MODEL=gpt-5.6-luna
 ASSESS_MODEL=gpt-5.6-luna
 EXTRACT_MODEL=gpt-5.6-luna
-# 本地语音（推荐）：运行 voice\start_voice.cmd 即可，无需 REALTIME_API_KEY
+# 本地语音（推荐）：无需 REALTIME_API_KEY；VOICE_AUTOSTART=1（默认）时后端自动拉起 voice\start_voice.cmd，也可手动运行
 # 或者填 OpenAI 官方 Key 使用 Realtime 全双工语音：
 # REALTIME_API_KEY=sk-...
 ```
@@ -79,20 +88,23 @@ EXTRACT_MODEL=gpt-5.6-luna
 - Go 网关要求每个请求带 `x-opencode-session` 与自定义 User-Agent，程序检测到 `opencode.ai/inference/go` 会自动附带。
 - 模型需选 Go 列表里声明支持 `responses` 的模型（如 `gpt-5.6-luna` / `gpt-6-luna` / `grok-4.7`）；`deepseek-*`、`glm-*` 等仅支持 `chat/completions`，不能用于教练/评估。
 - 没有实时语音 Key 时自动进入 **本地语音模式（`local`）**：你的语音由本机 **Qwen3-ASR**（`voice/voice_server.py`）识别，AI 回复由所选 Go 模型（设置页「对话模型」可任选 Go 列表中的模型）流式生成，再经 **Kokoro / Edge TTS / XTTS** 合成 24kHz PCM 回传浏览器播放——任一 Go 模型的输出都能直接语音给你。
-- 若 sidecar 未启动（未运行 `voice\start_voice.cmd`），自动回退为 **文字模型语音模式（`text`）**：浏览器 `speechSynthesis` 朗读 + Web Speech API 识别（推荐 Chrome / Edge）。
+- 若 sidecar 未启动（且 `VOICE_AUTOSTART=0` 关闭自动拉起或启动失败），自动回退为 **文字模型语音模式（`text`）**：浏览器 `speechSynthesis` 朗读 + Web Speech API 识别（推荐 Chrome / Edge）。
 - 对话、教练纠错、水平评估、定级、文档知识点抽取均为真实模型结果；语音识别/合成语言跟随当前语言变体（如 `es-ES` / `en-US`）。
 - 想要全双工实时语音：在 `platform.openai.com` 申请 Key 填入 `REALTIME_API_KEY`（约 $0.009/分钟，最省）；或给 OpenCode Zen 充值余额后用 `gpt-live-1`（约 $0.05/分钟音频输入，需另接 GPT-Live 协议适配器，尚未实现）。
 
-### 本地语音与音色库（v0.6）
+### 本地语音与音色库（v0.6 / v0.7）
 
-- **语音识别**：Qwen3-ASR-0.6B（本机 GPU/CPU，支持 30 种语言，含中/英/西）。
+- **语音识别**：Qwen3-ASR-0.6B（本机 GPU/CPU，支持 30 种语言，含中/英/西/法/日）。
 - **语音合成**（设置页「语音合成引擎」切换）：
-  - `kokoro`：Kokoro-82M ONNX 本地推理，零费用、低延迟，内置多语言音色（es: `ef_dora` 等 / en: `af_heart` 等）。
-  - `edge`：Microsoft Edge 神经网络音色（在线、免费、音质最自然，需联网）。
+  - `kokoro`：Kokoro-82M ONNX 本地推理，零费用、低延迟，内置多语言音色（es / en / zh / fr / ja）。
+  - `edge`：Microsoft Edge 神经网络音色（在线、免费、音质最自然，需联网；支持 es / en / zh / fr / ja）。
   - `xtts`：XTTS-v2 零样本克隆（上传 6–15 秒参考音频即可模仿音色）或语料微调（登记 `metadata.csv + wavs/` 目录，在 GPU 上训练专属音色，实验性，见 `voice/train_xtts.py`）。
 - **对话模型**：设置页「对话模型」下拉列出 OpenCode Go 全部可用模型（也可填任意 OpenAI 兼容 `/responses` 模型），每轮都走流式生成；`gpt-5.6-luna` 等支持 responses 的模型为默认。
 - **朗读按钮**：教练纠错、生词、历史记录、生词本里的任意句子都可点 🔊 用当前引擎朗读。
-- **sidecar 接口**（`http://127.0.0.1:8178`，仅本机）：`GET /health`、`GET /voices`、`POST /asr?lang=es`、`POST /tts`、`POST /train`、`GET /train/status`。
+- **sidecar 接口**（`http://127.0.0.1:8178`，仅本机）：`GET /health`、`GET /voices`、`POST /asr?lang=es`、`POST /asr_file`（任意常见音频格式，≤25MB，自动解码识别）、`POST /tts`、`POST /train`、`GET /train/status`。
+- **health 字段**：`ok`、`port`、`pid`、`asr_ready`、`tts_ready`、`models_loaded`，以及 `asr{model,present,loaded,loading,error,device}`、`tts{kokoro,edge,xtts}`；可用的 TTS 引擎与语言列表见 `GET /api/meta` 的 `localVoice.engines` / `localVoice.langs`。
+- **自检与日志**：`voice\.venv\Scripts\python.exe voice\selftest_voice.py` 输出 `SELFTEST OK`；sidecar 日志写入 `data/logs/voice-YYYY-MM-DD.log`（`VOICE_LOG_TO_FILE=0` 关闭），敏感信息自动脱敏。
+- **自动拉起**：`VOICE_AUTOSTART=1`（默认）时，后端起服务后若 provider=`local` 且 health 失败，会自动启动 sidecar 并轮询 health 20 秒；`voice/start_voice.cmd` 支持 `--quiet`。
 - **模型位置**：`voice/models/Qwen3-ASR-0.6B`、`voice/models/kokoro`、`voice/models/xtts_v2`；克隆参考音频保存在 `data/voices/`。
 - **本机实测**（RTX 3060 Laptop 6GB）：Qwen3-ASR-0.6B 首句约 7 秒（含预热），之后 2.7 秒西语语音约 0.6 秒识别完成；Kokoro 西语一句约 1–3 秒合成；Edge TTS 约 3 秒。完整链路（识别 → gpt-5.6-luna 回复 → TTS 播放 → 教练 → 评估）已用真实 Go Key 跑通。
 
@@ -101,38 +113,46 @@ EXTRACT_MODEL=gpt-5.6-luna
 ## 2. 怎么用
 
 1. 点「设置」选择：
-   - **学习语言**：英语（English）或西班牙语（Español）
-   - **评价体系**：英语 → `IELTS` 或 `Cambridge`；西班牙语 → `DELE`
-   - **等级**：如 `IELTS 6.5`、`Cambridge B2`、`DELE A2`（点"定级自测"可让 AI 根据你的口头自我介绍推荐等级）
-   - 变体（en-US / en-GB、es-ES / es-419 / es-MX）、场景、模式（沉浸 / 脚手架）、单次时长、每日时长/预算
+   - **学习语言**：英语（English）、西班牙语（Español）、法语（Français，`fr-FR`）、日语（日本語，`ja-JP`）
+   - **评价体系**：英语 → `IELTS` / `Cambridge` / `TOEFL iBT`；西班牙语 → `DELE` / `SIELE`；法语 → `DELF/DALF`；日语 → `JLPT 口语准备度`
+   - **等级**：如 `IELTS 6.5`、`Cambridge B2`、`TOEFL 24`、`DELE A2`、`SIELE B1`、`DELF B2`、`JLPT N3`（点"定级自测"可让 AI 根据你的口头自我介绍推荐等级；跨语言/体系切换时按 CEFR 映射）
+   - 变体（en-US / en-GB、es-ES / es-419 / es-MX、fr-FR、ja-JP）、场景、模式（沉浸 / 脚手架）、单次时长、每日时长/每日预算（`dailyBudgetUsd` 超限会拦截新会话并自动结束当前会话）
    - 可选：从「学习文档」下拉选择已就绪的文档作为本次练习的知识点范围
-2. 点「开始练习」：允许麦克风后 AI 先开口打招呼，然后自由对话；**直接开口说话**即可，AI 检测到你说话会自动停止并回应。
+2. 点「开始练习」：允许麦克风后 AI 先开口打招呼，然后自由对话；**直接开口说话**即可，AI 检测到你说话会自动停止并回应。静音按钮会真正切换音轨 `track.enabled`（断麦）。
 3. 每轮结束右侧出现「教练反馈」卡片（≤2 条纠错 + 中文翻译 + 新词 + 下一句提示）；口语里 AI 会把你的错误**自然重述**进它的回答，不打断你。
-4. 随时可打字：底部输入框输入英文/西班牙语后回车（作为"你的一句话"参与对话）。
-5. 点「结束」：显示本次**水平评估**（按所选体系的评分维度 + 是否达到所选等级 + 优势/下一步）与**文档知识点覆盖度**，并写入历史。
+4. 随时可打字：底部输入框输入目标语言或中文/任意文字后回车（作为"你的一句话"参与对话）。
+5. 点「结束」（或时长/预算耗尽自动结束）：显示本次**水平评估**（按所选体系的评分维度 + 是否达到所选等级 + 优势/下一步）与**文档知识点覆盖度**，并写入历史；预算耗尽结束时面板会提示预算原因。
 
 ### 评价体系与水平契约
 
-| 语言 | 体系 | 级别（共 19 个） | 评分维度（AI 评估依据） |
-|---|---|---|---|
-| 英语 | IELTS | 4.0 / 4.5 / 5.0 / 5.5 / 6.0 / 6.5 / 7.0 / 7.5 / 8.0 / 8.5 / 9.0 | 流利与连贯、词汇、语法多样与准确、发音（由转写推断，注明局限） |
-| 英语 | Cambridge | A2 Key / B1 Preliminary / B2 First / C1 Advanced / C2 Proficiency | 语法与词汇、语篇管理、发音、互动沟通 + 整体表现（0–5，3 分为本级通过） |
-| 西班牙语 | DELE | A1 / A2 / B1 / B2 / C1 / C2 | 连贯、流利、准确、范围（各 0–3，2 分为本级达标；整体 40% + 分析 60%） |
+共 **7 套体系、40 个级别**（代码如 `ielts-6.5`、`delf-b2`、`jlpt-n3`）。以下均为本地**模拟评估，非官方成绩**：
 
-**水平质量如何保证（五层）**：
+| 语言 | 体系 | 级别代码 / 范围 | 评分维度与通过参考 |
+|---|---|---|---|
+| 英语 | IELTS | `ielts-4.5` ~ `ielts-8.0`（4.5/5.0/5.5/6.0/6.5/7.0/7.5/8.0，共 8 级） | 0–9（0.5 步进），6.5 为教学通过参考；流利与连贯、词汇资源、语法多样性与准确性、发音（由转写推断，注明局限） |
+| 英语 | Cambridge | `cambridge-a2` / `b1` / `b2` / `c1` / `c2`（5 级） | 0–5（0.5 步进，3 分为本级通过）：语法与词汇、话语组织、发音、互动交流 |
+| 英语 | TOEFL iBT | `toefl-14` / `17` / `20` / `24` / `27`（5 级） | 0–30（1 分步进），20 分为常见目标参考线（示意）；话题展开、表达/流利、语言运用 |
+| 西班牙语 | DELE | `dele-a1` ~ `dele-c2`（6 级） | 0–3（0.25 步进，2 分为本级达标；整体 40% + 分析 60%）：连贯、流利、正确性、语言广度 |
+| 西班牙语 | SIELE | `siele-a1` ~ `siele-c1`（5 级） | 0–250（1 分步进），125 分仅为教学参考线（官方无及格线）；连贯、流利、正确性、语言广度 |
+| 法语 | DELF/DALF | `delf-a1` / `a2` / `b1` / `b2` / `dalf-c1` / `dalf-c2`（6 级） | 0–25（0.5 步进，12.5 分为 50% 通过线）：连贯、词汇广度、语法准确、发音 |
+| 日语 | JLPT 口语准备度 | `jlpt-n5` ~ `jlpt-n1`（5 级） | 0–5（0.5 步进，3 分为教学参考）；流利与连贯、词汇、语法、发音。**模拟口语准备度，官方 JLPT 无口语考试** |
+
+**水平质量如何保证（六层）**：
 
 1. **水平契约注入系统提示**：每次会话把所选等级的官方"能做什么/不能做什么"（CEFR + 该体系该级别的任务复杂度、句法、词汇、语速、错误容忍度）写进实时模型指令，并明确"若学习者明显低于该级别，把语言收在本级边界内但保持自然；若高于则跟上其水平"。
 2. **轮末自查信号**：文字教练每轮返回 `level_signal`（on / above / below），低于本级时侧栏提示"下一轮可适当降低难度"。
 3. **会话结束正式评估**：用 `ASSESS_MODEL` 依据该体系官方评分维度对全部对话打分、给出 `estimated_level` 与是否通过所选等级（写入历史，可对比趋势）。
 4. **定级自测**：用目标语言说一段自我介绍，AI 按目标体系推荐等级（需真实 Key）。
-5. **质量评测脚本**：`npm run eval-levels` 用同一段考生答案分别按 3 个不同级别（IELTS 5.0/6.5/8.0、Cambridge B1/B2/C1、DELE A2/B2/C1）评估，校验"低水平答案不会在高级别通过、高水平答案不会在低级别被低估"，验证评分区分度（成本几分钱）。
+5. **跨语言 CEFR 映射**：切换学习语言/评价体系时，按 CEFR 等级映射到目标体系最接近的级别（`normalizeLevelCode` / `mapCefrLike`），不信任前端传入的原始等级代码。
+6. **质量评测脚本**：`npm run eval-levels` 用同一段考生答案分别按多个级别评估，校验"低水平答案不会在高级别通过、高水平答案不会在低级别被低估"，验证评分区分度（成本几分钱）。当前内置 IELTS / Cambridge / DELE 三套样例，其余体系复用同一评分/解析链路。
 
 > 模型无法物理约束，以上是工程上能做的"硬约束 + 可审计"闭环：提示契约 → 逐轮信号 → 终局评分 → 定级 → 评测脚本。
 
 ### 学习文档巩固
 
-- 支持上传 **`.txt` / `.md` / `.pdf` / `.docx`**（≤10MB，≤30 万字），后端抽取文本并切成片段，用 `EXTRACT_MODEL` 抽取**知识点**（vocabulary / grammar / phrase，含中文释义、例句、笔记；最多 400 条），抽取失败会重试，未配 Key 时文档标记为"抽取失败"并给出原因。
-- 会话开始时按优先级（未掌握 → 学习中 → 间隔复习到期）选出最多 8 条知识点（"知识点窗口"）注入实时模型指令；每轮教练返回 `kp_used` 后更新掌握度（**答对 2 次且跨 2 个会话**才算掌握，否则 1–2 天后复习），并自动刷新窗口（文档就绪前开始的会话会自动接入）。
+- 支持上传 **PDF / DOCX / EPUB / PPTX / TXT / MD / SRT / VTT** 以及音频 **WAV / MP3 / M4A / OGG / FLAC**（单文件 ≤10MB，≤30 万字；音频经 `POST /api/docs` 上传后走本地语音 sidecar `POST /asr_file` 转写，sidecar 自身上限 25MB，需 sidecar 可用）。后端抽取文本并切成片段，用 `EXTRACT_MODEL` 抽取**知识点**（vocab / grammar / phrase，含中文释义、例句、笔记），每份文档最终合并上限 **80 条**；抽取失败会重试，未配 Key 时文档标记为"抽取失败"并给出原因。
+- **全局串行抽取队列**：知识点抽取按文档全局排队（并发 = 1），排队中文档状态为 `queued`（界面标签"等待中"）；`GET /api/docs` 返回 `{docs, queue}`，`GET /api/meta` 返回 `docsQueue`。单份文档内部按块并发（2）抽取，但文档之间串行，避免多个大文件同时占用模型配额。
+- **知识点窗口与语义检索**：会话开始时由 `rankFocusKps(docId, {limit: 7, recentText})` 混合 **BM25 词法相关性 + 掌握度权重**（未掌握/未接触优先，其次学习中，已掌握降权）选出最多 **7 条**知识点注入实时模型指令，并在连接建立时与每轮 `kp_used` 落库后异步刷新。配置 `EMBED_MODEL` 且文字层 API 支持 `/embeddings` 时叠加 embedding 余弦相似度，结果缓存于 `kp_embeddings`；接口失败自动回退纯词法。每轮教练返回 `kp_used` 后更新掌握度（**答对 2 次且跨 2 个会话**才算掌握，否则 1–2 天后复习），文档就绪前开始的会话会自动接入。
 - 会话中侧栏显示文档覆盖度徽标（掌握 / 总数），结束时显示本次评估 + 覆盖度（已巩固 / 学习中 / 未涉及）。
 
 ---
@@ -143,27 +163,31 @@ EXTRACT_MODEL=gpt-5.6-luna
 浏览器 (web/)                      本机后端 (server/, Node + TypeScript 直跑)
 ┌───────────────────────┐        ┌──────────────────────────────────────────────┐
 │ index.html / styles.css│        │ index.ts  HTTP API + 静态文件 + WS 升级       │
-│ app.js  界面/状态机     │ HTTP   │ db.ts     SQLite（node:sqlite 内置）           │
-│ pcm-worklet.js 采 PCM  │──────▶│ hub.ts    每连接会话状态机：草稿/落库/教练/评估  │
-│ AudioContext 24k 播放  │  WS    │ adapters/ openai.ts（Realtime）| local.ts（本机语音）| textchat.ts | mock.ts │
-└───────────────────────┘        │ coach.ts  文字教练 / 转写文本抽取              │
-                                 │ assess.ts 水平评估 / 定级（Responses API）     │
-                                 │ docs.ts   文档解析 / 切块 / 知识点抽取          │
+│ app.js  入口（1 行）    │ HTTP   │ db.ts     SQLite（node:sqlite，schema v2）     │
+│ js/*.js ES Modules     │──────▶│ hub.ts    每连接会话状态机：草稿/落库/教练/评估  │
+│ pcm-worklet.js 采 PCM  │  WS    │ adapters/ openai.ts | local.ts | textchat.ts | mock.ts │
+│ AudioContext 24k 播放  │        │ coach.ts / assess.ts  教练与评估（Responses API）│
+└───────────────────────┘        │ docs.ts   文档解析（多格式）/ 队列 / 知识点抽取 │
+                                 │ retrieval.ts 知识点 BM25 + 可选 embedding     │
                                  │ prompt.ts 语言/体系/级别/场景目录 + 指令构建    │
+                                 │ budget.ts / logger.ts 预算硬限制与脱敏日志     │
                                  │ config.ts 配置、价格表、费用估算               │
                                  └───────────────────┬──────────────────────────┘
                                                      │ WSS
                                      OpenAI Realtime API（gpt-realtime-2.1-mini）
-                                     OpenAI Responses API（教练 / 评估 / 抽取 / 对话）
+                                     OpenAI Responses API（教练 / 评估 / 抽取 / 对话 / embeddings）
                                                      │ HTTP
-                                     voice/voice_server.py（本机 127.0.0.1:8178）
+                                     voice/voice_server.py（本机 127.0.0.1:8178，可自动拉起）
                                      Qwen3-ASR 识别 · Kokoro / Edge / XTTS 合成
 ```
 
-- **音频**：浏览器麦克风采集 24kHz 16-bit PCM 单声道 → base64 通过 WS 发后端 → 后端转发给 Realtime；模型输出 24kHz PCM → 前端用 `AudioBufferSourceNode` 排程无缝播放（客户端收到 `response.output_audio.delta` 即播，`response.output_audio_transcript.delta` 实时显示字幕）。
+- **前端模块**：`web/app.js` 只有一行入口 `import "./js/main.js"`；其余拆分到 `web/js/`：`core.js`（状态/API/工具/用量）、`audio.js`（采集/播放/打断）、`tts.js`（朗读/TTS/音色）、`recognition.js`（浏览器识别）、`chat.js`（对话渲染/输入）、`docs.js`（文档/进度）、`history.js`（历史搜索分页 + 备份导入导出）、`session.js`（会话生命周期/结束面板）、`setup.js`（设置/体系/等级）、`main.js`（初始化与事件绑定）。
+
+- **音频**：浏览器麦克风采集 24kHz 16-bit PCM 单声道 → base64 通过 WS 发后端 → 后端转发给 Realtime；模型输出 24kHz PCM → 前端用 `AudioBufferSourceNode` 排程无缝播放（客户端收到 `response.output_audio.delta` 即播，`response.output_audio_transcript.delta` 实时显示字幕）。静音功能通过切换 `track.enabled` 真正断麦。
 - **本地打断**：前端按已播放时长估算 `audioEndMs`，检测到用户开口（RMS 阈值）立即停止播放并向 Realtime 发 `response.cancel` + `conversation.item.truncate`（`content_index:0`，`audio_end_ms` 为已播放毫秒数），后端把被打断的轮次标记为 `interrupted`。
 - **API Key 只在后端**：浏览器只连本机 WS/HTTP，不接触 Key；静态文件目录已做路径穿越防护；Host/Origin 校验防 DNS 重绑定。
 - **轮次落库**：Realtime 不提供历史 → 每轮结束后端用草稿对象组装 `{userText, assistantText}` 写入 SQLite；用户语音转写与 AI 输出转写均来自 Realtime 事件（服务端转写，前端只显示）。
+- **日志与退出**：`LOG_LEVEL` 控制 `data/logs/app-YYYY-MM-DD.log`；`LINGOPAL_LOG_DIR` 可覆盖目录。SIGINT/SIGTERM 触发异步关闭（等待活跃会话落库与 pending 评估，10 秒保底），`uncaughtException`/`unhandledRejection` 记日志。
 
 ### WebSocket 协议（`/ws/voice?sessionId=<id>`）
 
@@ -192,41 +216,50 @@ EXTRACT_MODEL=gpt-5.6-luna
 | `speech_started` / `speech_stopped` | `itemId` | 服务端 VAD 事件 |
 | `turn_saved` | `turnId, userTurnId, assistantTurnId, userText, assistantText, interrupted` | 一轮已落库 |
 | `coach` / `coach_error` | `turnId, data` / `turnId, message` | 教练反馈（含 `level_signal`, `kp_used`）/ 失败 |
-| `focus` | `kps[]` | 知识点窗口刷新 |
+| `focus` | `kps[], coverage` | 知识点窗口刷新 |
 | `doc_progress` | `doc` | 文档抽取进度 |
 | `usage` | `costUsd, todayMinutes, todayCostUsd, dailyBudgetUsd, dailyMinutes, budgetExceeded` | 用量与预算 |
+| `budget_exceeded` | `dailyBudgetUsd, todayCostUsd` | 今日预算超限：会话自动结束（随后 `session_ended`，`reason:"budget"`） |
 | `time_up` | — | 到达单次时长（随后自动结束并评估） |
 | `assessment` | `data, system, level, doc_coverage` | 水平评估结果 |
 | `assessment_skipped` / `assessment_error` | `reason` / `message` | 评估跳过（模拟模式等）/ 失败 |
-| `session_ended` | `reason, doc_coverage` | 会话结束（随后服务端关闭连接） |
+| `session_ended` | `reason, doc_coverage` | 会话结束（`reason` 如 `stop` / `budget` / `time_up`；随后服务端关闭连接） |
 | `upstream_closed` / `error` | `message` / `message, code` | 上游断开 / 错误 |
 
 ### HTTP API（仅 127.0.0.1）
 
 | 方法 & 路径 | 说明 |
 |---|---|
-| `GET /api/health` | `{ok, version, provider}` |
-| `GET /api/meta` | 前端启动数据：版本、引擎、模型、音色、语言/变体、体系与等级（含官方描述与维度）、场景、设置、今日用量、文档列表、已抽取知识点 |
-| `GET /api/settings` · `PUT /api/settings` | 读取 / 校验并保存设置（评价体系感知的等级校验与映射） |
-| `POST /api/sessions` | 保存设置并创建会话（body: settings 字段 + `voice`；若 `docId` 就绪则绑定）→ `{session, provider, mock}` |
-| `GET /api/sessions?limit=` | 历史列表（含轮数、平均分、评估概要） |
+| `GET /api/health` | `{ok, version, provider, hasKey}` |
+| `GET /api/meta` | 前端启动数据：版本、引擎、模型、音色、语言/变体、体系与等级（含官方描述、维度与级别配置）、场景、设置、今日用量（含预算是否超限）、文档列表、文档队列 `docsQueue`、本地语音引擎/语言、已抽取知识点 |
+| `GET /api/settings` · `PUT /api/settings` | 读取 / 校验并保存设置（评价体系感知的等级校验与 CEFR 映射） |
+| `POST /api/sessions` | 保存设置并创建会话（body: settings 字段 + `voice`；若 `docId` 就绪则绑定）→ `{session, provider, mock}`；今日预算已达上限返回 **HTTP 402** `{error, code:"budget_exceeded"}` |
+| `POST /api/sessions/:id/end` | 结束指定活跃会话（触发评估落库）→ `{ok:true}` |
+| `GET /api/sessions?limit=30&offset=0&q=` | 历史分页/搜索（`limit` 1..200，默认 30；`q` 匹配语言/等级/场景/模型/首句）→ `{sessions, total, limit, offset, hasMore}`；每条含轮数、平均分、评估概要 |
 | `GET /api/sessions/:id` | 会话详情（扁平 SessionRow + `turns[]`（含 coach）+ `assessment` + `doc_coverage`） |
-| `GET /api/docs` | 文档列表（含覆盖度、抽取进度） |
-| `POST /api/docs?name=&title=` | 上传原始字节（body 为文件内容，`Content-Type` 任意）→ `{doc, chunk_count}`；文本立即抽取，PDF/DOCX 后台抽取 |
+| `GET /api/docs` | 文档列表与抽取队列：`{docs, queue}`（`queue: {running, queued}`；排队文档状态 `queued`） |
+| `POST /api/docs?name=&title=` | 上传原始字节（body 为文件内容，`Content-Type` 任意；≤10MB、≤30 万字）→ `{doc, chunk_count}`；支持 PDF/DOCX/EPUB/PPTX/TXT/MD/SRT/VTT 与音频 WAV/MP3/M4A/OGG/FLAC（音频经本地 sidecar `POST /asr_file` 转写）；文本立即抽取，其余入全局串行队列（并发 1），排队状态 `queued` |
 | `GET /api/docs/:id` | 文档详情（含 `coverage`, `chunk_count`, `kps`） |
 | `DELETE /api/docs/:id` | 删除文档及其知识点 |
 | `POST /api/docs/:id/retry` | 重试抽取 |
-| `POST /api/placement` | 定级自测（body: `{targetLang, evalSystem, text}`；需真实 Key）→ `{placement, costUsd}` |
+| `GET /api/voices` | 本地 sidecar 健康与音色列表 |
+| `GET /api/models` | 文字层可用模型列表（`?refresh=1` 强制刷新） |
+| `POST /api/tts` | 文本转语音（返回 `audio/pcm`，使用当前引擎/音色） |
+| `GET /api/voice-profiles` · `POST /api/voice-profiles` · `DELETE /api/voice-profiles/:id` · `POST /api/voice-profiles/:id/train` | XTTS 克隆/训练音色档案管理与训练任务 |
+| `POST /api/placement` | 定级自测（body: `{targetLang, evalSystem, transcript}` 或 `{sessionId}`；需真实 Key）→ `{placement, costUsd}` |
 | `GET /api/vocab` | 词汇本 |
-| `GET /api/export` | 导出全部数据 JSON（含 `exported_at, settings, sessions, turns, coaches, vocab, docs, kp, assessments, placements`） |
+| `GET /api/export` | 导出全部数据 JSON（`export_version: 2`、`schema_version: 2`，含 settings、sessions、turns、coaches、vocab、docs、doc_chunks、kp、kp_state、assessments、placements、voice_profiles 等；向量缓存 `kp_embeddings` 不导出） |
+| `POST /api/import` | 导入备份（JSON body ≤50MB）：校验后先用 SQLite `VACUUM INTO` 把当前 DB 备份为一致性快照 `data/backups/app-<时间戳>.db`（含 WAL 中刚提交的数据），再在事务中合并导入 → `{ok, imported, backup}`；导入后若 `activeDocId` 指向不存在的文档会清空；有活跃会话/文档任务时 409 |
 | `POST /api/data/clear` | `{scope:"sessions"}` 清会话与评估（保留词汇/文档）；`{scope:"all"}` 清空全部（含文档与知识点） |
+| `GET /api/coach-prompts` | 返回当前教练/转写/评估/抽取模型信息 |
 | `GET /ws/voice?sessionId=` | WebSocket 升级（`Sec-WebSocket-Protocol: lingopal` 可选） |
 
 ### 数据表（SQLite，`data/app.db`）
 
-- `settings(key, value_json)` · `sessions(id, started_at, ended_at, target_lang, variant, level, eval_system, scenario, mode, voice, model, provider, doc_id, status, cost_usd, duration_ms)` · `turns(id, session_id, idx, role, text, interrupted, audio_ms, created_at)` · `coaches(id, session_id, turn_id, corrections_json, translation_zh, new_vocab_json, next_hint_zh, level_signal, kp_used_json, created_at)` · `vocab(term, lang, meaning_zh, example, first_seen, count)`
-- `docs(id, title, kind, filename, char_count, status, error, chunk_count, created_at, extracted_at)` · `doc_chunks(id, doc_id, idx, text)` · `kp(id, doc_id, term, kind, meaning_zh, example, note, created_at)` · `kp_state(kp_id, status, productions, correct, sessions_seen, last_seen, next_review)` · `assessments(id, session_id, system, level_code, payload_json, cost_usd, created_at)` · `placements(id, target_lang, system, transcript, payload_json, cost_usd, created_at)`
-- 旧库自动迁移（`ALTER TABLE ... ADD COLUMN`）。
+- 版本化迁移：`PRAGMA user_version`，当前 `SCHEMA_VERSION = 2`；旧库（v0/未版本化）自动升级且幂等（v1 建表 + `ALTER TABLE ... ADD COLUMN`；v2 建 `kp_embeddings` 向量缓存）。
+- `settings(key, value_json)` · `sessions(id, target_lang, variant, level, scenario, mode, provider, model, voice, speed, started_at, ended_at, cost_usd, status, summary, eval_system, doc_id)` · `turns(id, session_id, idx, role, text, interrupted, audio_ms, ts)` · `coaches(id, session_id, turn_id, original, corrections_json, translation_zh, new_vocab_json, next_hint_zh, created_at)` · `vocab(id, term, lang, pos, meaning_zh, example, first_seen)`
+- `docs(id, title, filename, mime, size_bytes, char_count, lang, status, progress_done, progress_total, kp_count, cost_usd, error, created_at, updated_at)` · `doc_chunks(id, doc_id, idx, text, char_count)` · `kp(id, doc_id, seq, kind, term, meaning_zh, example, note, level_hint, source_chunk_idx, source_quote)` · `kp_state(kp_id, doc_id, status, exposures, attempts, productions, last_seen, last_ok, sessions_seen, next_review)` · `kp_embeddings(kp_id, doc_id, model, dim, vec, updated_at)`（embedding 向量缓存）
+- `assessments(id, session_id, system, level_code, payload_json, overall_score, estimated_level, created_at)` · `placements(id, session_id, system, estimated_level, recommended_level, payload_json, created_at)` · `voice_profiles(id, name, kind, ref_wav, corpus_dir, model_dir, status, error, created_at, updated_at)`
 
 ---
 
@@ -242,20 +275,30 @@ EXTRACT_MODEL=gpt-5.6-luna
 | 文档抽取（每份） | `gpt-5.4-mini` | 同上 | 约 $0.005–0.03/份（视字数） |
 
 > 顶栏"今日"按 `usage` 事件累计（Realtime 的 `input_token_details.audio_tokens/cached_tokens_details.audio_tokens/text_tokens` 与 `output_token_details`），**估算值**，最终以 OpenAI 账单为准。15 分钟语音对话 ≈ $0.20（mini 实时 + 转写 + 教练 + 评估）。
+>
+> **预算硬限制（v0.7）**：今日估算花费（会话 + 文档抽取）达到 `dailyBudgetUsd` 后，新会话返回 HTTP 402 `budget_exceeded`；进行中会话自动结束；`dailyBudgetUsd<=0` 表示不限。
 
 ---
 
 ## 5. 测试
 
 ```powershell
-npm test               # 23 个用例：单元 + 数据库 + 文档 + 端到端（mock 模式，不花 API 费用，约 5 秒）
-npm run eval-levels    # 真实 API 的评估质量自检（需 Key，约几分钱；验证不同级别区分度）
+npm test                  # node:test：单元 + 数据库 + 文档 + 检索 + 评估配置 + 运维/日志 + 恢复 + 端到端（mock 模式，不花 API 费用）
+npm run test:browser      # Playwright 冒烟（mock 模式端到端跑通页面；使用 playwright-core + 系统 Edge channel:"msedge"，无需下载浏览器）
+npm run eval-levels       # 真实 API 的评估质量自检（需 Key，约几分钱；验证不同级别区分度）
 ```
 
-- `tests/unit.test.js`（10 个用例）：提示构建（含水平契约、西语变体、脚手架模式）、目录完整性、费用估算（含缓存音频 token）、provider 解析（含 OpenCode Go → 本地语音）、Go 请求头、教练价格、教练报告解析、设置校验等。
-- `tests/db.test.js`（5 个用例）：设置校验与跨体系等级映射、文档/知识点/掌握度规则/覆盖度、会话/评估/定级/导出/清空、等级归一化、v0.6 语音设置与音色档案。
-- `tests/docs.test.js`（6 个用例）：等级归一化、评价体系元数据（含 IELTS 各级别通过线）、指令含水平契约与知识点、教练载荷与解析、评估解析与模拟评估（三体系）、文档类型识别/docx 解析/切块/知识点抽取解析与合并。
-- `tests/e2e.test.js`（1 个用例）：起真实 HTTP 服务（mock 引擎）跑完设置 → 上传文档 → 建会话 → WS 对话（问候、两轮文字对话、教练、ping）→ 结束（评估 + session_ended + 连接关闭）→ 详情/列表/导出 → 定级 400 → 清空。
+- `npm test`（node:test，全部通过）：当前 50 个用例（以实际运行输出为准，后续可能增加），测试文件：
+  - `tests/unit.test.js`：提示构建（水平契约、西语/英语变体、脚手架）、目录完整性、费用估算（含缓存音频 token）、provider 解析（含 OpenCode Go → 本地语音）、Go 请求头、教练价格/报告解析、设置校验。
+  - `tests/db.test.js`：设置校验与跨体系等级映射、文档/知识点/掌握度规则/覆盖度、会话/评估/定级/导出/清空、SQLite 版本化迁移（user_version=2、旧库幂等升级）、导入导出/回滚、历史分页搜索、`kp_embeddings` 读写、v0.6 语音设置与音色档案。
+  - `tests/docs.test.js`：等级归一化、评价体系元数据（含 IELTS 各级别通过线）、指令含水平契约与知识点、教练载荷与解析、评估解析与模拟评估（全体系）、文档类型识别（PDF/DOCX/EPUB/PPTX/TXT/MD/SRT/VTT/音频）、EPUB/PPTX 解析、切块、知识点抽取合并、全局串行抽取队列与 `queued` 状态、音频 `/asr_file` 转写。
+  - `tests/retrieval.test.js`：分词（拉丁字母/重音/CJK）、BM25 词法排序 + 掌握度优先 + 去重/限制、未配置 embedding 时的词法回退。
+  - `tests/eval.test.js`：语言（en/es/fr/ja）与变体完整性、7 套评价体系目录/量表/级别、`LEVEL_PROFILES` 一致性、法语/日语指令构建、`normalizeLevelCode`/`mapCefrLike` 跨语言 CEFR 映射。
+  - `tests/ops.test.js`：敏感信息脱敏、日志文件写入/级别过滤/脱敏且不抛错、`loadConfig` 新字段（`logLevel` / `embedModel` / `sidecarAutostart`）。
+  - `tests/recovery.test.js`：WAL 下 `backupTo` 生成含刚提交数据的快照；`recoverStaleExtractions` 重跑中断文档并让无分块文档明确失败。
+  - `tests/e2e.test.js`：预算判定纯函数、起真实 HTTP 服务（mock 引擎）跑完设置 → 上传文档 → 建会话 → WS 对话（问候、两轮文字对话、教练、ping）→ 结束（评估 + session_ended + 连接关闭）→ 详情/列表/导出 → 定级 400 → 清空；另有每日预算硬限制（402 + `dailyBudgetUsd=0` 不限）端到端用例。
+  - `tests/browser.smoke.mjs`（由 `npm run test:browser` 运行）：Playwright（`playwright-core` + 系统 Edge `channel:"msedge"`）在 mock 模式跑通页面端到端。
+- 说明：`npm test` 统计以运行输出为准（当前 `tests/` 下 8 个 `*.test.js` 文件共 50 个 `node:test` 用例）；`tests/browser.smoke.mjs` 需系统安装 Edge，无需 `npx playwright install`。
 
 ---
 
@@ -265,12 +308,12 @@ npm run eval-levels    # 真实 API 的评估质量自检（需 Key，约几分�
 |---|---|
 | 实时语音引擎（OpenAI Realtime） | 已实现（`gpt-realtime-2.1-mini`，可切 `gpt-realtime-2.1`）；未实现 Gemini/Qwen/豆包/本地模型（`VoiceAdapter` 接口已预留） |
 | 文字教练层（轮末 ≤2 条纠错 + 口头 recast） | 已实现；`level_signal` / `kp_used` 扩展已实现 |
-| 评价体系 + 水平契约 + 评估 + 定级 + 评测脚本 | 已实现（IELTS / Cambridge / DELE） |
-| 文档上传与知识点巩固 | 已实现（txt/md/pdf/docx，≤10MB；知识点窗口 + 掌握度 + 覆盖度） |
-| 前端 | 零构建原生 HTML/CSS/ES Modules（方案曾写 Vite+React，为降低本地运行门槛改为零构建） |
+| 评价体系 + 水平契约 + 评估 + 定级 + 评测脚本 | 已实现 7 套体系（IELTS / Cambridge / TOEFL iBT / DELE / SIELE / DELF-DALF / JLPT 口语准备度）、40 个级别；跨语言 CEFR 映射 |
+| 文档上传与知识点巩固 | 已实现（PDF/DOCX/EPUB/PPTX/TXT/MD/SRT/VTT/音频，≤10MB，全局串行抽取队列，最终最多 80 知识点；知识点窗口 + BM25/可选 embedding 检索 + 掌握度 + 覆盖度） |
+| 前端 | 零构建原生 HTML/CSS/ES Modules，`web/app.js` 单行入口 + `web/js/*` 10 个模块（方案曾写 Vite+React，为降低本地运行门槛改为零构建） |
 | 多用户 / 登录 / 云同步 | 未实现（本地方案，单用户） |
 | 自定义语料库（自由文本粘贴） | 已由文档上传覆盖（纯文本文件即可） |
-| SQLite / 导出 JSON / 每日预算 | 已实现（`node:sqlite` 内置，无需原生依赖） |
+| SQLite / 导出 JSON / 每日预算 | 已实现（`node:sqlite` 内置 + 版本化迁移 v2；导出/备份导入；每日预算硬限制 402 / WS `budget_exceeded`） |
 
 ---
 
@@ -286,13 +329,18 @@ npm run eval-levels    # 真实 API 的评估质量自检（需 Key，约几分�
 | 服务启动报 `EADDRINUSE` | 端口被占用：`netstat -ano | findstr 8787` 找 PID 后 `taskkill /F /PID <pid>`，或改 `.env` 的 `PORT` |
 | 对话没声音 | 先点一下页面任意位置（浏览器自动播放策略）；检查输出音量与系统输出设备 |
 | 回答太长/不等你说完就抢话 | 已用 `semantic_vad` + `eagerness: low`；可调 `OPENAI_REALTIME_URL` 走其他兼容端点 |
-| 文档抽取失败 | 详情里看 `error`（如"未配置 OPENAI_API_KEY"）；修复后点"重试"；PDF 为扫描件无法提取文字 |
+| 文档抽取失败 | 详情里看 `error`（如"未配置 OPENAI_API_KEY"、音频未启动 sidecar）；修复后点"重试"；扫描版 PDF 无法提取文字；多个文档会全局串行排队（状态 `queued`/界面"等待中"） |
 | 评估/定级失败 | 看服务器窗口日志与界面提示（如模型无权访问 `ASSESS_MODEL`，可改成 `gpt-4o-mini` 或 `gpt-5.4-mini`） |
 | 控制台报 `response_cancel_not_active` 等 | 上游可忽略事件，后端已过滤，不影响使用 |
-| 想重置数据 | 删除 `data/app.db`（或设置页"清空会话/全部数据"） |
+| 想重置数据 | 删除 `data/app.db`（或设置页"清空会话/全部数据"）；导入前的自动备份在 `data/backups/app-*.db` |
 | 想确认服务在跑 | 浏览器访问 `http://127.0.0.1:8787/api/health` 应返回 `{"ok":true,...}` |
 | 本地语音 sidecar 启动报 `WinError 1114` / `c10.dll` / `onnxruntime` 加载失败 | 系统 `msvcp140.dll` 太旧（14.0.x）。`voice/msvcrt/` 已自带新版运行库（`voice_server.py` 启动时自动预加载），确保该目录存在；或安装微软最新 VC++ 2015–2022 运行库 |
-| 本地语音识别慢/没反应 | 打开 `voice\start_voice.cmd` 窗口看日志；首次加载 Qwen3-ASR 约需 20–60 秒；`/health` 中 `asr.loaded` 为 true 后再说话 |
+| 本地语音识别慢/没反应 | 看 `data/logs/voice-YYYY-MM-DD.log`（或 `voice\start_voice.cmd` 窗口）；首次加载 Qwen3-ASR 约需 20–60 秒；`/health` 中 `asr_ready` 为 true 后再说话 |
+| 创建会话提示预算已用完（HTTP 402 `budget_exceeded`） | 今日估算花费已达到 `dailyBudgetUsd`；在设置页提高预算或设为 `<=0` 不限，或次日再试 |
+| 对话被自动结束并提示预算 | 进行中会话收到 `budget_exceeded` 后自动结束（`session_ended`，`reason:"budget"`）；结束面板与顶栏 `#usagePill.warn` 会提示 |
+| 找不到日志 / 需要排查错误 | 主服务：`data/logs/app-YYYY-MM-DD.log`（`LOG_LEVEL` 调为 `debug`；`LINGOPAL_LOG_DIR` 可改目录）；sidecar：`data/logs/voice-YYYY-MM-DD.log` |
+| 本地语音 sidecar 未自动拉起 / 自检失败 | 确认 `VOICE_AUTOSTART` 未设为 `0`、provider 为 `local`；手动运行 `voice\.venv\Scripts\python.exe voice\selftest_voice.py` 应输出 `SELFTEST OK`；手动启动可用 `voice\start_voice.cmd --quiet` |
+| 导入备份失败（409 / 400 / 500） | 409：有进行中会话或文档抽取任务，结束后再导入；400：备份 JSON 无效；500：当前 DB 自动备份失败（已取消导入，不丢数据） |
 
 ---
 
@@ -301,37 +349,52 @@ npm run eval-levels    # 真实 API 的评估质量自检（需 Key，约几分�
 ```
 D:\_APP\_program-LingoPal\
 ├─ server/
-│  ├─ index.ts         HTTP 服务、静态文件、API 路由、WS 升级
-│  ├─ hub.ts           单会话状态机（草稿、落库、教练、评估、知识点窗口）
+│  ├─ index.ts         HTTP 服务、静态文件、API 路由、WS 升级、sidecar 自动拉起、优雅退出
+│  ├─ hub.ts           单会话状态机（草稿、落库、教练、评估、预算检查、知识点窗口）
 │  ├─ adapters/
 │  │  ├─ types.ts      VoiceAdapter / AdapterEvent 类型
 │  │  ├─ openai.ts     OpenAI Realtime（WebSocket）适配器
 │  │  ├─ local.ts      本地语音适配器（Qwen3-ASR + 本地 TTS + 任意文字模型 SSE）
 │  │  ├─ textchat.ts   文字模型 + 浏览器朗读/识别适配器
 │  │  └─ mock.ts       离线模拟适配器（无 Key 演示）
-│  ├─ prompt.ts        语言/体系/等级/场景目录、指令构建、JSON Schema
+│  ├─ prompt.ts        语言/体系/等级/场景目录（en/es/fr/ja、7 套体系）、指令构建、JSON Schema
 │  ├─ coach.ts         文字教练（Responses API，json_schema 输出）与报告解析
 │  ├─ assess.ts        水平评估 / 定级（Responses API）
-│  ├─ docs.ts          文档解析（txt/md/pdf/docx）、切块、知识点抽取
-│  ├─ tts.ts           本地语音 sidecar 客户端（/tts /asr /voices /train）
-│  ├─ db.ts            SQLite 封装与迁移（含 voice_profiles）
+│  ├─ docs.ts          文档解析（PDF/DOCX/EPUB/PPTX/TXT/MD/SRT/VTT/音频）、切块、全局串行抽取队列、知识点抽取
+│  ├─ retrieval.ts     知识点检索（BM25 + 掌握度 + 可选 EMBED_MODEL embedding + kp_embeddings 缓存）
+│  ├─ tts.ts           本地语音 sidecar 客户端（/health /tts /asr /asr_file /voices /train）
+│  ├─ db.ts            SQLite 封装与版本化迁移（SCHEMA_VERSION=2，含 kp_embeddings / voice_profiles）
+│  ├─ budget.ts        每日预算判定与提示文案
+│  ├─ logger.ts        日志分级（LOG_LEVEL）、文件落盘（data/logs/）与敏感信息脱敏
 │  └─ config.ts        .env 读取、配置、价格表、费用估算
 ├─ web/
-│  ├─ index.html       单页结构
+│  ├─ index.html       单页结构（含 #usagePill / #histSearch / #histMore / #btnExport / #btnImport / #fileImport）
 │  ├─ styles.css       样式
 │  ├─ pcm-worklet.js   麦克风 PCM 采集 AudioWorklet
-│  └─ app.js           界面逻辑、WS 协议、播放与打断
+│  ├─ app.js           入口（仅 `import "./js/main.js"` 一行）
+│  └─ js/
+│     ├─ core.js       全局状态、API 请求、工具与用量/预算 UI
+│     ├─ audio.js      麦克风采集、PCM 播放与打断
+│     ├─ tts.js        朗读/TTS 与音色档案管理
+│     ├─ recognition.js 浏览器语音识别
+│     ├─ chat.js       对话渲染、教练卡片与输入
+│     ├─ docs.js       学习文档、上传、进度与队列状态
+│     ├─ history.js    历史列表、搜索/分页、备份导出导入
+│     ├─ session.js    会话生命周期、WS 消息、结束面板
+│     ├─ setup.js      设置、评价体系与等级校验/映射
+│     └─ main.js       初始化与事件绑定
 ├─ voice/              本地语音 sidecar（Python）
 │  ├─ msvcrt/          新版 MSVC 运行库（修复旧系统 torch/onnxruntime 加载失败）
-│  ├─ voice_server.py  HTTP 服务：/health /voices /asr /tts /train
+│  ├─ voice_server.py  HTTP 服务：/health /voices /asr /asr_file /tts /train
+│  ├─ selftest_voice.py  sidecar 自检脚本（输出 SELFTEST OK）
 │  ├─ download_models.py  下载 Qwen3-ASR / Kokoro / XTTS 模型
 │  ├─ train_xtts.py    XTTS 语料微调脚本（实验性）
-│  ├─ install_voice.cmd / start_voice.cmd / stop_voice.cmd
+│  ├─ install_voice.cmd / start_voice.cmd（支持 --quiet）/ stop_voice.cmd
 │  └─ models/          模型文件（已 gitignore）
 ├─ scripts/
-│  └─ eval-levels.mjs  评估质量自检（真实 API）
-├─ tests/              unit / db / docs / e2e（node:test）
-├─ data/               SQLite 数据库（自动创建，已 gitignore）
+│  └─ eval-levels.mjs  评估质量自检（真实 API；IELTS/Cambridge/DELE 样例）
+├─ tests/              unit / db / docs / retrieval / eval / ops / recovery / e2e（node:test）+ browser.smoke.mjs（Playwright）
+├─ data/               SQLite 数据库、logs/（app-*.log、voice-*.log）、backups/（app-*.db）、voices/（自动创建，已 gitignore）
 ├─ .env.example        环境变量模板
 ├─ PROPOSAL.md         基础方案评审稿（v0.2）
 ├─ PROPOSAL-v0.3.md    评价体系与文档巩固方案评审稿（v0.4）
@@ -346,13 +409,23 @@ D:\_APP\_program-LingoPal\
 
 - 接入其他实时语音引擎（Gemini Live / Qwen-Omni / 豆包 / 本地 Whisper+LLM）：实现 `VoiceAdapter` 即可。
 - 语音：本地更强的 TTS（CosyVoice / Fish Speech）、音素级发音评分、真流式 ASR（边说边识别）、XTTS 微调的稳定性与质量优化。
-- 长期学习报告（周/月趋势、知识点复习提醒）、更多评价体系、口音/发音专项评分（需额外 ASR 音素级能力）。
-- 导出 Anki 词卡、文档上传后自动生成练习题、多设备同步。
+- 长期学习报告（周/月趋势、知识点复习提醒）、更多评价体系（目前已 7 套）、口音/发音专项评分（需额外 ASR 音素级能力）。
+- 语义检索：支持本地 embedding 模型与向量索引；导出 Anki 词卡、文档上传后自动生成练习题、多设备同步。
 
-## 10. 健壮性与安全加固（v0.6.1）
+## 10. 健壮性与安全加固（v0.7.0）
 
-经过多轮代码审计并修复，重点改动：
+**v0.7 新增**
+- **预算硬限制**：`POST /api/sessions` 超预算返回 HTTP 402 `{error, code:"budget_exceeded"}`；WS 会话中收到 `budget_exceeded` 后自动结束（`session_ended`，`reason:"budget"`）；`dailyBudgetUsd<=0` 表示不限；前端顶栏 `#usagePill.warn` 与结束面板同步提示。
+- **文档处理**：格式扩展至 PDF/DOCX/EPUB/PPTX/TXT/MD/SRT/VTT 与音频 WAV/MP3/M4A/OGG/FLAC；全局串行抽取队列（并发=1，状态 `queued`），每份文档最终合并上限 80 个知识点；音频走 sidecar `POST /asr_file`（≤25MB）。
+- **日志与错误上报**：`LOG_LEVEL`（默认 `info`）、`data/logs/app-YYYY-MM-DD.log`，敏感信息（API Key、Bearer、`x-opencode-session` 等）脱敏；关键路径（HTTP 错误、coach/assess 失败、预算触发、导入导出、启动/关闭）均落日志；`LINGOPAL_LOG_DIR` 可覆盖目录。
+- **优雅退出**：SIGINT/SIGTERM 异步关闭，等待活跃会话落库与 pending 评估（`closeAllVoiceSessionsGracefully` / `waitForPendingSessions`），10 秒保底；`uncaughtException` / `unhandledRejection` 记日志。
+- **数据备份/恢复**：`GET /api/export`（`export_version: 2`、`schema_version: 2`）；`POST /api/import` 先校验、用 `VACUUM INTO` 生成一致性快照到 `data/backups/app-<时间戳>.db`，再事务合并导入，响应 `{ok, imported, backup}`；失败回滚且保留备份；导入后会清理失效的 `activeDocId`。
+- **重启恢复**：启动时 `recoverStaleExtractions` 自动重新排队因服务重启中断的 `extracting/queued/pending` 文档（无分块者直接标记失败并提示重新上传）。
+- **SQLite 版本化迁移**：`PRAGMA user_version` + `SCHEMA_VERSION = 2`，新表 `kp_embeddings`（向量缓存），旧库自动升级且幂等。
+- **sidecar 自动拉起与自检**：`VOICE_AUTOSTART`（默认 1）在 `provider=local` 且 health 失败时启动并轮询 health 20 秒；`voice/start_voice.cmd --quiet`；`voice/selftest_voice.py` 自检；sidecar 日志写 `data/logs/voice-YYYY-MM-DD.log`（`VOICE_LOG_TO_FILE=0` 关闭）并脱敏。
+- **静音与前端**：静音真实切换 `track.enabled`；前端拆分为 `web/app.js` 入口 + `web/js/*` 10 个 ES Modules；历史搜索（防抖 250ms）+ 加载更多 + 备份导入导出。
 
+**v0.6.1 已有**
 **状态机与并发**
 - 所有 `async` 请求带 25–90 秒超时；用户输入/打断可立即取消在途请求与 TTS 队列（`AbortController`）。
 - OpenAI Realtime / 文本 / 本地三个适配器统一"未连接即排队、连接后按序发送"；`session.update` 在活跃回复期间自动延迟到 `response.done` 后补发；`response.create` 带 5 秒上限重试，避免卡死。
@@ -371,4 +444,22 @@ D:\_APP\_program-LingoPal\
 **安全**
 - 本地 sidecar 绑定 `127.0.0.1`，校验 `Host`/`Origin`、请求体大小（`413`）、`Content-Type`（`415`）、路径参数与模型目录沙箱（禁止路径穿越）、文本长度、训练 epochs 与并发任务。
 - 文档上传限制类型与大小；前端所有服务端字符串统一 `esc()` 转义；`.env`、`data/`、`voice/models/`、`voice/.venv/` 均在 `.gitignore`。
-- 全部关键路径有 `node --check` + `python -m py_compile` + 23 个自动化测试覆盖。
+- 全部关键路径有 `node --check` + `python -m py_compile` + `npm test`（node:test，当前 50 个用例）+ `npm run test:browser`（Playwright + 系统 Edge）覆盖。
+
+## 11. 更新日志
+
+### v0.7.0
+- **预算硬限制**：`POST /api/sessions` 超预算返回 HTTP 402 `{error, code:"budget_exceeded"}`；WS 收到 `{type:"budget_exceeded", dailyBudgetUsd, todayCostUsd}` 自动结束（`session_ended` reason="budget"）；`dailyBudgetUsd<=0` 不限；前端 `#usagePill.warn`、结束面板提示。
+- **文档处理**：支持 PDF/DOCX/EPUB/PPTX/TXT/MD/SRT/VTT 与音频 WAV/MP3/M4A/OGG/FLAC（音频需本地 sidecar，走 `POST /asr_file`，≤25MB）；`GET /api/docs` 返回 `{docs, queue}`，`GET /api/meta` 返回 `docsQueue`；知识点抽取改为全局串行队列（并发=1），排队状态 `queued`（界面"等待中"）；每份文档最终合并上限 80 个知识点。
+- **静音**：真正切换 `track.enabled` 断麦；文档状态标签含"等待中"。
+- **本地语音 sidecar**：`VOICE_AUTOSTART`（默认 1，设 0 关闭）在 provider=local 且 health 失败时启动 `voice/start_voice.cmd`（Windows）或 `python3 voice/voice_server.py`，轮询 health 20s；`start_voice.cmd --quiet`；`/health` 新增 `pid/asr_ready/tts_ready/models_loaded`；`voice/selftest_voice.py`（输出 `SELFTEST OK`）；fr/ja TTS 与 `/asr_file` 任意常见音频格式；sidecar 日志写 `data/logs/voice-YYYY-MM-DD.log`（`VOICE_LOG_TO_FILE=0` 关闭）并脱敏。
+- **优雅退出**：SIGINT/SIGTERM 异步关闭，等待活跃会话落库与 pending 评估（10s 保底）；`uncaughtException`/`unhandledRejection` 记日志。
+- **Playwright 冒烟**：`npm run test:browser`（`tests/browser.smoke.mjs`，`playwright-core` + 系统 Edge `channel:"msedge"`，无需下载浏览器；mock 模式跑通页面端到端）。
+- **数据备份/恢复**：`GET /api/export`（`export_version: 2`、`schema_version: 2`）；`POST /api/import`（JSON body ≤50MB）校验并自动备份当前 DB 到 `data/backups/app-<时间戳>.db` 后事务合并，响应 `{ok, imported, backup}`；前端历史对话框底部搜索 `#histSearch`、导出 `#btnExport`、导入 `#btnImport`/`#fileImport`。
+- **SQLite 迁移版本化**：`PRAGMA user_version`，`SCHEMA_VERSION = 2`，新表 `kp_embeddings`（向量缓存），旧库自动升级。
+- **历史分页/搜索**：`GET /api/sessions?limit=30&offset=0&q=<关键字>` → `{sessions, total, limit, offset, hasMore}`（limit 1..200；q 匹配语言/等级/场景/模型/首句）；前端搜索防抖 250ms + 加载更多 `#histMore`。
+- **前端 ES Modules**：`web/app.js` 仅 1 行入口，模块位于 `web/js/`（core/audio/tts/recognition/chat/docs/history/session/setup/main）。
+- **多语言与评测体系**：新增 Français（fr-FR）与 日本語（ja-JP）；新增 TOEFL iBT（toefl，0–30）、SIELE（siele，0–250）、DELF/DALF（delf，0–25）、JLPT 口语准备度（jlpt，0–5，模拟，官方无口语考试）；共 7 套体系 40 个级别；跨语言通过 CEFR 映射；均为模拟评估、非官方成绩。
+- **语义检索知识点**：`rankFocusKps(docId, {limit, recentText})` 混合 BM25 词法 + 掌握度权重；配置 `EMBED_MODEL` 且 API 可用时叠加 embedding 余弦相似度（失败自动回退词法）；向量缓存于 `kp_embeddings`；hub 在连接建立与每轮 finalize 后异步刷新 focus。
+- **日志与错误上报**：`LOG_LEVEL`（默认 info）、文件 `data/logs/app-YYYY-MM-DD.log`、敏感信息脱敏、关键路径落日志、`LINGOPAL_LOG_DIR` 可覆盖目录。
+- **环境变量**：新增 `LOG_LEVEL`、`EMBED_MODEL`、`VOICE_AUTOSTART`。

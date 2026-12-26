@@ -164,6 +164,66 @@ export async function sidecarAsr(url: string, wav: Buffer, lang: string): Promis
   };
 }
 
+/** Max size for document audio uploads to the sidecar (/asr_file). */
+export const MAX_ASR_FILE_BYTES = 25 * 1024 * 1024;
+
+/**
+ * Transcribe a raw audio file (wav/mp3/m4a/ogg/flac) via the sidecar's /asr_file endpoint.
+ * Body is the raw file bytes; response is JSON { text, language }.
+ */
+export async function sidecarAsrFile(
+  url: string,
+  audio: Buffer,
+  filename: string,
+  mime: string,
+  lang?: string,
+): Promise<SidecarAsrResult> {
+  if (audio.length > MAX_ASR_FILE_BYTES) {
+    throw new Error("音频文件过大（最大 25MB）");
+  }
+  const qs = lang ? `?lang=${encodeURIComponent(lang)}` : "";
+  const rawMime = (mime || "").split(";")[0].trim().toLowerCase();
+  const contentType = !rawMime || rawMime === "text/plain" || rawMime.startsWith("text/") ? "application/octet-stream" : mime;
+  // Longer audio files get up to 180s; otherwise use the existing ASR timeout.
+  const timeoutMs = audio.length > 4 * 1024 * 1024 ? 180_000 : SIDECAR_ASR_TIMEOUT_MS;
+  const r = await fetchBody(
+    `${base(url)}/asr_file${qs}`,
+    {
+      method: "POST",
+      headers: { "Content-Type": contentType },
+      body: new Uint8Array(audio),
+    },
+    timeoutMs,
+    MAX_JSON_BYTES,
+  );
+  if (!r.ok) {
+    let detail = "";
+    const bodyText = r.body.toString("utf-8");
+    try {
+      const parsed = JSON.parse(bodyText);
+      if (parsed && typeof parsed.error === "string") detail = parsed.error;
+    } catch {
+      /* not JSON */
+    }
+    if (!detail) detail = bodyText.slice(0, 200);
+    throw new Error(`音频转写服务返回 HTTP ${r.status}：${detail || "未知错误"}`);
+  }
+  let data: any;
+  try {
+    data = JSON.parse(r.body.toString("utf-8"));
+  } catch {
+    throw new Error("音频转写服务返回了无效的 JSON");
+  }
+  if (!data || typeof data.text !== "string") {
+    throw new Error("音频转写服务返回结果缺少 text 字段");
+  }
+  return {
+    text: data.text.trim(),
+    language: typeof data.language === "string" ? data.language : "",
+    ms: typeof data.ms === "number" ? data.ms : undefined,
+  };
+}
+
 export async function sidecarVoices(url: string): Promise<unknown> {
   try {
     const r = await fetchBody(`${base(url)}/voices`, { method: "GET" }, 4000, MAX_JSON_BYTES);

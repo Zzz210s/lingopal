@@ -6,12 +6,14 @@ import {
   LEVEL_PROFILES,
   resolveLevelProfile,
   evalSystemForLevel,
+  type LangCode,
 } from "./prompt.ts";
 import type { CoachReport } from "./db.ts";
 import { coachPrice, textHeaders, type AppConfig } from "./config.ts";
+import { logError } from "./logger.ts";
 
 export interface CoachInput {
-  targetLang: "en" | "es";
+  targetLang: LangCode;
   variant: string;
   level: string;
   evalSystem?: string;
@@ -173,5 +175,6 @@ export async function runCoach(input: CoachInput, cfg: AppConfig): Promise<Coach
       await new Promise((r) => setTimeout(r, 400));
     }
   }
+  logError("coach", lastErr, { model: cfg.coachModel });
   throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
 }

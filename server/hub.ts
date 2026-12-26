@@ -6,7 +6,10 @@ import {
   estimateTranscribeCost,
   resolveProvider,
 } from "./config.ts";
-import { buildInstructions, resolveLevelProfile } from "./prompt.ts";
+import { buildInstructions, resolveLevelProfile, LANGS, type LangCode } from "./prompt.ts";
+import { log, logError } from "./logger.ts";
+import { isBudgetExceeded } from "./budget.ts";
+import { rankFocusKps } from "./retrieval.ts";
 import { OpenAIRealtimeAdapter } from "./adapters/openai.ts";
 import { MockAdapter } from "./adapters/mock.ts";
 import { TextChatAdapter } from "./adapters/textchat.ts";
@@ -47,6 +50,7 @@ const MOCK_COACH: CoachResult = {
 
 const activeHandlers = new Map<string, (reason: string) => void>();
 const activeSockets = new Map<string, WebSocket>();
+const pendingFinish = new Set<Promise<void>>();
 
 export function isVoiceActive(sessionId: string): boolean {
   return activeHandlers.has(sessionId);
@@ -68,6 +72,43 @@ export function closeAllVoiceSessions(): void {
     }
   }
   activeSockets.clear();
+}
+
+export function activeVoiceCount(): number {
+  return activeHandlers.size;
+}
+
+export async function waitForPendingSessions(timeoutMs = 4000): Promise<boolean> {
+  const deadline = Date.now() + Math.max(0, timeoutMs);
+  while (pendingFinish.size) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) return false;
+    let timer: NodeJS.Timeout | undefined;
+    await Promise.race([
+      Promise.allSettled([...pendingFinish]).then(() => undefined),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, remaining);
+      }),
+    ]);
+    if (timer) clearTimeout(timer);
+    if (Date.now() >= deadline) return pendingFinish.size === 0;
+  }
+  return true;
+}
+
+export async function closeAllVoiceSessionsGracefully(timeoutMs = 6000): Promise<void> {
+  for (const id of [...activeHandlers.keys()]) {
+    try {
+      endVoiceSession(id, "shutdown");
+    } catch (err) {
+      logError("hub", err, { sessionId: id, stage: "shutdown" });
+    }
+  }
+  const drained = await waitForPendingSessions(timeoutMs);
+  if (!drained) {
+    log("warn", "hub", "等待会话保存超时，将强制关闭连接", { timeoutMs });
+    closeAllVoiceSessions();
+  }
 }
 
 export function handleVoiceConnection(ws: WebSocket, sessionId: string, cfg: AppConfig): void {
@@ -92,6 +133,8 @@ export function handleVoiceConnection(ws: WebSocket, sessionId: string, cfg: App
   let started = false;
   let closed = false;
   let finishing = false;
+  let budgetTriggered = false;
+  let focusGen = 0;
   const pendingCoach = new Set<Promise<void>>();
   const queuedMessages: Record<string, unknown>[] = [];
   const provider: "mock" | "text" | "local" | "openai" =
@@ -99,7 +142,7 @@ export function handleVoiceConnection(ws: WebSocket, sessionId: string, cfg: App
       ? session.provider
       : resolveProvider(cfg);
   const sessionLimitMs = Math.max(1, settings.sessionMinutes) * 60 * 1000;
-  const lang = (session.target_lang === "en" ? "en" : "es") as "en" | "es";
+  const lang = (session.target_lang in LANGS ? session.target_lang : "en") as LangCode;
   const docId = session.doc_id || "";
   const profile = resolveLevelProfile(lang, session.level, session.eval_system || undefined);
   let readyAt = 0;
@@ -142,20 +185,50 @@ export function handleVoiceConnection(ws: WebSocket, sessionId: string, cfg: App
     return focusKps.map((k) => ({ id: k.id, term: k.term, kind: k.kind, meaning_zh: k.meaning_zh, status: k.status }));
   }
 
-  function refreshFocusWindow(): void {
-    if (!docId) return;
-    const next = db.getKpWindow(docId, 7);
+  function trackPending(p: Promise<void>): Promise<void> {
+    const tracked = p.then(
+      () => {
+        pendingFinish.delete(tracked);
+      },
+      (err: unknown) => {
+        pendingFinish.delete(tracked);
+        logError("hub", err, { sessionId, stage: "pending" });
+      },
+    );
+    pendingFinish.add(tracked);
+    return tracked;
+  }
+
+  async function refreshFocusWindow(): Promise<void> {
+    if (!docId || closed) return;
+    const gen = ++focusGen;
+    const recentText = recentTurns
+      .filter((t) => t.role === "user")
+      .slice(-3)
+      .map((t) => t.text)
+      .join("\n");
+    let next: Awaited<ReturnType<typeof rankFocusKps>>;
+    try {
+      next = await rankFocusKps(docId, { limit: 7, recentText });
+    } catch (err) {
+      logError("hub", err, { sessionId, stage: "refreshFocusWindow" });
+      next = db.getKpWindow(docId, 7);
+    }
+    if (gen !== focusGen || closed) return;
     const nextIds = next.map((k) => k.id);
     const changed = nextIds.length !== focusIds.length || nextIds.some((id, i) => id !== focusIds[i]);
     if (!changed) return;
     const fresh = next.filter((k) => k.status === 0 || k.exposures === 0);
+    const freshIds = new Set(fresh.map((k) => k.id));
     if (fresh.length) db.markKpIntroduced(fresh.map((k) => k.id));
-    focusKps = db.getKpWindow(docId, 7);
-    focusIds = focusKps.map((k) => k.id);
+    focusKps = next.map((k) =>
+      freshIds.has(k.id) ? { ...k, status: Math.max(k.status, 1), exposures: k.exposures + 1 } : k,
+    );
+    focusIds = nextIds;
     try {
       adapter?.updateInstructions(instructionsForWindow());
-    } catch {
-      /* ignore */
+    } catch (err) {
+      logError("hub", err, { sessionId, stage: "updateInstructions" });
     }
     send({ type: "focus", kps: focusPayload(), coverage: db.getDocCoverage(docId) });
   }
@@ -163,6 +236,23 @@ export function handleVoiceConnection(ws: WebSocket, sessionId: string, cfg: App
   function sendDocProgress(): void {
     if (!docId) return;
     send({ type: "doc_progress", coverage: db.getDocCoverage(docId), focus: focusPayload() });
+  }
+
+  function checkBudgetExceeded(today = db.todayUsage()): void {
+    if (budgetTriggered || closed || finishing) return;
+    if (!activeHandlers.has(sessionId)) return;
+    if (!isBudgetExceeded(today.costUsd, settings.dailyBudgetUsd)) return;
+    budgetTriggered = true;
+    const todayCostUsd = Math.round(today.costUsd * 1e4) / 1e4;
+    send({ type: "budget_exceeded", dailyBudgetUsd: settings.dailyBudgetUsd, todayCostUsd });
+    log("info", "hub", "今日预算已超限，结束会话", {
+      sessionId,
+      todayCostUsd,
+      dailyBudgetUsd: settings.dailyBudgetUsd,
+    });
+    queueMicrotask(() => {
+      if (!closed && !finishing) void finishSession("budget");
+    });
   }
 
   function sendUsage(): void {
@@ -174,8 +264,9 @@ export function handleVoiceConnection(ws: WebSocket, sessionId: string, cfg: App
       todayCostUsd: Math.round(today.costUsd * 1e4) / 1e4,
       dailyBudgetUsd: settings.dailyBudgetUsd,
       dailyMinutes: settings.dailyMinutes,
-      budgetExceeded: today.costUsd >= settings.dailyBudgetUsd,
+      budgetExceeded: isBudgetExceeded(today.costUsd, settings.dailyBudgetUsd),
     });
+    checkBudgetExceeded(today);
   }
 
   function newDraft(init: Partial<Draft> = {}): Draft {
@@ -231,6 +322,7 @@ export function handleVoiceConnection(ws: WebSocket, sessionId: string, cfg: App
     if (!Number.isFinite(usd) || usd <= 0) return;
     costUsd += usd;
     db.addCost(sessionId, usd);
+    checkBudgetExceeded();
   }
 
   function maybeFinalize(d: Draft): void {
@@ -332,7 +424,7 @@ export function handleVoiceConnection(ws: WebSocket, sessionId: string, cfg: App
             }
             if (docId && res.report.kp_used && res.report.kp_used.length) {
               db.recordKpUsage(docId, sessionId, res.report.kp_used);
-              refreshFocusWindow();
+              void refreshFocusWindow();
             }
             if (!closed) {
               send({ type: "coach", turnId, data: res.report });
@@ -341,12 +433,14 @@ export function handleVoiceConnection(ws: WebSocket, sessionId: string, cfg: App
             }
           })
           .catch((err: unknown) => {
+            logError("hub", err, { sessionId, stage: "coach" });
             if (!closed) send({ type: "coach_error", turnId, message: err instanceof Error ? err.message : String(err) });
           });
         pendingCoach.add(task);
         void task.finally(() => pendingCoach.delete(task));
       }
     }
+    if (docId) void refreshFocusWindow();
   }
 
   async function assessAndSave(): Promise<{ data: db.AssessmentPayload | null; skipped?: string }> {
@@ -364,12 +458,11 @@ export function handleVoiceConnection(ws: WebSocket, sessionId: string, cfg: App
     return { data: res.payload };
   }
 
-  async function finishSession(reason: string): Promise<void> {
-    if (finishing) return;
+  async function doFinish(reason: string): Promise<void> {
     finishing = true;
     if (timer) clearTimeout(timer);
     timer = null;
-    try { adapter?.close(); } catch { /* ignore */ }
+    try { adapter?.close(); } catch (err) { logError("hub", err, { sessionId, stage: "close_adapter" }); }
     for (const d of drafts) {
       if (!d.finalized) {
         d.done = true;
@@ -392,11 +485,17 @@ export function handleVoiceConnection(ws: WebSocket, sessionId: string, cfg: App
         send({ type: "assessment_skipped", reason: skipped || "未生成评估" });
       }
     } catch (err) {
+      logError("hub", err, { sessionId, stage: "assessment" });
       send({ type: "assessment_error", message: err instanceof Error ? err.message : String(err) });
     }
     sendUsage();
     send({ type: "session_ended", reason, doc_coverage: docId ? db.getDocCoverage(docId) : null });
     try { ws.close(1000, "session ended"); } catch { /* ignore */ }
+  }
+
+  function finishSession(reason: string): Promise<void> {
+    if (finishing) return Promise.resolve();
+    return trackPending(doFinish(reason));
   }
 
   function onAdapterEvent(ev: AdapterEvent): void {
@@ -427,7 +526,12 @@ export function handleVoiceConnection(ws: WebSocket, sessionId: string, cfg: App
           void finishSession("time_up");
         }, sessionLimitMs);
         sendUsage();
-        try { adapter?.begin(); } catch { /* ignore */ }
+        if (budgetTriggered && !finishing) {
+          void finishSession("budget");
+          return;
+        }
+        if (finishing) return;
+        try { adapter?.begin(); } catch (err) { logError("hub", err, { sessionId, stage: "begin" }); }
         deliverQueued();
         return;
       }
@@ -796,14 +900,12 @@ export function handleVoiceConnection(ws: WebSocket, sessionId: string, cfg: App
       }
       db.endSession(sessionId, "ended");
       // Best-effort: still produce and store the assessment even though nobody is listening.
-      void (async () => {
-        try {
+      void trackPending(
+        (async () => {
           if (pendingCoach.size) await Promise.allSettled([...pendingCoach]);
           await assessAndSave();
-        } catch {
-          /* ignore */
-        }
-      })();
+        })(),
+      );
     }
     void readyAt;
     void anyTranscript;
@@ -816,4 +918,5 @@ export function handleVoiceConnection(ws: WebSocket, sessionId: string, cfg: App
     void finishSession(reason || "user");
   });
   activeSockets.set(sessionId, ws);
+  void refreshFocusWindow();
 }

@@ -49,6 +49,12 @@ export interface AppConfig {
   voiceSidecarUrl: string;
   ttsEngine: string;
   ttsVoice: string;
+  /** Minimum log level: debug | info | warn | error (env LOG_LEVEL). */
+  logLevel: string;
+  /** Embedding model for semantic KP retrieval (env EMBED_MODEL, "" = disabled). */
+  embedModel: string;
+  /** Auto-start the local voice sidecar (env VOICE_AUTOSTART). */
+  sidecarAutostart: boolean;
 }
 
 /** Document ingestion limits. */
@@ -88,6 +94,9 @@ export function loadConfig(): AppConfig {
     voiceSidecarUrl: (process.env.VOICE_SIDECAR_URL || "http://127.0.0.1:8178").replace(/\/$/, ""),
     ttsEngine: (process.env.TTS_ENGINE || "kokoro").toLowerCase(),
     ttsVoice: process.env.TTS_VOICE || "",
+    logLevel: (process.env.LOG_LEVEL || "info").trim().toLowerCase() || "info",
+    embedModel: (process.env.EMBED_MODEL || "").trim(),
+    sidecarAutostart: !["0", "false"].includes((process.env.VOICE_AUTOSTART ?? "true").trim().toLowerCase()),
   };
 }
 

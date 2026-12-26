@@ -2,7 +2,7 @@
 chcp 65001 >nul
 setlocal
 set FOUND=0
-for /f "tokens=5" %%a in ('netstat -ano ^| findstr ":8178" ^| findstr "LISTENING"') do (
+for /f "tokens=5" %%a in ('netstat -ano ^| findstr ":8178 " ^| findstr "LISTENING"') do (
   taskkill /F /PID %%a >nul 2>&1
   set FOUND=1
 )

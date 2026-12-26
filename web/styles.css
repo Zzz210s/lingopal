@@ -311,6 +311,18 @@ input[type="range"] { width: 100%; accent-color: var(--accent); margin-top: 10px
   .mic-wrap { width: 100%; flex-direction: row; justify-content: center; gap: 12px; }
 }
 
+/* ---------- history search / pagination / backup ---------- */
+.hist-footer { padding: 10px 16px 12px; border-top: 1px solid var(--border); display: flex; flex-direction: column; gap: 8px; }
+.hist-toolbar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+#histSearch { flex: 1 1 220px; width: auto; min-width: 180px; padding: 7px 10px; }
+.hist-more-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+#histCount { margin: 0; min-height: 0; }
+#histMore { align-self: center; }
+#usagePill.warn { color: var(--accent); border-color: #5a4520; }
+.tag.queued { color: var(--accent); border-color: #5a4520; background: #2b2414; }
+.cov-bar.queued span { min-width: 12%; opacity: 0.6; animation: pulsebar 1.4s ease-in-out infinite; }
+@keyframes pulsebar { 0%, 100% { opacity: 0.35; } 50% { opacity: 0.8; } }
+
 /* ============================ v0.6 本地语音 / 音色库 ============================ */
 .speak-btn {
   display: inline-flex; align-items: center; justify-content: center;

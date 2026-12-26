@@ -7,13 +7,16 @@ import {
   PLACEMENT_SCHEMA,
   resolveLevelProfile,
   normalizeLevelCode,
+  LANGS,
   type EvalSystem,
+  type LangCode,
   type LevelProfile,
 } from "./prompt.ts";
 import type { AssessmentPayload, PlacementPayload } from "./db.ts";
 import * as db from "./db.ts";
 import { extractOutputText } from "./coach.ts";
 import { coachPrice, textHeaders, type AppConfig } from "./config.ts";
+import { logError } from "./logger.ts";
 
 function roundToStep(n: number, step: number): number {
   return Math.round(n / step) * step;
@@ -178,7 +181,10 @@ async function callStructured(
     return await tryModel(model);
   } catch (err) {
     const status = (err as { status?: number }).status;
-    if (model !== cfg.coachModel && (status === 404 || status === 400)) return await tryModel(cfg.coachModel);
+    if (model !== cfg.coachModel && (status === 404 || status === 400)) {
+      logError("assess", err, { stage: "fallback", model, fallbackModel: cfg.coachModel });
+      return await tryModel(cfg.coachModel);
+    }
     throw err;
   }
 }
@@ -194,7 +200,7 @@ export async function runAssessment(sessionId: string, cfg: AppConfig): Promise<
   if (!detail) throw new Error("会话不存在");
   const learnerTurns = detail.turns.filter((t) => t.role === "user" && t.text && t.text !== "（未能识别）");
   if (!learnerTurns.length) throw new Error("本会话没有可评估的学习者发言");
-  const lang = detail.target_lang === "en" ? "en" : "es";
+  const lang = (detail.target_lang in LANGS ? detail.target_lang : "en") as LangCode;
   const profile = resolveLevelProfile(lang, detail.level, detail.eval_system || undefined);
   const systemInfo = EVAL_SYSTEMS[profile.system];
   const transcript: { learner: string; tutor: string }[] = [];
@@ -255,7 +261,7 @@ export interface PlacementResult {
 
 export async function runPlacement(
   transcript: { role: string; text: string }[],
-  lang: "en" | "es",
+  lang: LangCode,
   evalSystem: EvalSystem,
   cfg: AppConfig,
   sessionId: string | null = null,
@@ -264,7 +270,7 @@ export async function runPlacement(
   const learner = transcript.filter((t) => t.role === "user" && t.text && t.text.trim());
   if (learner.length < 2) throw new Error("定级对话太短：至少需要 2 轮学习者发言");
   const payload = {
-    target_language: lang === "en" ? "English" : "Spanish",
+    target_language: LANGS[lang]?.name || lang,
     evaluation_system: evalSystem,
     system_note_zh: systemInfo.noteZh,
     levels: systemInfo.levels.map((code) => {

@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import http from "node:http";
 import { zipSync, strToU8 } from "fflate";
 import {
   EVAL_SYSTEMS,
@@ -14,10 +15,18 @@ import {
 import {
   detectKind,
   docxToText,
+  epubToText,
+  pptxToText,
+  parseDocument,
   chunkText,
   parseExtractResult,
   mergeKps,
+  startExtraction,
+  getQueueState,
 } from "../server/docs.ts";
+import { initDb, closeDb, createDoc, getDocRow, updateDoc, addDocChunks, deleteDoc } from "../server/db.ts";
+
+initDb(":memory:");
 import { parseCoachReport, buildCoachPayload } from "../server/coach.ts";
 import { parseAssessment, mockAssessment } from "../server/assess.ts";
 
@@ -36,8 +45,10 @@ test("level normalization: CEFR legacy codes map into the language's evaluation 
 });
 
 test("evaluation systems: levels, rubrics, pass rules, language availability", () => {
-  assert.deepEqual(systemsForLang("en"), ["ielts", "cambridge"]);
-  assert.deepEqual(systemsForLang("es"), ["dele"]);
+  assert.deepEqual(systemsForLang("en"), ["ielts", "cambridge", "toefl"]);
+  assert.deepEqual(systemsForLang("es"), ["dele", "siele"]);
+  assert.deepEqual(systemsForLang("fr"), ["delf"]);
+  assert.deepEqual(systemsForLang("ja"), ["jlpt"]);
 
   for (const [id, sys] of Object.entries(EVAL_SYSTEMS)) {
     assert.ok(sys.levels.length >= 5, `${id} has levels`);
@@ -46,8 +57,8 @@ test("evaluation systems: levels, rubrics, pass rules, language availability", (
       assert.ok(prof, `profile ${lv} exists`);
       assert.equal(prof.system, id);
       assert.equal(prof.rubric.length >= 3, true, `${lv} has rubric`);
-      if (id === "ielts") {
-        assert.equal(prof.passRule.threshold, Number(lv.split("-")[1]), "IELTS level's own band is its threshold");
+      if (id === "ielts" || id === "toefl") {
+        assert.equal(prof.passRule.threshold, Number(lv.split("-")[1]), "level's own score is its threshold");
       } else {
         assert.equal(prof.passRule.threshold, sys.passThreshold);
       }
@@ -66,7 +77,7 @@ test("evaluation systems: levels, rubrics, pass rules, language availability", (
   assert.equal(evalSystemForLevel("cambridge-b2"), "cambridge");
   assert.equal(evalSystemForLevel("dele-b1"), "dele");
   assert.equal(resolveLevelProfile("en", "ielts-7.0").code, "ielts-7.0");
-  assert.deepEqual(LANGS.en.systems ?? systemsForLang("en"), ["ielts", "cambridge"]);
+  assert.deepEqual(LANGS.en.systems ?? systemsForLang("en"), ["ielts", "cambridge", "toefl"]);
 });
 
 test("buildInstructions carries the level contract, rubric summary and focus knowledge points", () => {
@@ -239,4 +250,216 @@ test("documents: type detection, docx text, chunking, kp extraction parsing & me
   );
   assert.equal(many.length, 3);
   assert.equal(many.some((m) => m.kind === "grammar"), true, "grammar has priority when truncating");
+});
+
+function listenServer(handler) {
+  return new Promise((resolve) => {
+    const srv = http.createServer(handler);
+    srv.listen(0, "127.0.0.1", () => resolve({ srv, port: srv.address().port }));
+  });
+}
+
+function closeServer(srv) {
+  return new Promise((resolve) => srv.close(() => resolve()));
+}
+
+test("documents: detectKind supports epub / pptx / audio / subtitles", () => {
+  assert.equal(detectKind("book.epub", ""), "epub");
+  assert.equal(detectKind("x.bin", "application/epub+zip"), "epub");
+  assert.equal(detectKind("deck.pptx", ""), "pptx");
+  assert.equal(
+    detectKind("x.bin", "application/vnd.openxmlformats-officedocument.presentationml.presentation"),
+    "pptx",
+  );
+  for (const ext of ["wav", "mp3", "m4a", "ogg", "flac"]) {
+    assert.equal(detectKind(`clip.${ext}`, ""), "audio", `.${ext} detected as audio`);
+  }
+  assert.equal(detectKind("x.bin", "audio/wav"), "audio");
+  assert.equal(detectKind("subs.srt", ""), "text");
+  assert.equal(detectKind("subs.vtt", "text/vtt"), "text");
+  assert.equal(detectKind("a.png", "image/png"), null);
+});
+
+test("documents: EPUB extraction follows spine order and decodes entities", async () => {
+  const longA = "Chapter alpha content &amp; details. " .repeat(6);
+  const longB = "Chapter beta content &lt;with&gt; entities. ".repeat(6);
+  const zip = zipSync({
+    mimetype: strToU8("application/epub+zip"),
+    "META-INF/container.xml": strToU8(
+      `<?xml version="1.0"?><container><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>`,
+    ),
+    "OEBPS/content.opf": strToU8(
+      `<?xml version="1.0"?><package><manifest>` +
+        `<item id="a" href="a.xhtml" media-type="application/xhtml+xml"/>` +
+        `<item id="b" href="b.xhtml" media-type="application/xhtml+xml"/>` +
+        `</manifest><spine><itemref idref="b"/><itemref idref="a"/></spine></package>`,
+    ),
+    "OEBPS/a.xhtml": strToU8(
+      `<html><head><title>Skip me</title><style>body{color:red}</style></head><body><script>alert(1)</script><p>${longA}</p></body></html>`,
+    ),
+    "OEBPS/b.xhtml": strToU8(
+      `<html><body><div>${longB}</div></body></html>`,
+    ),
+  });
+  const direct = epubToText(zip);
+  assert.ok(direct.indexOf("Chapter beta") < direct.indexOf("Chapter alpha"), "spine order wins over filename order");
+  assert.match(direct, /content & details/);
+  assert.match(direct, /content <with> entities/);
+  assert.doesNotMatch(direct, /alert\(1\)|color:red|Skip me/);
+
+  const parsed = await parseDocument("book.epub", "application/epub+zip", Buffer.from(zip));
+  assert.equal(parsed.kind, "epub");
+  assert.ok(parsed.text.indexOf("Chapter beta") < parsed.text.indexOf("Chapter alpha"));
+  assert.throws(() => epubToText(strToU8("not a zip")), /无法解析 EPUB/);
+
+  // fallback when container/OPF is missing: html files by filename order
+  const fb = zipSync({
+    "b.html": strToU8(`<html><body><p>${longB}</p></body></html>`),
+    "a.html": strToU8(`<html><body><p>${longA}</p></body></html>`),
+  });
+  const fbText = epubToText(fb);
+  assert.ok(fbText.indexOf("Chapter alpha") < fbText.indexOf("Chapter beta"));
+});
+
+test("documents: PPTX extraction orders slides numerically and decodes entities", async () => {
+  const t1 = "Slide one text &amp; more. ".repeat(8);
+  const t2 = "Slide two text &#233; extra. ".repeat(8);
+  const slideXml = (txt) =>
+    strToU8(`<p:sld><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>${txt}</a:t></a:r></a:p><a:p><a:r><a:t>Second line</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>`);
+  const zip = zipSync({
+    "ppt/slides/slide10.xml": slideXml("Slide ten after"),
+    "ppt/slides/slide2.xml": slideXml(t2),
+    "ppt/slides/slide1.xml": slideXml(t1),
+  });
+  const text = pptxToText(zip);
+  assert.ok(text.indexOf("Slide one") < text.indexOf("Slide two"));
+  assert.ok(text.indexOf("Slide two") < text.indexOf("Slide ten"), "numeric order: slide2 before slide10");
+  assert.match(text, /text & more/);
+  assert.match(text, /text é extra/);
+  assert.match(text, /Second line/);
+
+  const parsed = await parseDocument("deck.pptx", "", Buffer.from(zip));
+  assert.equal(parsed.kind, "pptx");
+  assert.ok(parsed.text.indexOf("Slide one") < parsed.text.indexOf("Slide two"));
+  assert.throws(() => pptxToText(zipSync({ "ppt/slides/notes.xml": strToU8("x") })), /未找到幻灯片/);
+  assert.throws(() => pptxToText(strToU8("not a zip")), /无法解析 PowerPoint/);
+});
+
+test("documents: audio parsing uses sidecar /asr_file and friendly errors", async () => {
+  const transcript = "hello audio transcript this is enough long text for audio";
+  let seen = null;
+  const { srv, port } = await listenServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      seen = {
+        url: req.url,
+        method: req.method,
+        contentType: req.headers["content-type"],
+        body: Buffer.concat(chunks),
+      };
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ text: transcript, language: "en" }));
+    });
+  });
+  try {
+    const cfg = { voiceSidecarUrl: `http://127.0.0.1:${port}` };
+    const audio = Buffer.from("fake-wav-bytes");
+    const parsed = await parseDocument("a.wav", "audio/wav", audio, cfg);
+    assert.equal(parsed.kind, "audio");
+    assert.equal(parsed.text, transcript);
+    assert.equal(seen.method, "POST");
+    assert.equal(seen.url, "/asr_file");
+    assert.equal(seen.contentType, "audio/wav");
+    assert.deepEqual(seen.body, audio);
+
+    // lang query param + non-audio mime falls back to octet-stream
+    const cfgLang = { voiceSidecarUrl: `http://127.0.0.1:${port}` };
+    await parseDocument("b.mp3", "text/plain", audio, cfgLang);
+    assert.equal(seen.contentType, "application/octet-stream");
+
+    // no cfg
+    await assert.rejects(() => parseDocument("a.wav", "audio/wav", audio), /音频转写需要服务端配置/);
+
+    // too large (>25MB)
+    const big = Buffer.alloc(25 * 1024 * 1024 + 1);
+    await assert.rejects(() => parseDocument("big.wav", "audio/wav", big, cfg), /音频文件过大（最大 25MB）/);
+  } finally {
+    await closeServer(srv);
+  }
+
+  // unreachable sidecar → friendly Chinese error
+  const tmp = await listenServer((req, res) => res.end());
+  const deadPort = tmp.port;
+  await closeServer(tmp.srv);
+  await assert.rejects(
+    () => parseDocument("a.wav", "audio/wav", Buffer.from("abc"), { voiceSidecarUrl: `http://127.0.0.1:${deadPort}` }),
+    /音频转写失败：本地语音 sidecar 未启动或不可用（请先运行 voice\\start_voice\.cmd）——/,
+  );
+});
+
+test("documents: extraction queue runs serially and reports queued state", async () => {
+  let active = 0;
+  let maxConcurrent = 0;
+  const { srv, port } = await listenServer((req, res) => {
+    active += 1;
+    maxConcurrent = Math.max(maxConcurrent, active);
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      setTimeout(() => {
+        active -= 1;
+        const payload = {
+          language: "en",
+          knowledge_points: [{ kind: "vocab", term: "hello", meaning_zh: "你好", example: "", note: "", level_hint: "A1" }],
+        };
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ output_text: JSON.stringify(payload), usage: { input_tokens: 10, output_tokens: 10 } }));
+      }, 150);
+    });
+  });
+  const doc1 = createDoc({ title: "d1", filename: "d1.txt", mime: "text/plain", size_bytes: 10, char_count: 10 });
+  const doc2 = createDoc({ title: "d2", filename: "d2.txt", mime: "text/plain", size_bytes: 10, char_count: 10 });
+  addDocChunks(doc1.id, ["first document chunk"]);
+  addDocChunks(doc2.id, ["second document chunk"]);
+  updateDoc(doc1.id, { progress_total: 1 });
+  updateDoc(doc2.id, { progress_total: 1 });
+  const cfg = {
+    openaiApiKey: "test-key",
+    openaiBaseUrl: `http://127.0.0.1:${port}`,
+    extractModel: "test-model",
+    coachModel: "test-model",
+  };
+  try {
+    startExtraction(doc1.id, cfg);
+    startExtraction(doc2.id, cfg);
+    // second doc queued while first is extracting
+    assert.equal(getDocRow(doc1.id).status, "extracting");
+    assert.equal(getDocRow(doc2.id).status, "queued");
+    // duplicate queue request is ignored
+    startExtraction(doc2.id, cfg);
+    assert.deepEqual(getQueueState().queued, [doc2.id]);
+    assert.equal(getQueueState().running, doc1.id);
+
+    const deadline = Date.now() + 6000;
+    while (Date.now() < deadline) {
+      const s1 = getDocRow(doc1.id)?.status;
+      const s2 = getDocRow(doc2.id)?.status;
+      if (s1 === "ready" && s2 === "ready") break;
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    const r1 = getDocRow(doc1.id);
+    const r2 = getDocRow(doc2.id);
+    assert.equal(r1.status, "ready", `doc1 ready (error: ${r1.error})`);
+    assert.equal(r2.status, "ready", `doc2 ready (error: ${r2.error})`);
+    assert.equal(r1.kp_count, 1);
+    assert.equal(r2.kp_count, 1);
+    assert.equal(maxConcurrent, 1, "extraction requests must not overlap");
+    assert.deepEqual(getQueueState(), { running: null, queued: [] });
+  } finally {
+    await closeServer(srv);
+    deleteDoc(doc1.id);
+    deleteDoc(doc2.id);
+    closeDb();
+  }
 });
