@@ -4,3 +4,7 @@ data/
 *.log
 voice/.venv/
 voice/models/
+voice/models/
+*.part
+voice/corpora/
+corpora/

@@ -91,9 +91,13 @@ export class LocalVoiceAdapter implements VoiceAdapter {
   // current generation
   private abort: AbortController | null = null;
   private current: { responseId: string; itemId: string; text: string; status: string } | null = null;
-  private ttsQueue: string[] = [];
+  private ttsQueue: { text: string; responseId: string; itemId: string; epoch: number }[] = [];
   private ttsRunning = false;
   private ttsEpoch = 0;
+  // residual samples for partial frames + audio captured while ASR is busy
+  private frameCarry: Float32Array | null = null;
+  private pendingAudio: Float32Array[] = [];
+  private pendingSamples = 0;
 
   // VAD state
   private speaking = false;
@@ -132,7 +136,7 @@ export class LocalVoiceAdapter implements VoiceAdapter {
   }
 
   sendAudio(b64: string): void {
-    if (this.closed || this.transcribing) return;
+    if (this.closed) return;
     let samples: Float32Array;
     try {
       samples = b64PcmToFloat(b64);
@@ -140,9 +144,33 @@ export class LocalVoiceAdapter implements VoiceAdapter {
       return;
     }
     if (!samples.length) return;
+    let buf = samples;
+    if (this.frameCarry && this.frameCarry.length) {
+      const merged = new Float32Array(this.frameCarry.length + samples.length);
+      merged.set(this.frameCarry, 0);
+      merged.set(samples, this.frameCarry.length);
+      buf = merged;
+      this.frameCarry = null;
+    }
+    const full = buf.length - (buf.length % FRAME);
+    if (full < buf.length) this.frameCarry = buf.slice(full).slice();
+    if (full === 0) return;
+    const chunk = buf.subarray(0, full).slice();
+    if (this.transcribing) {
+      // buffer up to ~20 s of audio while ASR is running
+      if (this.pendingSamples < SR * 20) {
+        this.pendingAudio.push(chunk);
+        this.pendingSamples += chunk.length;
+      }
+      return;
+    }
+    this.feedSamples(chunk);
+  }
+
+  private feedSamples(chunk: Float32Array): void {
     const assistantSpeaking = this.ttsRunning || this.ttsQueue.length > 0;
-    for (let off = 0; off < samples.length; off += FRAME) {
-      const frame = samples.subarray(off, Math.min(samples.length, off + FRAME));
+    for (let off = 0; off < chunk.length; off += FRAME) {
+      const frame = chunk.subarray(off, Math.min(chunk.length, off + FRAME));
       if (frame.length < FRAME) break;
       this.processFrame(frame, assistantSpeaking);
     }
@@ -247,6 +275,21 @@ export class LocalVoiceAdapter implements VoiceAdapter {
       this.transcribing = false;
       this.preRoll = [];
       this.loudFrames = 0;
+      if (!this.closed) {
+        const pending = this.pendingAudio;
+        this.pendingAudio = [];
+        const count = this.pendingSamples;
+        this.pendingSamples = 0;
+        if (count > 0 && pending.length) {
+          const merged = new Float32Array(count);
+          let o = 0;
+          for (const p of pending) {
+            merged.set(p, o);
+            o += p.length;
+          }
+          this.feedSamples(merged);
+        }
+      }
     }
   }
 
@@ -299,7 +342,11 @@ export class LocalVoiceAdapter implements VoiceAdapter {
 
     const ctrl = new AbortController();
     this.abort = ctrl;
-    const timeout = setTimeout(() => ctrl.abort(), 90000);
+    let timedOut = false;
+    const timeout = setTimeout(() => {
+      timedOut = true;
+      ctrl.abort();
+    }, 90000);
     const instructions = extraInstruction
       ? `${this.instructions}\n\n# This turn\n${extraInstruction}`
       : this.instructions;
@@ -308,6 +355,7 @@ export class LocalVoiceAdapter implements VoiceAdapter {
 
     let usage: { input_tokens?: number; output_tokens?: number } | null = null;
     let ttsBuf = "";
+    let enqueuedAny = false;
     try {
       const res = await fetch(`${this.opts.baseUrl}/responses`, {
         method: "POST",
@@ -358,7 +406,10 @@ export class LocalVoiceAdapter implements VoiceAdapter {
             ttsBuf += ev.delta;
             const [sents, rest] = takeSentences(ttsBuf);
             ttsBuf = rest;
-            for (const s of sents) this.enqueueTts(s, responseId, itemId, epoch);
+            for (const s of sents) {
+              this.enqueueTts(s, responseId, itemId, epoch);
+              enqueuedAny = true;
+            }
           } else if (type === "response.completed" || type === "response.incomplete") {
             const u = ev?.response?.usage;
             if (u) usage = { input_tokens: u.input_tokens, output_tokens: u.output_tokens };
@@ -373,7 +424,10 @@ export class LocalVoiceAdapter implements VoiceAdapter {
       }
     } catch (err) {
       if (this.closed) return;
-      if (ctrl.signal.aborted || current.status !== "completed") {
+      if (timedOut) {
+        current.status = "failed";
+        this.opts.onEvent({ type: "error", message: "AI 对话生成超时", code: "chat_timeout" });
+      } else if (ctrl.signal.aborted || current.status !== "completed") {
         current.status = current.text.trim() ? "cancelled" : "failed";
       } else {
         current.status = "failed";
@@ -391,9 +445,12 @@ export class LocalVoiceAdapter implements VoiceAdapter {
     // flush remaining text to TTS
     if (current.status !== "failed") {
       const rest = cleanForTts(ttsBuf);
-      if (rest) this.enqueueTts(rest, responseId, itemId, epoch);
-      // also synthesize the whole text if nothing was split (very short reply)
-      if (!this.ttsRunning && !this.ttsQueue.length && text) {
+      if (rest) {
+        this.enqueueTts(rest, responseId, itemId, epoch);
+        enqueuedAny = true;
+      }
+      // fall back to synthesizing the whole reply only if nothing was enqueued (e.g. no sentence split)
+      if (!enqueuedAny && text) {
         this.enqueueTts(cleanForTts(text), responseId, itemId, epoch);
       }
     }
@@ -421,9 +478,18 @@ export class LocalVoiceAdapter implements VoiceAdapter {
   private enqueueTts(text: string, responseId: string, itemId: string, epoch: number): void {
     const clean = cleanForTts(text);
     if (!clean || clean.replace(/[^\p{L}\p{N}]/gu, "").length < 2) return;
-    if (epoch !== this.ttsEpoch) return;
-    this.ttsQueue.push(clean);
-    if (!this.ttsRunning) void this.runTtsLoop(responseId, itemId, epoch);
+    if (epoch !== this.ttsEpoch || this.closed) return;
+    this.ttsQueue.push({ text: clean, responseId, itemId, epoch });
+    this.kickTts();
+  }
+
+  private kickTts(): void {
+    if (this.ttsRunning || this.closed) return;
+    this.ttsRunning = true;
+    void this.runTtsLoop().finally(() => {
+      this.ttsRunning = false;
+      if (!this.closed && this.ttsQueue.length) this.kickTts();
+    });
   }
 
   private ttsLang(): string {
@@ -444,41 +510,33 @@ export class LocalVoiceAdapter implements VoiceAdapter {
     return "af_heart";
   }
 
-  private async runTtsLoop(responseId: string, itemId: string, epoch: number): Promise<void> {
-    this.ttsRunning = true;
-    try {
-      while (this.ttsQueue.length) {
-        if (epoch !== this.ttsEpoch || this.closed) {
-          this.ttsQueue = [];
-          break;
-        }
-        const text = this.ttsQueue.shift()!;
-        let pcm: Buffer;
-        try {
-          pcm = await sidecarTts(this.opts.sidecarUrl, {
-            text,
-            engine: this.opts.ttsEngine,
-            voice: this.defaultVoice(),
-            lang: this.ttsLang(),
-            speed: this.opts.speed,
-            refWav: this.opts.refWav,
-            modelDir: this.opts.modelDir,
-          });
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          this.opts.onEvent({ type: "notice", message: `语音合成失败：${msg.slice(0, 160)}` });
-          continue;
-        }
-        if (epoch !== this.ttsEpoch || this.closed) break;
-        this.opts.onEvent({
-          type: "audio_delta",
-          responseId,
-          itemId,
-          b64: pcm.toString("base64"),
+  private async runTtsLoop(): Promise<void> {
+    while (this.ttsQueue.length && !this.closed) {
+      const item = this.ttsQueue.shift()!;
+      if (item.epoch !== this.ttsEpoch) continue;
+      let pcm: Buffer;
+      try {
+        pcm = await sidecarTts(this.opts.sidecarUrl, {
+          text: item.text,
+          engine: this.opts.ttsEngine,
+          voice: this.defaultVoice(),
+          lang: this.ttsLang(),
+          speed: this.opts.speed,
+          refWav: this.opts.refWav,
+          modelDir: this.opts.modelDir,
         });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.opts.onEvent({ type: "notice", message: `语音合成失败：${msg.slice(0, 160)}` });
+        continue;
       }
-    } finally {
-      this.ttsRunning = false;
+      if (this.closed || item.epoch !== this.ttsEpoch) continue;
+      this.opts.onEvent({
+        type: "audio_delta",
+        responseId: item.responseId,
+        itemId: item.itemId,
+        b64: pcm.toString("base64"),
+      });
     }
   }
 

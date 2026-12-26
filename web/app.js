@@ -47,6 +47,9 @@ const state = {
   focus: [],
   docsPollTimer: null,
   ttsPlayer: null,
+  ttsAbort: null,
+  startSeq: 0,
+  liveDraftResponse: null,
   voiceProfiles: [],
   voicePollTimer: null,
 };
@@ -203,13 +206,18 @@ function teardownAudio() {
   state.micReady = false;
   state.micMuted = false;
   state.assistantPlaying = false;
+  state.bargeChunks = 0;
   if (!a) { refreshMic(); return; }
   try {
     if (a.pendingTimer) clearTimeout(a.pendingTimer);
+    a.pending = [];
+    a.chunks = [];
+    if (a.node) { try { a.node.port.onmessage = null; } catch { /* ignore */ } }
     for (const s of a.sources) { try { s.onended = null; s.stop(); } catch { /* ignore */ } }
     a.sources.clear();
     a.node?.disconnect();
     a.src?.disconnect();
+    a.sink?.disconnect();
     for (const tr of a.stream?.getTracks?.() || []) tr.stop();
     a.ctx?.close?.();
   } catch { /* ignore */ }
@@ -249,7 +257,7 @@ function speakText(text) {
   u.lang = ttsLang();
   const v = pickTtsVoice();
   if (v) u.voice = v;
-  u.rate = Math.min(1.5, Math.max(0.5, Number(state.settings?.voiceSpeed || 1) * 0.95));
+  u.rate = Math.min(1.5, Math.max(0.5, Number(state.settings?.speed || 1) * 0.95));
   u.onstart = () => { if (seq === state.speakSeq) { state.assistantPlaying = true; refreshMic(); } };
   const finish = () => { if (seq === state.speakSeq) { state.assistantPlaying = false; refreshMic(); } };
   u.onend = finish;
@@ -270,6 +278,12 @@ function stopServerTts() {
   for (const s of p.sources) { s.onended = null; try { s.stop(); } catch { /* ignore */ } }
   p.sources.clear();
   p.playing = false;
+  if (p.timer) { clearTimeout(p.timer); p.timer = null; }
+  p.abort = p.abort || null;
+  if (state.ttsAbort) {
+    try { state.ttsAbort.abort(); } catch { /* ignore */ }
+    state.ttsAbort = null;
+  }
 }
 async function speakViaServer(text, opts = {}) {
   const t = String(text || "").trim().slice(0, 800);
@@ -286,6 +300,8 @@ async function speakViaServer(text, opts = {}) {
     speed: opts.speed || Number(s.speed || 1),
     voiceProfileId: engine === "xtts" ? s.voiceProfileId || "" : "",
   };
+  const ctrl = new AbortController();
+  state.ttsAbort = ctrl;
   try {
     stopServerTts();
     if ("speechSynthesis" in window) { try { window.speechSynthesis.cancel(); } catch { /* ignore */ } }
@@ -293,6 +309,7 @@ async function speakViaServer(text, opts = {}) {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify(payload),
+      signal: ctrl.signal,
     });
     if (!res.ok) {
       let msg = `HTTP ${res.status}`;
@@ -301,6 +318,7 @@ async function speakViaServer(text, opts = {}) {
     }
     const ab = await res.arrayBuffer();
     if (!ab.byteLength) throw new Error("空音频");
+    if (ctrl.signal.aborted || state.ttsAbort !== ctrl) return;
     let p = state.ttsPlayer;
     if (!p) { p = state.ttsPlayer = { ctx: null, sources: new Set(), playing: false }; }
     if (!p.ctx || p.ctx.state === "closed") p.ctx = new AudioContext({ sampleRate: 24000 });
@@ -318,8 +336,11 @@ async function speakViaServer(text, opts = {}) {
     src.onended = () => { p.sources.delete(src); if (p.sources.size === 0) p.playing = false; };
     src.start();
   } catch (e) {
+    if (ctrl.signal.aborted || state.ttsAbort !== ctrl) return;
     showToast("朗读失败：" + (e?.message || e));
     try { speakText(t); } catch { /* ignore */ }
+  } finally {
+    if (state.ttsAbort === ctrl) state.ttsAbort = null;
   }
 }
 function renderVoiceControls() {
@@ -607,6 +628,7 @@ function sendSpokenText(text) {
 }
 
 function onMicBuffer(ab) {
+  if (state.ended || state.stopping || !state.session) return;
   const i16 = new Int16Array(ab);
   let sum = 0;
   for (let i = 0; i < i16.length; i++) { const v = i16[i] / 32768; sum += v * v; }
@@ -616,7 +638,7 @@ function onMicBuffer(ab) {
     state.ws.send(JSON.stringify({ type: "audio", b64: i16ToB64(i16) }));
   }
   // 本地打断兜底：AI 还在播报时，检测到持续人声 → 主动取消并截断
-  if (state.audio?.playing && !state.micMuted && rms > 0.055) {
+  if (!state.micMuted && rms > 0.055 && (state.audio?.playing || (state.assistantPlaying && state.textVoice))) {
     state.bargeChunks += 1;
     if (state.bargeChunks >= 9 && Date.now() - state.bargeGuardAt > 600) triggerLocalInterrupt();
   } else {
@@ -1118,6 +1140,7 @@ async function openDocs() {
 
 /* ============================ 服务端消息 ============================ */
 function handleServerMessage(msg) {
+  if (state.ended || !state.session) return;
   switch (msg.type) {
     case "ready": return onReady(msg);
     case "notice": return showBanner(msg.message || "", "");
@@ -1418,10 +1441,12 @@ function resetSessionUI() {
 async function startSession() {
   if (state.starting) return;
   state.starting = true;
+  const seq = ++state.startSeq;
   const btn = $("btnStart");
   btn.disabled = true;
   btn.textContent = "准备中…";
   hideBanner();
+  closeWs();
   try {
     const payload = collectSettings();
     const res = await fetch("/api/sessions", {
@@ -1429,8 +1454,11 @@ async function startSession() {
       headers: { "content-type": "application/json" },
       body: JSON.stringify(payload),
     });
-    if (!res.ok) throw new Error(`创建会话失败（${res.status}）`);
-    const data = await res.json();
+    if (seq !== state.startSeq) return;
+    let data = {};
+    try { data = await res.json(); } catch { /* ignore */ }
+    if (!res.ok) throw new Error(data.error || `创建会话失败（${res.status}）`);
+    if (!data.session?.id) throw new Error("创建会话失败：响应缺少会话 ID");
     state.session = data.session;
     state.provider = data.provider;
     state.mock = data.mock;
@@ -1450,6 +1478,7 @@ async function startSession() {
         refreshMic();
         showBanner(`麦克风不可用：${state.audioError}。仍可在下方用输入框打字练习。`, "error", true);
       }
+      if (seq !== state.startSeq) { teardownAudio(); return; }
     } else if (data.provider === "text") {
       setupTextVoice();
     } else {
@@ -1457,7 +1486,7 @@ async function startSession() {
     }
     connectWs(data.session.id);
   } catch (e) {
-    showBanner("启动失败：" + (e?.message || e), "error", true);
+    if (seq === state.startSeq) showBanner("启动失败：" + (e?.message || e), "error", true);
   } finally {
     state.starting = false;
     btn.disabled = false;
@@ -1480,16 +1509,19 @@ function connectWs(sessionId) {
     try { ws.send(JSON.stringify({ type: "start" })); } catch { /* ignore */ }
   };
   ws.onmessage = (ev) => {
+    if (state.ws !== ws) return;
     let msg;
     try { msg = JSON.parse(ev.data); } catch { return; }
     if (msg && typeof msg === "object") handleServerMessage(msg);
   };
   ws.onerror = () => {
+    if (state.ws !== ws) return;
     if (!state.ended) showBanner("与本地后端的 WebSocket 连接出错（后端是否已停止？）", "error", true);
   };
   ws.onclose = () => {
+    if (state.ws !== ws) return;
     state.wsOpen = false;
-    if (state.ws === ws) state.ws = null;
+    state.ws = null;
     if (!state.ended && state.session) {
       if (state.pendingEndReason) {
         finalizeEnd(state.pendingEndReason);
@@ -1531,7 +1563,7 @@ function finalizeEnd(reason) {
   state.endTimer = null;
   clearInterval(state.timerId);
   state.timerId = null;
-  setTimeout(() => closeWs(), 200);
+  closeWs();
   teardownAudio();
   teardownTextVoice();
   stopServerTts();
@@ -1565,8 +1597,11 @@ function showEndPanel(reason) {
 }
 
 function backToSetup() {
+  state.startSeq += 1;
   closeWs();
   teardownAudio();
+  teardownTextVoice();
+  stopServerTts();
   clearInterval(state.timerId);
   state.timerId = null;
   state.session = null;

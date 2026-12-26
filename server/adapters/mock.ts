@@ -12,6 +12,8 @@ export class MockAdapter implements VoiceAdapter {
   private userSeq = 0;
   private respSeq = 0;
   private closed = false;
+  private activeRespId: string | null = null;
+  private cancelledResps = new Set<string>();
 
   constructor(opts: AdapterOptions) {
     this.opts = opts;
@@ -45,15 +47,20 @@ export class MockAdapter implements VoiceAdapter {
   private queueReply(text: string, delayMs: number): void {
     const respId = `mock-resp-${++this.respSeq}`;
     const itemId = `mock-item-${this.respSeq}`;
+    this.activeRespId = respId;
     this.later(delayMs, () => {
+      if (this.cancelledResps.has(respId)) return;
       this.opts.onEvent({ type: "response_started", responseId: respId });
     });
     // stream the transcript word by word
     const words = text.split(" ");
     let i = 0;
     const step = () => {
+      if (this.cancelledResps.has(respId)) return;
       if (i >= words.length) {
         this.later(60, () => {
+          if (this.cancelledResps.has(respId)) return;
+          if (this.activeRespId === respId) this.activeRespId = null;
           this.opts.onEvent({ type: "assistant_transcript_done", responseId: respId, itemId, text });
           this.opts.onEvent({ type: "response_done", responseId: respId, status: "completed", usage: null, transcript: text });
         });
@@ -72,6 +79,7 @@ export class MockAdapter implements VoiceAdapter {
   }
 
   sendUserText(text: string): void {
+    if (this.closed) return;
     const itemId = `mock-user-${++this.userSeq}`;
     this.later(40, () => {
       this.opts.onEvent({ type: "user_transcript", itemId, text });
@@ -85,7 +93,14 @@ export class MockAdapter implements VoiceAdapter {
   }
 
   interrupt(_opts: { itemId?: string; audioEndMs?: number }): void {
-    /* nothing playing in mock mode */
+    if (this.activeRespId) {
+      const rid = this.activeRespId;
+      this.activeRespId = null;
+      this.cancelledResps.add(rid);
+      // keep the set bounded
+      if (this.cancelledResps.size > 50) this.cancelledResps = new Set([rid]);
+      this.opts.onEvent({ type: "response_done", responseId: rid, status: "cancelled", usage: null, transcript: "" });
+    }
   }
 
   updateInstructions(_instructions: string): void {
@@ -94,6 +109,7 @@ export class MockAdapter implements VoiceAdapter {
 
   close(): void {
     this.closed = true;
+    this.activeRespId = null;
     for (const t of this.timers) clearTimeout(t);
     this.timers.clear();
   }

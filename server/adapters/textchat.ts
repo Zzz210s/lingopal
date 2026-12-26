@@ -27,7 +27,6 @@ export class TextChatAdapter implements VoiceAdapter {
   private history: ChatTurn[] = [];
   private instructions: string;
   private abort: AbortController | null = null;
-  private current: { responseId: string; itemId: string; text: string } | null = null;
   private closed = false;
   private seq = 0;
 
@@ -90,14 +89,26 @@ export class TextChatAdapter implements VoiceAdapter {
 
   private async generate(extraInstruction?: string): Promise<void> {
     if (this.closed) return;
+    if (this.abort) {
+      try {
+        this.abort.abort();
+      } catch {
+        /* ignore */
+      }
+    }
     const responseId = `tresp_${Date.now().toString(36)}_${++this.seq}`;
     const itemId = `titem_${this.seq}`;
-    this.current = { responseId, itemId, text: "" };
+    let text = "";
+    let status = "completed";
     this.opts.onEvent({ type: "response_started", responseId });
 
     const ctrl = new AbortController();
     this.abort = ctrl;
-    const timeout = setTimeout(() => ctrl.abort(), 60000);
+    let timedOut = false;
+    const timeout = setTimeout(() => {
+      timedOut = true;
+      ctrl.abort();
+    }, 60000);
     const instructions = extraInstruction
       ? `${this.instructions}\n\n# This turn\n${extraInstruction}`
       : this.instructions;
@@ -105,7 +116,6 @@ export class TextChatAdapter implements VoiceAdapter {
     if (!input.length) input.push({ role: "user", content: "（请开始）" });
 
     let usage: { input_tokens?: number; output_tokens?: number } | null = null;
-    let status = "completed";
     try {
       const res = await fetch(`${this.opts.baseUrl}/responses`, {
         method: "POST",
@@ -146,7 +156,7 @@ export class TextChatAdapter implements VoiceAdapter {
           }
           const type = ev?.type;
           if (type === "response.output_text.delta" && typeof ev.delta === "string" && ev.delta) {
-            this.current.text += ev.delta;
+            text += ev.delta;
             this.opts.onEvent({
               type: "assistant_transcript_delta",
               responseId,
@@ -162,14 +172,13 @@ export class TextChatAdapter implements VoiceAdapter {
           }
         }
       }
-      if (status === "completed" && this.current.text.trim()) {
-        this.history.push({ role: "assistant", content: this.current.text.trim() });
-      }
     } catch (err) {
       if (this.closed) return;
-      const aborted = ctrl.signal.aborted && this.current.text.length > 0;
-      if (aborted || ctrl.signal.aborted) {
-        status = "cancelled";
+      if (timedOut) {
+        status = "failed";
+        this.opts.onEvent({ type: "error", message: "AI 对话生成超时", code: "chat_timeout" });
+      } else if (ctrl.signal.aborted) {
+        status = text.trim() ? "cancelled" : "failed";
       } else {
         status = "failed";
         const message = err instanceof Error ? err.message : String(err);
@@ -180,13 +189,18 @@ export class TextChatAdapter implements VoiceAdapter {
       if (this.abort === ctrl) this.abort = null;
     }
     if (this.closed) return;
-    const text = this.current.text.trim();
-    if (status === "completed" && !text) status = "failed";
+    if (status === "completed") {
+      if (!text.trim()) status = "failed";
+      else {
+        this.history.push({ role: "assistant", content: text.trim() });
+        if (this.history.length > 12) this.history = this.history.slice(-12);
+      }
+    }
     this.opts.onEvent({
       type: "assistant_transcript_done",
       responseId,
       itemId,
-      text,
+      text: text.trim(),
     });
     if (usage) {
       const p = coachPrice(this.opts.chatModel);
@@ -199,8 +213,7 @@ export class TextChatAdapter implements VoiceAdapter {
       responseId,
       status,
       usage: null,
-      transcript: text,
+      transcript: text.trim(),
     });
-    this.current = null;
   }
 }

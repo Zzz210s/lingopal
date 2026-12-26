@@ -31,6 +31,9 @@ export class OpenAIRealtimeAdapter implements VoiceAdapter {
   /** Typed input requested a response while a previous one was being cancelled. */
   private pendingCreate = false;
   private createRetries = 0;
+  /** session.update deferred until the in-flight response finishes. */
+  private pendingSessionUpdate = false;
+  private readyTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(opts: AdapterOptions & { apiKey: string; realtimeUrl: string }) {
     this.opts = opts;
@@ -73,6 +76,16 @@ export class OpenAIRealtimeAdapter implements VoiceAdapter {
       return;
     }
     this.ws = ws;
+    this.readyTimer = setTimeout(() => {
+      if (this.ready || this.closing) return;
+      this.emit({ type: "error", message: "OpenAI Realtime 握手超时（20s），请检查网络或 REALTIME_API_KEY。", code: "handshake_timeout" });
+      this.emit({ type: "closed", code: 1006, reason: "handshake timeout" });
+      try {
+        ws.close();
+      } catch {
+        /* ignore */
+      }
+    }, 20000);
     ws.on("open", () => {
       this.sendSessionUpdate();
       // Flush frames queued before the handshake finished (typed input etc.), after session.update.
@@ -101,6 +114,10 @@ export class OpenAIRealtimeAdapter implements VoiceAdapter {
       // a 'close' event always follows; handled below
     });
     ws.on("close", (code: number, reason: Buffer) => {
+      if (this.readyTimer) {
+        clearTimeout(this.readyTimer);
+        this.readyTimer = null;
+      }
       const why = reason?.toString() || "";
       if (!this.closing) {
         this.emit({ type: "closed", code, reason: why });
@@ -183,8 +200,20 @@ export class OpenAIRealtimeAdapter implements VoiceAdapter {
         const delay = 250 * this.createRetries;
         setTimeout(() => {
           if (this.closing) return;
+          if (this.activeResponseId) {
+            this.pendingCreate = true;
+            return;
+          }
           this.sendRaw({ type: "response.create" });
         }, delay);
+      } else {
+        this.createRetries = 0;
+        this.pendingCreate = false;
+        this.emit({
+          type: "error",
+          code,
+          message: "上一轮回复尚未结束，无法生成新回复，请稍后再试一次。",
+        });
       }
       return true;
     }
@@ -227,7 +256,15 @@ export class OpenAIRealtimeAdapter implements VoiceAdapter {
       case "session.updated": {
         if (!this.ready) {
           this.ready = true;
+          if (this.readyTimer) {
+            clearTimeout(this.readyTimer);
+            this.readyTimer = null;
+          }
           this.emit({ type: "ready", model: this.opts.model, voice: this.opts.voice, mock: false });
+          if (this.pendingSessionUpdate) {
+            this.pendingSessionUpdate = false;
+            this.sendSessionUpdate();
+          }
         }
         return;
       }
@@ -305,6 +342,10 @@ export class OpenAIRealtimeAdapter implements VoiceAdapter {
           transcript: this.extractTranscript(resp),
         });
         this.flushPendingCreate();
+        if (this.pendingSessionUpdate) {
+          this.pendingSessionUpdate = false;
+          this.sendSessionUpdate();
+        }
         return;
       }
       case "conversation.item.truncated":
@@ -327,8 +368,13 @@ export class OpenAIRealtimeAdapter implements VoiceAdapter {
   updateInstructions(instructions: string): void {
     if (!instructions || instructions === this.instructions) return;
     this.instructions = instructions;
-    // Safe to send at any time: applies to subsequent responses without disturbing an in-flight one.
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) this.sendSessionUpdate();
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    if (this.activeResponseId) {
+      // Sending session.update mid-response is rejected by the server; defer to response.done.
+      this.pendingSessionUpdate = true;
+      return;
+    }
+    this.sendSessionUpdate();
   }
 
   sendAudio(b64: string): void {
@@ -354,16 +400,25 @@ export class OpenAIRealtimeAdapter implements VoiceAdapter {
   }
 
   private flushPendingCreate(): void {
-    if (!this.pendingCreate) return;
+    if (!this.pendingCreate || this.closing) return;
     this.pendingCreate = false;
-    setTimeout(() => {
+    const startedAt = Date.now();
+    const trySend = (): void => {
       if (this.closing) return;
       if (this.activeResponseId) {
-        this.pendingCreate = true;
+        // Give the server a little time to emit response.done; do not spin forever.
+        if (Date.now() - startedAt < 5000) {
+          this.pendingCreate = true;
+          setTimeout(() => {
+            this.pendingCreate = false;
+            trySend();
+          }, 150);
+        }
         return;
       }
       this.sendRaw({ type: "response.create" });
-    }, 20);
+    };
+    setTimeout(trySend, 20);
   }
 
   interrupt(opts: { itemId?: string; audioEndMs?: number }): void {
@@ -389,6 +444,10 @@ export class OpenAIRealtimeAdapter implements VoiceAdapter {
 
   close(): void {
     this.closing = true;
+    if (this.readyTimer) {
+      clearTimeout(this.readyTimer);
+      this.readyTimer = null;
+    }
     try {
       this.ws?.close(1000, "client stop");
     } catch {

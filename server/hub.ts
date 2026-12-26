@@ -45,6 +45,31 @@ const MOCK_COACH: CoachResult = {
   costUsd: 0,
 };
 
+const activeHandlers = new Map<string, (reason: string) => void>();
+const activeSockets = new Map<string, WebSocket>();
+
+export function isVoiceActive(sessionId: string): boolean {
+  return activeHandlers.has(sessionId);
+}
+
+export function endVoiceSession(sessionId: string, reason = "user"): boolean {
+  const h = activeHandlers.get(sessionId);
+  if (!h) return false;
+  h(reason);
+  return true;
+}
+
+export function closeAllVoiceSessions(): void {
+  for (const ws of activeSockets.values()) {
+    try {
+      ws.close(1001, "server shutting down");
+    } catch {
+      /* ignore */
+    }
+  }
+  activeSockets.clear();
+}
+
 export function handleVoiceConnection(ws: WebSocket, sessionId: string, cfg: AppConfig): void {
   const session = db.getSessionRow(sessionId);
   if (!session) {
@@ -52,16 +77,31 @@ export function handleVoiceConnection(ws: WebSocket, sessionId: string, cfg: App
     ws.close(4404, "session not found");
     return;
   }
+  if (session.status === "ended" || session.ended_at) {
+    ws.send(JSON.stringify({ type: "error", message: "会话已结束，请开始新会话", code: "session_ended" }));
+    ws.close(4409, "session ended");
+    return;
+  }
+  if (activeHandlers.has(sessionId)) {
+    ws.send(JSON.stringify({ type: "error", message: "该会话已有活动连接", code: "session_busy" }));
+    ws.close(4409, "session busy");
+    return;
+  }
   const settings = db.getSettings(db.defaultSettings(cfg.voice, cfg.speed));
-  const sessionLimitMs = Math.max(1, settings.sessionMinutes) * 60 * 1000;
-  const lang = (session.target_lang === "en" ? "en" : "es") as "en" | "es";
-  const docId = session.doc_id || "";
-  const profile = resolveLevelProfile(lang, session.level, session.eval_system || undefined);
-
   let adapter: VoiceAdapter | null = null;
   let started = false;
   let closed = false;
   let finishing = false;
+  const pendingCoach = new Set<Promise<void>>();
+  const queuedMessages: Record<string, unknown>[] = [];
+  const provider: "mock" | "text" | "local" | "openai" =
+    session.provider === "openai" || session.provider === "text" || session.provider === "local" || session.provider === "mock"
+      ? session.provider
+      : resolveProvider(cfg);
+  const sessionLimitMs = Math.max(1, settings.sessionMinutes) * 60 * 1000;
+  const lang = (session.target_lang === "en" ? "en" : "es") as "en" | "es";
+  const docId = session.doc_id || "";
+  const profile = resolveLevelProfile(lang, session.level, session.eval_system || undefined);
   let readyAt = 0;
   let timer: NodeJS.Timeout | null = null;
   let draftSeq = 0;
@@ -149,6 +189,17 @@ export function handleVoiceConnection(ws: WebSocket, sessionId: string, cfg: App
       ...init,
     };
     drafts.push(d);
+    if (drafts.length > 80) {
+      let removed = 0;
+      for (let i = 0; i < drafts.length && removed < 20; ) {
+        if (drafts[i].finalized && i < drafts.length - 40) {
+          drafts.splice(i, 1);
+          removed++;
+        } else {
+          i++;
+        }
+      }
+    }
     return d;
   }
 
@@ -255,7 +306,7 @@ export function handleVoiceConnection(ws: WebSocket, sessionId: string, cfg: App
           if (!closed) send({ type: "coach", turnId: turnId!, data: MOCK_COACH.report });
         }, 300);
       } else {
-        runCoach(
+        const task = runCoach(
           {
             targetLang: lang,
             variant: session.variant,
@@ -292,6 +343,8 @@ export function handleVoiceConnection(ws: WebSocket, sessionId: string, cfg: App
           .catch((err: unknown) => {
             if (!closed) send({ type: "coach_error", turnId, message: err instanceof Error ? err.message : String(err) });
           });
+        pendingCoach.add(task);
+        void task.finally(() => pendingCoach.delete(task));
       }
     }
   }
@@ -325,6 +378,7 @@ export function handleVoiceConnection(ws: WebSocket, sessionId: string, cfg: App
     }
     db.endSession(sessionId, "ended");
     try {
+      if (pendingCoach.size) await Promise.allSettled([...pendingCoach]);
       const { data, skipped } = await assessAndSave();
       if (data) {
         send({
@@ -374,6 +428,7 @@ export function handleVoiceConnection(ws: WebSocket, sessionId: string, cfg: App
         }, sessionLimitMs);
         sendUsage();
         try { adapter?.begin(); } catch { /* ignore */ }
+        deliverQueued();
         return;
       }
       case "speech_started": {
@@ -404,6 +459,8 @@ export function handleVoiceConnection(ws: WebSocket, sessionId: string, cfg: App
       case "speech_stopped": {
         let d = ev.itemId ? findDraftByUser(ev.itemId) : undefined;
         if (d && d.finalized) {
+          speechStartedAtMs = 0;
+          speechAudioMs = 0;
           send({ type: "speech_stopped", itemId: ev.itemId });
           return;
         }
@@ -428,14 +485,13 @@ export function handleVoiceConnection(ws: WebSocket, sessionId: string, cfg: App
       }
       case "user_transcript": {
         anyTranscript = true;
-        const d = findDraftByUser(ev.itemId);
-        if (d) {
-          d.userText = ev.text;
-        } else {
-          pendingUserTexts.set(ev.itemId, ev.text);
+        let d = findDraftByUser(ev.itemId);
+        if (!d) {
+          d = newDraft({ userItemId: ev.itemId });
         }
+        d.userText = ev.text;
         send({ type: "user_transcript", itemId: ev.itemId, text: ev.text });
-        if (d) maybeFinalize(d);
+        maybeFinalize(d);
         return;
       }
       case "transcript_failed": {
@@ -504,7 +560,8 @@ export function handleVoiceConnection(ws: WebSocket, sessionId: string, cfg: App
         if (ev.transcript && ev.transcript.trim().length > d.assistantText.length) {
           d.assistantText = ev.transcript;
         }
-        if (ev.status !== "completed") d.interrupted = true;
+        if (ev.status === "completed") d.interrupted = false;
+        else d.interrupted = true;
         if (session.provider === "openai") {
           addCost(estimateRealtimeCost(session.model, ev.usage as any));
         }
@@ -548,26 +605,17 @@ export function handleVoiceConnection(ws: WebSocket, sessionId: string, cfg: App
   }
 
   async function startUpstream(): Promise<void> {
-    if (started) return;
+    if (started || closed || finishing) return;
     started = true;
-    const provider = resolveProvider(cfg);
     if (docId && focusKps.length) {
       db.markKpIntroduced(focusKps.map((k) => k.id));
     }
     const instructions = instructionsForWindow();
     const opts = {
       settings: {
+        ...settings,
         targetLang: lang,
-        variant: session.variant,
         evalSystem: profile.system,
-        level: session.level,
-        scenario: session.scenario,
-        mode: session.mode as "immersion" | "scaffold",
-        voice: session.voice,
-        speed: session.speed,
-        sessionMinutes: settings.sessionMinutes,
-        dailyMinutes: settings.dailyMinutes,
-        dailyBudgetUsd: settings.dailyBudgetUsd,
         activeDocId: docId,
       },
       instructions,
@@ -578,7 +626,7 @@ export function handleVoiceConnection(ws: WebSocket, sessionId: string, cfg: App
       transcribeLanguages: cfg.transcribeLanguages,
       onEvent: onAdapterEvent,
     };
-    const llmModel = (settings.llmModel || cfg.coachModel).trim();
+    const llmModel = (session.model || settings.llmModel || cfg.coachModel).trim();
     if (provider === "mock") {
       adapter = new MockAdapter(opts);
       send({
@@ -596,7 +644,7 @@ export function handleVoiceConnection(ws: WebSocket, sessionId: string, cfg: App
       });
     } else if (provider === "local") {
       const health = await sidecarHealth(cfg.voiceSidecarUrl, 2500);
-      if (closed) return;
+      if (closed || finishing) return;
       if (!health || !health.asr?.present || health.asr?.error) {
         const reason = !health
           ? `本地语音服务未启动（${cfg.voiceSidecarUrl}）`
@@ -639,8 +687,23 @@ export function handleVoiceConnection(ws: WebSocket, sessionId: string, cfg: App
     } else {
       adapter = new OpenAIRealtimeAdapter({ ...opts, apiKey: cfg.realtimeApiKey, realtimeUrl: cfg.realtimeUrl });
     }
-    if (closed) return;
+    if (closed || finishing) return;
     adapter.connect();
+  }
+
+  function deliverQueued(): void {
+    if (!adapter) return;
+    while (queuedMessages.length && adapter) {
+      const m = queuedMessages.shift()!;
+      if (m.type === "audio" && typeof m.b64 === "string") adapter.sendAudio(m.b64);
+      else if (m.type === "user_text" && typeof m.text === "string") adapter.sendUserText(m.text);
+      else if (m.type === "interrupt") {
+        adapter.interrupt({
+          itemId: typeof m.itemId === "string" ? m.itemId : undefined,
+          audioEndMs: typeof m.audioEndMs === "number" ? m.audioEndMs : undefined,
+        });
+      }
+    }
   }
 
   ws.on("message", (data) => {
@@ -651,15 +714,22 @@ export function handleVoiceConnection(ws: WebSocket, sessionId: string, cfg: App
       return;
     }
     if (!msg || typeof msg !== "object") return;
+    if (closed) return;
+    if (finishing && msg.type !== "ping") return;
     switch (msg.type) {
       case "start":
         void startUpstream();
         return;
       case "audio": {
-        if (!adapter || typeof msg.b64 !== "string" || !msg.b64) return;
+        if (typeof msg.b64 !== "string" || !msg.b64) return;
+        if (!started) void startUpstream();
         const bytes = Math.floor((msg.b64.length * 3) / 4);
         const ms = (bytes / 48000) * 1000;
         if (speechStartedAtMs) speechAudioMs += ms;
+        if (!adapter) {
+          if (queuedMessages.length < 200) queuedMessages.push({ type: "audio", b64: msg.b64 });
+          return;
+        }
         adapter.sendAudio(msg.b64);
         return;
       }
@@ -669,15 +739,30 @@ export function handleVoiceConnection(ws: WebSocket, sessionId: string, cfg: App
         if (!started) void startUpstream();
         newDraft({ typedText: text, userText: text });
         send({ type: "user_text_ack", text });
-        adapter?.sendUserText(text);
+        if (!adapter) {
+          if (queuedMessages.length < 200) queuedMessages.push({ type: "user_text", text });
+          return;
+        }
+        adapter.sendUserText(text);
         return;
       }
       case "interrupt": {
-        const open = latestOpenDraft();
+        let open: Draft | undefined;
+        for (let i = drafts.length - 1; i >= 0; i--) {
+          const d = drafts[i];
+          if (!d.done && !d.finalized && (d.responseId || d.assistantItemId)) {
+            open = d;
+            break;
+          }
+        }
         const itemId = typeof msg.itemId === "string" ? msg.itemId : open?.assistantItemId;
         const audioEndMs = typeof msg.audioEndMs === "number" ? msg.audioEndMs : undefined;
         if (open && !open.done) open.interrupted = true;
-        adapter?.interrupt({ itemId, audioEndMs });
+        if (!adapter) {
+          if (queuedMessages.length < 200) queuedMessages.push({ type: "interrupt", itemId, audioEndMs });
+          return;
+        }
+        adapter.interrupt({ itemId, audioEndMs });
         return;
       }
       case "stop": {
@@ -694,8 +779,12 @@ export function handleVoiceConnection(ws: WebSocket, sessionId: string, cfg: App
 
   ws.on("close", () => {
     closed = true;
+    if (activeSockets.get(sessionId) === ws) activeSockets.delete(sessionId);
+    activeHandlers.delete(sessionId);
     if (timer) clearTimeout(timer);
     for (const d of drafts) if (d.waitTimer) clearTimeout(d.waitTimer);
+    pendingUserTexts.clear();
+    queuedMessages.length = 0;
     if (!finishing) {
       finishing = true;
       try { adapter?.close(); } catch { /* ignore */ }
@@ -707,9 +796,14 @@ export function handleVoiceConnection(ws: WebSocket, sessionId: string, cfg: App
       }
       db.endSession(sessionId, "ended");
       // Best-effort: still produce and store the assessment even though nobody is listening.
-      if (cfg.openaiApiKey) {
-        assessAndSave().catch(() => { /* ignore */ });
-      }
+      void (async () => {
+        try {
+          if (pendingCoach.size) await Promise.allSettled([...pendingCoach]);
+          await assessAndSave();
+        } catch {
+          /* ignore */
+        }
+      })();
     }
     void readyAt;
     void anyTranscript;
@@ -717,4 +811,9 @@ export function handleVoiceConnection(ws: WebSocket, sessionId: string, cfg: App
   ws.on("error", () => {
     /* close handler cleans up */
   });
+
+  activeHandlers.set(sessionId, (reason: string) => {
+    void finishSession(reason || "user");
+  });
+  activeSockets.set(sessionId, ws);
 }

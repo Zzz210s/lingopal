@@ -22,6 +22,7 @@ import base64
 import io
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -61,6 +62,7 @@ _preload_msvcrt()
 import numpy as np
 
 MODELS = Path(os.environ.get("LINGOPAL_VOICE_MODELS", ROOT / "models"))
+DATA_DIR = Path(os.environ.get("LINGOPAL_DATA", ROOT.parent / "data"))
 PORT = int(os.environ.get("VOICE_PORT", "8178"))
 HOST = os.environ.get("VOICE_HOST", "127.0.0.1")
 OUT_SR = 24000
@@ -68,6 +70,43 @@ ASR_DIR = Path(os.environ.get("QWEN_ASR_DIR", MODELS / "Qwen3-ASR-0.6B"))
 KOKORO_DIR = Path(os.environ.get("KOKORO_DIR", MODELS / "kokoro"))
 XTTS_DIR = Path(os.environ.get("XTTS_DIR", MODELS / "xtts_v2"))
 JOBS_DIR = MODELS / "train_jobs"
+VOICES_STORE = DATA_DIR / "voices"
+
+# Request size limits
+MAX_JSON_BODY = 256 * 1024          # JSON endpoints
+MAX_ASR_BODY = 16 * 1024 * 1024     # ~5 min of 16 kHz s16le WAV
+MAX_TTS_TEXT = 5000                 # characters per TTS request
+MAX_ASR_SECONDS = 60.0
+MIN_ASR_SECONDS = 0.25
+PROFILE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+LANG_RE = re.compile(r"^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*$")
+VOICE_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+ALLOWED_ENGINES = ("kokoro", "edge", "xtts")
+_ALLOWED_ROOTS = [MODELS.resolve(), DATA_DIR.resolve()]
+
+
+def _resolve_under_roots(raw: str, roots: list[Path], what: str) -> Path:
+    """Resolve a client-supplied path and require it to stay inside known roots."""
+    if not raw:
+        raise ValueError(f"{what} required")
+    p = Path(raw)
+    if not p.is_absolute():
+        raise ValueError(f"{what} must be an absolute path")
+    rp = p.resolve()
+    if not any(rp == r or r in rp.parents for r in roots):
+        raise ValueError(f"{what} is outside the allowed directories")
+    return rp
+
+
+def _cuda_available() -> bool:
+    global _cuda_ok
+    if _cuda_ok is None:
+        try:
+            import torch
+            _cuda_ok = bool(torch.cuda.is_available())
+        except Exception:
+            _cuda_ok = False
+    return _cuda_ok
 
 LANG_NAMES = {
     "es": "Spanish",
@@ -93,7 +132,12 @@ KOKORO_LANG = {"es": "es", "en": "en-us", "zh": "zh-cn"}
 
 _state_lock = threading.Lock()
 _asr_lock = threading.Lock()
+_asr_load_lock = threading.Lock()
+_kokoro_load_lock = threading.Lock()
+_xtts_load_lock = threading.Lock()
 _tts_lock = threading.RLock()
+_jobs_lock = threading.Lock()
+_cuda_ok: bool | None = None
 
 _asr_model = None
 _asr_error: str | None = None
@@ -116,6 +160,7 @@ def pcm16_to_float(pcm: bytes) -> np.ndarray:
 
 
 def float_to_pcm16(arr: np.ndarray) -> bytes:
+    arr = np.nan_to_num(np.asarray(arr, dtype=np.float32), nan=0.0, posinf=1.0, neginf=-1.0)
     arr = np.clip(arr, -1.0, 1.0)
     return (arr * 32767.0).astype("<i2").tobytes()
 
@@ -136,65 +181,92 @@ def resample(arr: np.ndarray, orig_sr: int, target_sr: int) -> np.ndarray:
 
 
 def decode_audio(data: bytes, target_sr: int | None = None) -> tuple[np.ndarray, int]:
-    """Decode WAV/MP3/FLAC/OGG bytes to mono float32."""
-    import soundfile as sf
+    """Decode WAV/MP3/FLAC/OGG bytes to mono float32. Raises ValueError on undecodable data."""
+    if not data:
+        raise ValueError("empty audio")
+    arr = None
+    sr = 0
+    try:
+        import soundfile as sf
 
-    arr, sr = sf.read(io.BytesIO(data), dtype="float32", always_2d=False)
+        arr, sr = sf.read(io.BytesIO(data), dtype="float32", always_2d=False)
+    except Exception:
+        arr = None
+    if arr is None:
+        try:
+            import librosa
+
+            arr, sr = librosa.load(io.BytesIO(data), sr=None, mono=False)
+        except Exception as e:
+            raise ValueError(f"unsupported audio data ({type(e).__name__})") from e
+    arr = np.asarray(arr, dtype=np.float32)
     if arr.ndim > 1:
-        arr = arr.mean(axis=1)
+        arr = arr.mean(axis=0) if arr.shape[0] <= 8 else arr.mean(axis=1)
     if target_sr and sr != target_sr:
         arr = resample(arr, sr, target_sr)
         sr = target_sr
-    return arr.astype(np.float32), sr
+    return arr.astype(np.float32), int(sr)
 
 
 # ------------------------------------------------------------------ ASR (Qwen3-ASR)
 
 def _load_asr():
     global _asr_model, _asr_error, _asr_loading
-    with _state_lock:
-        if _asr_model is not None or _asr_loading:
+    with _asr_load_lock:
+        if _asr_model is not None or _asr_error is not None:
             return
-        _asr_loading = True
-    try:
-        import torch
-        from qwen_asr import Qwen3ASRModel
+        with _state_lock:
+            _asr_loading = True
+        try:
+            import torch
+            from qwen_asr import Qwen3ASRModel
 
-        if not ASR_DIR.exists():
-            raise RuntimeError(
-                f"ASR model directory not found: {ASR_DIR}. Run: python voice/download_models.py"
+            if not ASR_DIR.exists():
+                raise RuntimeError(
+                    f"ASR model directory not found: {ASR_DIR}. Run: python voice/download_models.py"
+                )
+            use_cuda = _cuda_available()
+            device = "cuda:0" if use_cuda else "cpu"
+            dtype = torch.bfloat16 if use_cuda else torch.float32
+            log(f"loading Qwen3-ASR from {ASR_DIR} on {device} ({dtype}) ...")
+            t0 = time.time()
+            model = Qwen3ASRModel.from_pretrained(
+                str(ASR_DIR),
+                dtype=dtype,
+                device_map=device,
+                max_inference_batch_size=1,
+                max_new_tokens=256,
             )
-        use_cuda = torch.cuda.is_available()
-        device = "cuda:0" if use_cuda else "cpu"
-        dtype = torch.bfloat16 if use_cuda else torch.float32
-        log(f"loading Qwen3-ASR from {ASR_DIR} on {device} ({dtype}) ...")
-        t0 = time.time()
-        model = Qwen3ASRModel.from_pretrained(
-            str(ASR_DIR),
-            dtype=dtype,
-            device_map=device,
-            max_inference_batch_size=1,
-            max_new_tokens=256,
-        )
-        _asr_model = model
-        log(f"Qwen3-ASR loaded in {time.time() - t0:.1f}s")
-    except Exception as e:
-        _asr_error = f"{type(e).__name__}: {e}"
-        log("ASR load failed:", _asr_error)
-        traceback.print_exc()
-    finally:
-        _asr_loading = False
+            _asr_model = model
+            log(f"Qwen3-ASR loaded in {time.time() - t0:.1f}s")
+        except Exception as e:
+            _asr_error = f"{type(e).__name__}: {e}"
+            log("ASR load failed:", _asr_error)
+            traceback.print_exc()
+        finally:
+            _asr_loading = False
 
 
 def asr_transcribe(wav_bytes: bytes, lang: str | None) -> dict:
-    if _asr_model is None:
+    if _asr_model is None and _asr_error is None:
         _load_asr()
     if _asr_model is None:
         raise RuntimeError(_asr_error or "ASR model not loaded")
     arr, sr = decode_audio(wav_bytes, target_sr=16000)
     if arr.size == 0:
         return {"text": "", "language": ""}
-    lang_name = LANG_NAMES.get((lang or "").split("-")[0].lower())
+    dur = arr.size / 16000.0
+    if dur > MAX_ASR_SECONDS:
+        raise ValueError(f"audio too long ({dur:.1f}s > {MAX_ASR_SECONDS:.0f}s)")
+    if dur < MIN_ASR_SECONDS:
+        raise ValueError("audio too short")
+    peak = float(np.max(np.abs(arr)))
+    if peak < 0.002:
+        return {"text": "", "language": "", "silent": True}
+    lang_key = (lang or "").split("-")[0].lower()
+    if lang_key and not LANG_RE.match(lang or ""):
+        raise ValueError("invalid lang")
+    lang_name = LANG_NAMES.get(lang_key)
     with _asr_lock:
         results = _asr_model.transcribe(audio=(arr, 16000), language=lang_name)
     r = results[0]
@@ -205,21 +277,22 @@ def asr_transcribe(wav_bytes: bytes, lang: str | None) -> dict:
 
 def _load_kokoro():
     global _kokoro, _kokoro_error
-    if _kokoro is not None or _kokoro_error:
-        return
-    try:
-        from kokoro_onnx import Kokoro
+    with _kokoro_load_lock:
+        if _kokoro is not None or _kokoro_error is not None:
+            return
+        try:
+            from kokoro_onnx import Kokoro
 
-        model = KOKORO_DIR / "kokoro-v1.0.onnx"
-        voices = KOKORO_DIR / "voices-v1.0.bin"
-        if not model.exists() or not voices.exists():
-            raise RuntimeError(f"Kokoro model files missing in {KOKORO_DIR}")
-        log("loading Kokoro ...")
-        _kokoro = Kokoro(str(model), str(voices))
-        log("Kokoro loaded")
-    except Exception as e:
-        _kokoro_error = f"{type(e).__name__}: {e}"
-        log("Kokoro load failed:", _kokoro_error)
+            model = KOKORO_DIR / "kokoro-v1.0.onnx"
+            voices = KOKORO_DIR / "voices-v1.0.bin"
+            if not model.exists() or not voices.exists():
+                raise RuntimeError(f"Kokoro model files missing in {KOKORO_DIR}")
+            log("loading Kokoro ...")
+            _kokoro = Kokoro(str(model), str(voices))
+            log("Kokoro loaded")
+        except Exception as e:
+            _kokoro_error = f"{type(e).__name__}: {e}"
+            log("Kokoro load failed:", _kokoro_error)
 
 
 def kokoro_voices() -> list[str]:
@@ -270,7 +343,7 @@ def edge_tts(text: str, voice: str, lang: str, speed: float) -> np.ndarray:
                 chunks.extend(ch["data"])
         return bytes(chunks)
 
-    mp3 = asyncio.run(run())
+    mp3 = asyncio.run(asyncio.wait_for(run(), timeout=25.0))
     if not mp3:
         raise RuntimeError("edge-tts returned no audio")
     arr, _sr = decode_audio(mp3, target_sr=OUT_SR)
@@ -284,49 +357,61 @@ _xtts_errors: dict[str, str] = {}
 def _load_xtts(model_dir: str = ""):
     global _xtts, _xtts_error
     key = model_dir or "default"
-    if key in _xtts_models or key in _xtts_errors:
-        return
-    try:
-        os.environ.setdefault("COQUI_TOS_AGREED", "1")
-        import torch
-        from TTS.api import TTS
+    with _xtts_load_lock:
+        if key in _xtts_models or key in _xtts_errors:
+            return
+        try:
+            os.environ.setdefault("COQUI_TOS_AGREED", "1")
+            import torch
+            from TTS.api import TTS
 
-        device = "cuda" if torch.cuda.is_available() else "cpu"
-        d = Path(model_dir) if model_dir else XTTS_DIR
-        log(f"loading XTTS-v2 ({key}) from {d} on {device} ...")
-        t0 = time.time()
-        if d.exists() and (d / "model.pth").exists():
-            tts = TTS(model_path=str(d / "model.pth"), config_path=str(d / "config.json")).to(device)
-        else:
+            device = "cuda" if _cuda_available() else "cpu"
             if model_dir:
-                raise RuntimeError(f"XTTS model dir missing model.pth: {d}")
-            tts = TTS("tts_models/multilingual/multi-dataset/xtts_v2").to(device)
-        _xtts_models[key] = tts
-        _xtts = tts
-        log(f"XTTS loaded in {time.time() - t0:.1f}s")
-    except Exception as e:
-        _xtts_errors[key] = f"{type(e).__name__}: {e}"
-        _xtts_error = _xtts_errors[key]
-        log("XTTS load failed:", _xtts_error)
+                d = _resolve_under_roots(model_dir, [XTTS_DIR.resolve(), (MODELS / "train_jobs").resolve()], "model_dir")
+                if not (d / "model.pth").exists() or not (d / "config.json").exists():
+                    raise RuntimeError(f"XTTS model dir missing model.pth/config.json: {d.name}")
+                d_label = d.name
+                t0 = time.time()
+                log(f"loading XTTS-v2 ({key}) from {d_label} on {device} ...")
+                tts = TTS(model_path=str(d / "model.pth"), config_path=str(d / "config.json")).to(device)
+            else:
+                log(f"loading XTTS-v2 ({key}) from {XTTS_DIR.name} on {device} ...")
+                t0 = time.time()
+                tts = TTS("tts_models/multilingual/multi-dataset/xtts_v2").to(device)
+            _xtts_models[key] = tts
+            _xtts = tts
+            log(f"XTTS loaded in {time.time() - t0:.1f}s")
+        except Exception as e:
+            _xtts_errors[key] = f"{type(e).__name__}: {e}"
+            _xtts_error = _xtts_errors[key]
+            log("XTTS load failed:", _xtts_error)
 
 
 def xtts_tts(text: str, ref_wav: str, lang: str, speed: float, model_dir: str = "") -> np.ndarray:
+    if model_dir:
+        model_dir = str(_resolve_under_roots(model_dir, [XTTS_DIR.resolve(), (MODELS / "train_jobs").resolve()], "model_dir"))
     _load_xtts(model_dir)
     key = model_dir or "default"
     tts = _xtts_models.get(key)
     if tts is None:
         raise RuntimeError(_xtts_errors.get(key) or "XTTS not available")
-    if not ref_wav or not Path(ref_wav).exists():
-        raise RuntimeError(f"XTTS reference audio not found: {ref_wav}")
+    if not ref_wav:
+        raise ValueError("ref_wav required for XTTS")
+    rp = _resolve_under_roots(ref_wav, _ALLOWED_ROOTS + [VOICES_STORE.resolve()], "ref_wav")
+    if not rp.is_file():
+        raise ValueError("ref_wav not found")
     lang_code = (lang or "en").split("-")[0].lower()
     if lang_code not in {"en", "es", "fr", "de", "it", "pt", "pl", "tr", "ru", "nl", "cs", "ar", "zh", "ja", "hu", "ko", "hi"}:
         lang_code = "en"
     with _tts_lock:
-        wav = tts.tts(text=text, speaker_wav=ref_wav, language=lang_code, speed=float(speed or 1.0))
+        wav = tts.tts(text=text, speaker_wav=str(rp), language=lang_code, speed=float(speed or 1.0))
     arr = np.asarray(wav, dtype=np.float32)
     if arr.ndim > 1:
         arr = arr.mean(axis=1)
-    return arr
+    out_sr = int(getattr(getattr(tts, "synthesizer", None), "output_sample_rate", 0) or 0)
+    if out_sr and out_sr != OUT_SR:
+        arr = resample(arr, out_sr, OUT_SR)
+    return arr.astype(np.float32)
 
 
 def xtts_tts_safe(text: str, ref_wav: str, lang: str, speed: float, model_dir: str = "") -> np.ndarray:
@@ -342,26 +427,42 @@ _jobs: dict[str, dict] = {}
 
 
 def _job_file(profile_id: str) -> Path:
+    if not PROFILE_ID_RE.match(profile_id or ""):
+        raise ValueError("invalid profile_id")
     JOBS_DIR.mkdir(parents=True, exist_ok=True)
-    return JOBS_DIR / f"{profile_id}.json"
+    p = (JOBS_DIR / f"{profile_id}.json").resolve()
+    if JOBS_DIR.resolve() not in p.parents:
+        raise ValueError("invalid profile_id")
+    return p
 
 
 def save_job(job: dict) -> None:
-    _jobs[job["profile_id"]] = job
-    try:
-        _job_file(job["profile_id"]).write_text(json.dumps(job, ensure_ascii=False), encoding="utf-8")
-    except Exception:
-        pass
+    with _jobs_lock:
+        _jobs[job["profile_id"]] = job
+        try:
+            f = _job_file(job["profile_id"])
+            tmp = f.with_suffix(f".tmp{os.getpid()}")
+            tmp.write_text(json.dumps(job, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, f)
+        except Exception:
+            pass
 
 
 def load_job(profile_id: str) -> dict | None:
-    if profile_id in _jobs:
-        return _jobs[profile_id]
-    f = _job_file(profile_id)
+    if not PROFILE_ID_RE.match(profile_id or ""):
+        return None
+    with _jobs_lock:
+        if profile_id in _jobs:
+            return _jobs[profile_id]
+    try:
+        f = _job_file(profile_id)
+    except ValueError:
+        return None
     if f.exists():
         try:
             j = json.loads(f.read_text(encoding="utf-8"))
-            _jobs[profile_id] = j
+            with _jobs_lock:
+                _jobs[profile_id] = j
             return j
         except Exception:
             return None
@@ -372,19 +473,25 @@ def _run_train(job_id: str, corpus_dir: str, out_dir: str, epochs: int) -> None:
     job = load_job(job_id) or {"profile_id": job_id}
     job.update({"status": "running", "started_at": time.time(), "error": None, "log": ""})
     save_job(job)
+    log_path = JOBS_DIR / f"{job_id}.log"
     try:
         import subprocess
 
         script = ROOT / "train_xtts.py"
         if not script.exists():
             raise RuntimeError("train_xtts.py not found")
-        proc = subprocess.run(
-            [sys.executable, str(script), "--corpus", corpus_dir, "--out", out_dir, "--epochs", str(epochs)],
-            capture_output=True,
-            text=True,
-            timeout=6 * 3600,
-        )
-        job["log"] = (proc.stdout or "")[-4000:] + (proc.stderr or "")[-2000:]
+        env = dict(os.environ)
+        env["PYTHONIOENCODING"] = "utf-8"
+        with open(log_path, "w", encoding="utf-8", errors="replace") as lf:
+            proc = subprocess.run(
+                [sys.executable, str(script), "--corpus", corpus_dir, "--out", out_dir, "--epochs", str(epochs)],
+                stdout=lf,
+                stderr=subprocess.STDOUT,
+                env=env,
+                timeout=6 * 3600,
+            )
+        log_text = log_path.read_text(encoding="utf-8", errors="replace") if log_path.exists() else ""
+        job["log"] = log_text[-6000:]
         if proc.returncode != 0:
             raise RuntimeError(f"train script exited {proc.returncode}")
         job["status"] = "done"
@@ -392,7 +499,12 @@ def _run_train(job_id: str, corpus_dir: str, out_dir: str, epochs: int) -> None:
         job["finished_at"] = time.time()
     except Exception as e:
         job["status"] = "failed"
-        job["error"] = f"{type(e).__name__}: {e}"
+        if isinstance(e, ValueError):
+            job["error"] = str(e)
+        elif type(e).__name__ in ("TimeoutExpired",):
+            job["error"] = "training timed out after 6h"
+        else:
+            job["error"] = f"{type(e).__name__}: {e}"
         job["finished_at"] = time.time()
     save_job(job)
 
@@ -405,11 +517,32 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):  # quieter logs
         return
 
+    # ---- helpers ----
+    def _check_client(self) -> bool:
+        """Only accept requests addressed to loopback, from loopback origins."""
+        host = str(self.headers.get("Host") or "").strip().lower()
+        hostname = host.split("]")[0].lstrip("[").rstrip(":")
+        if host.startswith("[::1]"):
+            hostname = "::1"
+        elif ":" in host:
+            hostname = host.split(":")[0]
+        if hostname not in ("127.0.0.1", "localhost", "::1"):
+            self._send_json(403, {"error": "forbidden host"})
+            return False
+        origin = str(self.headers.get("Origin") or "").strip().lower()
+        if origin:
+            ok = any(origin.startswith(p) for p in ("http://127.0.0.1", "http://localhost", "http://[::1]"))
+            if not ok:
+                self._send_json(403, {"error": "forbidden origin"})
+                return False
+        return True
+
     def _send_json(self, code: int, obj) -> None:
         body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(body)
 
@@ -417,34 +550,61 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(body)
 
-    def _read_body(self) -> bytes:
-        n = int(self.headers.get("Content-Length") or 0)
-        if n <= 0:
+    def _read_body(self, limit: int = MAX_JSON_BODY) -> bytes:
+        raw_len = self.headers.get("Content-Length")
+        if raw_len is None:
+            raise _HttpError(411, "Content-Length required")
+        try:
+            n = int(raw_len)
+        except ValueError:
+            raise _HttpError(400, "invalid Content-Length")
+        if n < 0:
+            raise _HttpError(400, "invalid Content-Length")
+        if n > limit:
+            self.close_connection = True
+            raise _HttpError(413, f"request body too large (limit {limit} bytes)")
+        if n == 0:
             return b""
         return self.rfile.read(n)
 
+    def _require_json_ct(self) -> None:
+        ct = str(self.headers.get("Content-Type") or "").lower()
+        if not ct.startswith("application/json"):
+            raise _HttpError(415, "Content-Type must be application/json")
+
+    def _parse_json(self, body: bytes) -> dict:
+        try:
+            data = json.loads(body.decode("utf-8") or "{}")
+        except Exception:
+            raise _HttpError(400, "invalid JSON body")
+        if not isinstance(data, dict):
+            raise _HttpError(400, "JSON object expected")
+        return data
+
+    # ---- routes ----
     def do_GET(self):
+        if not self._check_client():
+            return
         u = urlparse(self.path)
         qs = parse_qs(u.query)
         try:
             if u.path == "/health":
-                import torch
-
                 return self._send_json(
                     200,
                     {
                         "ok": True,
                         "port": PORT,
                         "asr": {
-                            "model": str(ASR_DIR),
+                            "model": ASR_DIR.name,
                             "present": ASR_DIR.exists(),
                             "loaded": _asr_model is not None,
                             "loading": _asr_loading,
                             "error": _asr_error,
-                            "device": "cuda" if torch.cuda.is_available() else "cpu",
+                            "device": "cuda" if _cuda_available() else "cpu",
                         },
                         "tts": {
                             "kokoro": {
@@ -476,73 +636,147 @@ class Handler(BaseHTTPRequestHandler):
                 )
             if u.path == "/train/status":
                 pid = (qs.get("id") or [""])[0]
-                job = load_job(pid) if pid else None
+                if not pid or not PROFILE_ID_RE.match(pid):
+                    raise _HttpError(400, "invalid id")
+                job = load_job(pid)
                 if not job:
                     return self._send_json(404, {"error": "job not found"})
                 return self._send_json(200, job)
             return self._send_json(404, {"error": "not found"})
-        except Exception as e:
+        except _HttpError as e:
+            return self._send_json(e.code, {"error": e.message})
+        except Exception:
             traceback.print_exc()
-            return self._send_json(500, {"error": f"{type(e).__name__}: {e}"})
+            return self._send_json(500, {"error": "internal error"})
 
     def do_POST(self):
+        if not self._check_client():
+            return
         u = urlparse(self.path)
         qs = parse_qs(u.query)
         try:
-            body = self._read_body()
             if u.path == "/asr":
+                body = self._read_body(MAX_ASR_BODY)
+                if not body:
+                    raise _HttpError(400, "audio body required")
                 lang = (qs.get("lang") or [""])[0]
+                if lang and not LANG_RE.match(lang):
+                    raise _HttpError(400, "invalid lang")
                 t0 = time.time()
-                res = asr_transcribe(body, lang)
+                try:
+                    res = asr_transcribe(body, lang)
+                except ValueError as e:
+                    raise _HttpError(400, str(e))
+                except RuntimeError as e:
+                    log("ASR unavailable:", e)
+                    raise _HttpError(503, "ASR model not ready")
                 res["ms"] = int((time.time() - t0) * 1000)
                 return self._send_json(200, res)
             if u.path == "/tts":
-                req = json.loads(body.decode("utf-8") or "{}")
+                self._require_json_ct()
+                req = self._parse_json(self._read_body(MAX_JSON_BODY))
                 text = str(req.get("text") or "").strip()
                 if not text:
-                    return self._send_json(400, {"error": "text required"})
+                    raise _HttpError(400, "text required")
+                if len(text) > MAX_TTS_TEXT:
+                    raise _HttpError(400, f"text too long (> {MAX_TTS_TEXT} chars)")
                 engine = str(req.get("engine") or "kokoro").lower()
+                if engine not in ALLOWED_ENGINES:
+                    raise _HttpError(400, "unsupported engine")
                 voice = str(req.get("voice") or "")
+                if voice and not VOICE_RE.match(voice):
+                    raise _HttpError(400, "invalid voice")
                 lang = str(req.get("lang") or "en")
-                speed = float(req.get("speed") or 1.0)
+                if not LANG_RE.match(lang):
+                    raise _HttpError(400, "invalid lang")
+                try:
+                    speed = float(req.get("speed") if req.get("speed") is not None else 1.0)
+                except (TypeError, ValueError):
+                    raise _HttpError(400, "invalid speed")
+                if not (0.25 <= speed <= 3.0):
+                    raise _HttpError(400, "speed out of range")
+                speed = max(0.5, min(2.0, speed))
                 ref_wav = str(req.get("ref_wav") or "")
                 model_dir = str(req.get("model_dir") or "")
                 t0 = time.time()
-                with _tts_lock:
-                    if engine == "edge":
-                        arr = edge_tts(text, voice, lang, speed)
-                    elif engine == "xtts":
-                        arr = xtts_tts(text, ref_wav, lang, speed, model_dir)
-                    else:
-                        arr = kokoro_tts(text, voice, lang, speed)
+                try:
+                    with _tts_lock:
+                        if engine == "edge":
+                            arr = edge_tts(text, voice, lang, speed)
+                        elif engine == "xtts":
+                            arr = xtts_tts(text, ref_wav, lang, speed, model_dir)
+                        else:
+                            arr = kokoro_tts(text, voice, lang, speed)
+                except ValueError as e:
+                    raise _HttpError(400, str(e))
                 if arr.size and arr.dtype != np.float32:
                     arr = arr.astype(np.float32)
                 pcm = float_to_pcm16(arr)
-                log(f"tts {engine}/{voice}/{lang} {len(text)}ch -> {len(pcm)//2/OUT_SR:.2f}s in {time.time()-t0:.2f}s")
+                log(f"tts {engine}/{voice or 'default'}/{lang} {len(text)}ch -> {len(pcm)//2/OUT_SR:.2f}s in {time.time()-t0:.2f}s")
                 return self._send_bytes(200, pcm, "application/octet-stream")
             if u.path == "/train":
-                req = json.loads(body.decode("utf-8") or "{}")
+                self._require_json_ct()
+                req = self._parse_json(self._read_body(MAX_JSON_BODY))
                 pid = str(req.get("profile_id") or "").strip()
                 corpus_dir = str(req.get("corpus_dir") or "").strip()
                 out_dir = str(req.get("out_dir") or "").strip()
-                epochs = int(req.get("epochs") or 4)
-                if not pid or not corpus_dir or not out_dir:
-                    return self._send_json(400, {"error": "profile_id, corpus_dir, out_dir required"})
-                job = {
-                    "profile_id": pid,
-                    "status": "queued",
-                    "epochs": epochs,
-                    "corpus_dir": corpus_dir,
-                    "out_dir": out_dir,
-                    "created_at": time.time(),
-                }
+                if not PROFILE_ID_RE.match(pid):
+                    raise _HttpError(400, "invalid profile_id")
+                if not corpus_dir or not out_dir:
+                    raise _HttpError(400, "profile_id, corpus_dir, out_dir required")
+                cpath = Path(corpus_dir)
+                if not cpath.is_absolute() or not cpath.is_dir():
+                    raise _HttpError(400, "corpus_dir must be an existing absolute directory")
+                if cpath.resolve() == cpath.resolve().parent:
+                    raise _HttpError(400, "corpus_dir cannot be a drive/filesystem root")
+                audio_exts = (".wav", ".mp3", ".flac", ".ogg", ".m4a")
+                try:
+                    n_audio = sum(1 for x in cpath.rglob("*") if x.suffix.lower() in audio_exts and x.is_file())
+                except OSError:
+                    n_audio = 0
+                if n_audio < 3:
+                    raise _HttpError(400, "corpus_dir needs at least 3 audio files")
+                try:
+                    out_path = _resolve_under_roots(out_dir, _ALLOWED_ROOTS, "out_dir")
+                except ValueError as e:
+                    raise _HttpError(400, str(e))
+                if out_path == DATA_DIR.resolve() or out_path == MODELS.resolve():
+                    raise _HttpError(400, "out_dir must be a subdirectory")
+                try:
+                    epochs = int(req.get("epochs") if req.get("epochs") is not None else 4)
+                except (TypeError, ValueError):
+                    raise _HttpError(400, "invalid epochs")
+                if not (1 <= epochs <= 20):
+                    raise _HttpError(400, "epochs must be 1..20")
+                with _jobs_lock:
+                    prev = _jobs.get(pid)
+                    if prev and prev.get("status") in ("queued", "running"):
+                        raise _HttpError(409, "a training job for this profile is already running")
+                    job = {
+                        "profile_id": pid,
+                        "status": "queued",
+                        "epochs": epochs,
+                        "corpus_dir": str(cpath.resolve()),
+                        "out_dir": str(out_path),
+                        "created_at": time.time(),
+                    }
+                    _jobs[pid] = job
                 save_job(job)
-                threading.Thread(target=_run_train, args=(pid, corpus_dir, out_dir, epochs), daemon=True).start()
+                threading.Thread(target=_run_train, args=(pid, str(cpath.resolve()), str(out_path), epochs), daemon=True).start()
                 return self._send_json(200, job)
             return self._send_json(404, {"error": "not found"})
-        except Exception as e:
+        except _HttpError as e:
+            return self._send_json(e.code, {"error": e.message})
+        except Exception:
             traceback.print_exc()
-            return self._send_json(500, {"error": f"{type(e).__name__}: {e}"})
+            return self._send_json(500, {"error": "internal error"})
+
+
+class _HttpError(Exception):
+    def __init__(self, code: int, message: str):
+        super().__init__(message)
+        self.code = code
+        self.message = message
 
 
 def main():
@@ -551,11 +785,15 @@ def main():
     log(f"asr present: {ASR_DIR.exists()} | kokoro present: {(KOKORO_DIR / 'kokoro-v1.0.onnx').exists()} | xtts present: {(XTTS_DIR / 'model.pth').exists()}")
     # Warm-load ASR in background so first utterance is fast.
     threading.Thread(target=_load_asr, daemon=True).start()
-    srv = ThreadingHTTPServer((HOST, PORT), Handler)
     try:
+        srv = ThreadingHTTPServer((HOST, PORT), Handler)
+        srv.daemon_threads = True
         srv.serve_forever()
     except KeyboardInterrupt:
         pass
+    except OSError as e:
+        log(f"failed to start server on {HOST}:{PORT}: {e}")
+        sys.exit(1)
 
 
 if __name__ == "__main__":

@@ -267,7 +267,8 @@ async function processDoc(docId: string, cfg: AppConfig): Promise<void> {
     };
     await Promise.all(Array.from({ length: Math.min(CONCURRENCY, chunks.length) }, () => worker()));
     if (failed) throw failed;
-    const merged = mergeKps(results);
+    if (!db.getDocRow(docId)) return; // 文档在抽取期间被删除
+    const merged = mergeKps(results).slice(0, 80);
     db.addKps(docId, merged);
     db.updateDoc(docId, {
       status: "ready",
@@ -279,6 +280,9 @@ async function processDoc(docId: string, cfg: AppConfig): Promise<void> {
       error: null,
     });
   } catch (err) {
+    if (!db.getDocRow(docId)) return; // 文档已删除，无需回写失败状态
+    const already = db.getDocRow(docId);
+    if (already && already.status === "ready") return; // 已有新结果，不覆盖
     db.updateDoc(docId, {
       status: "failed",
       error: err instanceof Error ? err.message.slice(0, 400) : String(err).slice(0, 400),

@@ -15,7 +15,7 @@ import {
   evalSystemForLevel,
   type EvalSystem,
 } from "./prompt.ts";
-import { handleVoiceConnection } from "./hub.ts";
+import { handleVoiceConnection, endVoiceSession, isVoiceActive, closeAllVoiceSessions } from "./hub.ts";
 import { chunkText, detectKind, parseDocument, startExtraction } from "./docs.ts";
 import { runPlacement } from "./assess.ts";
 import {
@@ -31,7 +31,7 @@ import { textHeaders } from "./config.ts";
 const cfg = loadConfig();
 const provider = resolveProvider(cfg);
 const webDir = path.join(ROOT, "web");
-const VERSION = "0.6.0";
+const VERSION = "0.6.1";
 const DATA_DIR = path.join(ROOT, "data");
 const VOICES_DIR = path.join(DATA_DIR, "voices");
 
@@ -51,17 +51,20 @@ async function getSidecarVoices(force = false): Promise<unknown> {
   return value;
 }
 let modelsCache: { at: number; value: string[] } = { at: 0, value: [] };
+let modelsRefreshAt = 0;
 async function getLlmModels(force = false): Promise<string[]> {
-  if (!force && modelsCache.value.length && Date.now() - modelsCache.at < 120000) return modelsCache.value;
   if (!cfg.openaiApiKey) return [];
+  const fresh = modelsCache.value.length > 0 && Date.now() - modelsCache.at < 120000;
+  if (!force && fresh) return modelsCache.value;
+  if (force && fresh && Date.now() - modelsRefreshAt < 5000) return modelsCache.value;
+  modelsRefreshAt = Date.now();
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 4000);
   try {
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 4000);
     const res = await fetch(`${cfg.openaiBaseUrl}/models`, {
       headers: textHeaders(cfg),
       signal: ctrl.signal,
     });
-    clearTimeout(timer);
     if (!res.ok) return modelsCache.value;
     const data: any = await res.json();
     const list: any[] = Array.isArray(data?.data) ? data.data : [];
@@ -74,6 +77,8 @@ async function getLlmModels(force = false): Promise<string[]> {
     return names.length ? names : modelsCache.value;
   } catch {
     return modelsCache.value;
+  } finally {
+    clearTimeout(timer);
   }
 }
 const VOICES = [
@@ -117,9 +122,17 @@ function sendJson(res: http.ServerResponse, status: number, body: unknown): void
 async function readRaw(req: http.IncomingMessage, limit: number): Promise<Buffer> {
   const chunks: Buffer[] = [];
   let size = 0;
+  const declared = Number(req.headers["content-length"] || "0");
+  if (Number.isFinite(declared) && declared > limit) {
+    req.resume();
+    const err = new Error("payload too large") as Error & { status?: number };
+    err.status = 413;
+    throw err;
+  }
   for await (const chunk of req) {
     size += chunk.length;
     if (size > limit) {
+      req.resume();
       const err = new Error("payload too large") as Error & { status?: number };
       err.status = 413;
       throw err;
@@ -132,20 +145,31 @@ async function readRaw(req: http.IncomingMessage, limit: number): Promise<Buffer
 async function readJson(req: http.IncomingMessage, limit = 1_000_000): Promise<Record<string, unknown>> {
   const buf = await readRaw(req, limit);
   if (!buf.length) return {};
-  const parsed = JSON.parse(buf.toString("utf8"));
-  return parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : {};
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(buf.toString("utf8"));
+  } catch {
+    const err = new Error("invalid json") as Error & { status?: number };
+    err.status = 400;
+    throw err;
+  }
+  return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : {};
+}
+
+function isLoopbackHostname(hostname: string): boolean {
+  const h = hostname.toLowerCase();
+  return h === "127.0.0.1" || h === "localhost" || h === "[::1]" || h === "::1";
 }
 
 function hostAllowed(req: http.IncomingMessage): boolean {
-  const host = String(req.headers.host || "");
-  const hostname = host.split(":")[0];
-  const okHost = hostname === "127.0.0.1" || hostname === "localhost";
+  const host = String(req.headers.host || "").toLowerCase();
+  const hostname = host.startsWith("[") ? host.slice(0, host.indexOf("]") + 1) : host.split(":")[0];
+  if (!isLoopbackHostname(hostname)) return false;
   const origin = req.headers.origin;
-  if (!okHost) return false;
   if (!origin) return true;
   try {
     const u = new URL(origin);
-    return (u.hostname === "127.0.0.1" || u.hostname === "localhost") && u.host === host;
+    return isLoopbackHostname(u.hostname) && u.host.toLowerCase() === host;
   } catch {
     return false;
   }
@@ -164,15 +188,38 @@ function serveStatic(req: http.IncomingMessage, res: http.ServerResponse, pathna
     res.writeHead(403).end("forbidden");
     return true;
   }
-  if (!fs.existsSync(file) || !fs.statSync(file).isFile()) return false;
-  const ext = path.extname(file).toLowerCase();
+  let real: string;
+  try {
+    const st = fs.statSync(file);
+    if (!st.isFile()) return false;
+    real = fs.realpathSync(file);
+  } catch {
+    return false;
+  }
+  const webReal = fs.realpathSync(webDir);
+  if (!real.startsWith(webReal + path.sep) && real !== webReal) {
+    res.writeHead(403).end("forbidden");
+    return true;
+  }
+  const ext = path.extname(real).toLowerCase();
   const headers: Record<string, string> = {
     "content-type": MIME[ext] || "application/octet-stream",
     "cache-control": ext === ".html" ? "no-store" : "no-cache",
+    "x-content-type-options": "nosniff",
+    "referrer-policy": "no-referrer",
   };
   if (ext === ".js" || ext === ".mjs") headers["cross-origin-opener-policy"] = "same-origin";
   res.writeHead(200, headers);
-  fs.createReadStream(file).pipe(res);
+  if (req.method === "HEAD") {
+    res.end();
+    return true;
+  }
+  const stream = fs.createReadStream(real);
+  stream.on("error", () => {
+    if (!res.headersSent) res.writeHead(500).end("read error");
+    else res.destroy();
+  });
+  stream.pipe(res);
   return true;
 }
 
@@ -266,12 +313,21 @@ const server = http.createServer(async (req, res) => {
         if (!text) return sendJson(res, 400, { error: "text required" });
         const s = db.getSettings(defaults);
         const engine = String(body.engine || s.ttsEngine || cfg.ttsEngine || "kokoro").toLowerCase();
+        if (!["kokoro", "edge", "xtts"].includes(engine)) {
+          return sendJson(res, 400, { error: "unsupported tts engine" });
+        }
         let voice = String(body.voice ?? s.ttsVoice ?? cfg.ttsVoice ?? "").trim();
+        if (!/^[A-Za-z0-9_.-]{0,64}$/.test(voice)) return sendJson(res, 400, { error: "invalid voice" });
         const lang = String(body.lang || s.targetLang || "es").toLowerCase();
-        const speed = Number(body.speed || s.speed || 1.0);
+        if (!/^[a-z]{2}(-[a-z0-9]{2,8})?$/.test(lang)) return sendJson(res, 400, { error: "invalid lang" });
+        const rawSpeed = Number(body.speed || s.speed || 1.0);
+        const speed = Number.isFinite(rawSpeed) ? Math.min(2, Math.max(0.5, rawSpeed)) : 1.0;
         let refWav: string | undefined;
         let modelDir: string | undefined;
         const profileId = String(body.voiceProfileId || s.voiceProfileId || "").trim();
+        if (profileId && !/^[A-Za-z0-9-]{1,64}$/.test(profileId)) {
+          return sendJson(res, 400, { error: "invalid voiceProfileId" });
+        }
         if (engine === "xtts" && profileId) {
           const vp = db.getVoiceProfile(profileId);
           if (vp) {
@@ -285,7 +341,7 @@ const server = http.createServer(async (req, res) => {
             engine,
             voice,
             lang,
-            speed: Number.isFinite(speed) ? speed : 1.0,
+            speed,
             refWav,
             modelDir,
           });
@@ -326,14 +382,25 @@ const server = http.createServer(async (req, res) => {
           const ext = ["wav", "mp3", "flac", "ogg", "m4a"].includes(extRaw) ? extRaw : "wav";
           const buf = Buffer.from(b64, "base64");
           if (!buf.length || buf.length > 50_000_000) return sendJson(res, 400, { error: "参考音频为空或过大（最大 50MB）" });
-          fs.mkdirSync(VOICES_DIR, { recursive: true });
+          await fs.promises.mkdir(VOICES_DIR, { recursive: true });
           const file = path.join(VOICES_DIR, `${id}.${ext}`);
-          fs.writeFileSync(file, buf);
-          const row = db.createVoiceProfile({ id, name, kind, ref_wav: file, status: "ready" });
-          return sendJson(res, 201, { profile: row });
+          await fs.promises.writeFile(file, buf);
+          try {
+            const row = db.createVoiceProfile({ id, name, kind, ref_wav: file, status: "ready" });
+            return sendJson(res, 201, { profile: row });
+          } catch (err) {
+            try { fs.unlinkSync(file); } catch { /* ignore */ }
+            throw err;
+          }
         }
         const corpusDir = String(body.corpus_dir || "").trim();
         if (!corpusDir) return sendJson(res, 400, { error: "语料训练需要提供本机语料目录路径（corpus_dir）" });
+        if (!path.isAbsolute(corpusDir)) return sendJson(res, 400, { error: "corpus_dir 必须是本机绝对路径" });
+        try {
+          if (!fs.statSync(corpusDir).isDirectory()) return sendJson(res, 400, { error: "corpus_dir 不是目录" });
+        } catch {
+          return sendJson(res, 400, { error: "corpus_dir 目录不存在" });
+        }
         const row = db.createVoiceProfile({ id, name, kind, corpus_dir: corpusDir, status: "draft" });
         return sendJson(res, 201, { profile: row });
       }
@@ -341,8 +408,21 @@ const server = http.createServer(async (req, res) => {
       if (mVp && method === "DELETE") {
         const p = db.getVoiceProfile(mVp[1]);
         if (!p) return sendJson(res, 404, { error: "profile not found" });
-        if (p.ref_wav) {
+        const insideVoices = (f: string): boolean => {
+          try {
+            const base = fs.realpathSync(VOICES_DIR);
+            const target = path.resolve(f);
+            const parent = fs.existsSync(path.dirname(target)) ? fs.realpathSync(path.dirname(target)) : path.dirname(target);
+            return path.join(parent, path.basename(target)).startsWith(base + path.sep);
+          } catch {
+            return false;
+          }
+        };
+        if (p.ref_wav && insideVoices(p.ref_wav)) {
           try { fs.unlinkSync(p.ref_wav); } catch { /* ignore */ }
+        }
+        if (p.model_dir && insideVoices(p.model_dir)) {
+          try { fs.rmSync(p.model_dir, { recursive: true, force: true }); } catch { /* ignore */ }
         }
         db.deleteVoiceProfile(p.id);
         const s = db.getSettings(defaults);
@@ -436,7 +516,9 @@ const server = http.createServer(async (req, res) => {
       }
       const mEnd = pathname.match(/^\/api\/sessions\/([A-Za-z0-9-]+)\/end$/);
       if (mEnd && method === "POST") {
-        db.endSession(mEnd[1], "ended");
+        const row = db.getSessionRow(mEnd[1]);
+        if (!row) return sendJson(res, 404, { error: "session not found" });
+        if (!endVoiceSession(mEnd[1], "user")) db.endSession(mEnd[1], "ended");
         return sendJson(res, 200, { ok: true });
       }
       /* ---------------- documents ---------------- */
@@ -554,7 +636,7 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 404, { error: "not found" });
     }
 
-    if (method === "GET") {
+    if (method === "GET" || method === "HEAD") {
       if (serveStatic(req, res, pathname)) return;
       res.writeHead(404, { "content-type": "text/plain; charset=utf-8" }).end("not found");
       return;
@@ -584,8 +666,19 @@ server.on("upgrade", (req, socket, head) => {
     return;
   }
   const sid = new URL(req.url || "/", "http://localhost").searchParams.get("sessionId") || "";
-  if (!/^[A-Za-z0-9-]{8,64}$/.test(sid) || !db.getSessionRow(sid)) {
+  const row = /^[A-Za-z0-9-]{8,64}$/.test(sid) ? db.getSessionRow(sid) : undefined;
+  if (!row) {
     socket.write("HTTP/1.1 404 Not Found\r\n\r\n");
+    socket.destroy();
+    return;
+  }
+  if (row.status === "ended" || row.ended_at) {
+    socket.write("HTTP/1.1 409 Conflict\r\n\r\n");
+    socket.destroy();
+    return;
+  }
+  if (isVoiceActive(sid)) {
+    socket.write("HTTP/1.1 409 Conflict\r\n\r\n");
     socket.destroy();
     return;
   }
@@ -614,9 +707,18 @@ server.listen(port, cfg.host, () => {
 });
 
 function shutdown(): void {
-  server.close();
-  try { db.closeDb(); } catch { /* ignore */ }
-  process.exit(0);
+  try { closeAllVoiceSessions(); } catch { /* ignore */ }
+  for (const ws of wss.clients) {
+    try { ws.close(1001, "server shutting down"); } catch { /* ignore */ }
+  }
+  server.close(() => {
+    try { db.closeDb(); } catch { /* ignore */ }
+    process.exit(0);
+  });
+  setTimeout(() => {
+    try { db.closeDb(); } catch { /* ignore */ }
+    process.exit(0);
+  }, 1500).unref();
 }
 process.on("SIGINT", shutdown);
 process.on("SIGTERM", shutdown);

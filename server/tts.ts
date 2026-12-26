@@ -30,28 +30,68 @@ export interface SidecarHealth {
 }
 
 export const SIDECAR_TIMEOUT_MS = 8000;
-export const SIDECAR_TTS_TIMEOUT_MS = 30000;
-export const SIDECAR_ASR_TIMEOUT_MS = 60000;
+export const SIDECAR_TTS_TIMEOUT_MS = 60000;
+export const SIDECAR_ASR_TIMEOUT_MS = 90000;
+const MAX_JSON_BYTES = 2 * 1024 * 1024;
+const MAX_AUDIO_BYTES = 32 * 1024 * 1024;
 
 function base(url: string): string {
   return url.replace(/\/$/, "");
 }
 
-async function fetchWithTimeout(url: string, init: RequestInit, timeoutMs: number): Promise<Response> {
+/**
+ * Fetch + read the response body under a single deadline, with a hard size cap.
+ * (The plain fetch timeout only covers the response headers.)
+ */
+async function fetchBody(
+  url: string,
+  init: RequestInit,
+  timeoutMs: number,
+  maxBytes: number,
+): Promise<{ status: number; ok: boolean; body: Buffer }> {
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    ctrl.abort();
+  }, timeoutMs);
   try {
-    return await fetch(url, { ...init, signal: ctrl.signal });
+    const res = await fetch(url, { ...init, signal: ctrl.signal });
+    if (!res.body) {
+      const buf = Buffer.from(await res.arrayBuffer());
+      return { status: res.status, ok: res.ok, body: buf };
+    }
+    const reader = res.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        try {
+          await reader.cancel();
+        } catch {
+          /* ignore */
+        }
+        throw new Error(`sidecar response too large (>${maxBytes} bytes)`);
+      }
+      chunks.push(value);
+    }
+    return { status: res.status, ok: res.ok, body: Buffer.concat(chunks) };
+  } catch (err) {
+    if (timedOut) throw new Error(`sidecar timeout after ${timeoutMs}ms`);
+    throw err;
   } finally {
     clearTimeout(timer);
   }
 }
 
-export async function sidecarHealth(url: string, timeoutMs = 2500): Promise<SidecarHealth | null> {
+export async function sidecarHealth(url: string, timeoutMs = 4000): Promise<SidecarHealth | null> {
   try {
-    const res = await fetchWithTimeout(`${base(url)}/health`, { method: "GET" }, timeoutMs);
-    if (!res.ok) return null;
-    const data = (await res.json()) as SidecarHealth;
+    const r = await fetchBody(`${base(url)}/health`, { method: "GET" }, timeoutMs, MAX_JSON_BYTES);
+    if (!r.ok) return null;
+    const data = JSON.parse(r.body.toString("utf-8")) as SidecarHealth;
     if (!data || typeof data !== "object") return null;
     return data;
   } catch {
@@ -71,7 +111,7 @@ export interface SidecarTtsRequest {
 
 /** Returns raw PCM s16le 24 kHz mono audio. */
 export async function sidecarTts(url: string, req: SidecarTtsRequest): Promise<Buffer> {
-  const res = await fetchWithTimeout(
+  const r = await fetchBody(
     `${base(url)}/tts`,
     {
       method: "POST",
@@ -87,14 +127,13 @@ export async function sidecarTts(url: string, req: SidecarTtsRequest): Promise<B
       }),
     },
     SIDECAR_TTS_TIMEOUT_MS,
+    MAX_AUDIO_BYTES,
   );
-  if (!res.ok) {
-    const txt = await res.text().catch(() => "");
-    throw new Error(`sidecar tts HTTP ${res.status}: ${txt.slice(0, 200)}`);
+  if (!r.ok) {
+    throw new Error(`sidecar tts HTTP ${r.status}: ${r.body.toString("utf-8").slice(0, 200)}`);
   }
-  const buf = Buffer.from(await res.arrayBuffer());
-  if (!buf.length) throw new Error("sidecar tts returned empty audio");
-  return buf;
+  if (!r.body.length) throw new Error("sidecar tts returned empty audio");
+  return r.body;
 }
 
 export interface SidecarAsrResult {
@@ -104,7 +143,7 @@ export interface SidecarAsrResult {
 }
 
 export async function sidecarAsr(url: string, wav: Buffer, lang: string): Promise<SidecarAsrResult> {
-  const res = await fetchWithTimeout(
+  const r = await fetchBody(
     `${base(url)}/asr?lang=${encodeURIComponent(lang)}`,
     {
       method: "POST",
@@ -112,20 +151,24 @@ export async function sidecarAsr(url: string, wav: Buffer, lang: string): Promis
       body: new Uint8Array(wav),
     },
     SIDECAR_ASR_TIMEOUT_MS,
+    MAX_JSON_BYTES,
   );
-  if (!res.ok) {
-    const txt = await res.text().catch(() => "");
-    throw new Error(`sidecar asr HTTP ${res.status}: ${txt.slice(0, 200)}`);
+  if (!r.ok) {
+    throw new Error(`sidecar asr HTTP ${r.status}: ${r.body.toString("utf-8").slice(0, 200)}`);
   }
-  const data = (await res.json()) as SidecarAsrResult;
-  return { text: String(data?.text || "").trim(), language: String(data?.language || ""), ms: data?.ms };
+  const data = JSON.parse(r.body.toString("utf-8")) as SidecarAsrResult;
+  return {
+    text: String(data?.text || "").trim(),
+    language: String(data?.language || ""),
+    ms: data?.ms,
+  };
 }
 
 export async function sidecarVoices(url: string): Promise<unknown> {
   try {
-    const res = await fetchWithTimeout(`${base(url)}/voices`, { method: "GET" }, 4000);
-    if (!res.ok) return null;
-    return await res.json();
+    const r = await fetchBody(`${base(url)}/voices`, { method: "GET" }, 4000, MAX_JSON_BYTES);
+    if (!r.ok) return null;
+    return JSON.parse(r.body.toString("utf-8"));
   } catch {
     return null;
   }
@@ -135,7 +178,7 @@ export async function sidecarTrain(
   url: string,
   req: { profile_id: string; corpus_dir: string; out_dir: string; epochs?: number },
 ): Promise<unknown> {
-  const res = await fetchWithTimeout(
+  const r = await fetchBody(
     `${base(url)}/train`,
     {
       method: "POST",
@@ -143,23 +186,24 @@ export async function sidecarTrain(
       body: JSON.stringify(req),
     },
     10000,
+    MAX_JSON_BYTES,
   );
-  if (!res.ok) {
-    const txt = await res.text().catch(() => "");
-    throw new Error(`sidecar train HTTP ${res.status}: ${txt.slice(0, 200)}`);
+  if (!r.ok) {
+    throw new Error(`sidecar train HTTP ${r.status}: ${r.body.toString("utf-8").slice(0, 200)}`);
   }
-  return await res.json();
+  return JSON.parse(r.body.toString("utf-8"));
 }
 
 export async function sidecarTrainStatus(url: string, profileId: string): Promise<any | null> {
   try {
-    const res = await fetchWithTimeout(
+    const r = await fetchBody(
       `${base(url)}/train/status?id=${encodeURIComponent(profileId)}`,
       { method: "GET" },
       4000,
+      MAX_JSON_BYTES,
     );
-    if (!res.ok) return null;
-    return await res.json();
+    if (!r.ok) return null;
+    return JSON.parse(r.body.toString("utf-8"));
   } catch {
     return null;
   }

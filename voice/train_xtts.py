@@ -196,16 +196,24 @@ def main():
         break
     if best is None:
         for p in sorted(out.rglob("model.pth"), key=lambda x: x.stat().st_mtime, reverse=True):
+            # never pick the output file we are about to write
+            if p.resolve() == (out / "model.pth").resolve():
+                continue
             best = p
             break
     if best is None:
         raise SystemExit("training finished but no checkpoint was found")
-    shutil.copyfile(best, out / "model.pth")
+    if best.resolve() != (out / "model.pth").resolve():
+        tmp_out = out / "model.pth.tmp"
+        shutil.copyfile(best, tmp_out)
+        tmp_out.replace(out / "model.pth")
     shutil.copyfile(BASE_XTTS / "config.json", out / "config.json")
     shutil.copyfile(BASE_XTTS / "vocab.json", out / "vocab.json")
     for extra in ("dvae.pth", "mel_stats.pth", "speakers_xtts.pth"):
         if (BASE_XTTS / extra).exists() and not (out / extra).exists():
             shutil.copyfile(BASE_XTTS / extra, out / extra)
+    # drop the temporary dataset wavs to save disk space
+    shutil.rmtree(out / "dataset", ignore_errors=True)
     print(f"[train] done. model: {out / 'model.pth'}")
 
 

@@ -22,33 +22,43 @@ MODELS = Path(os.environ.get("LINGOPAL_VOICE_MODELS", ROOT / "models"))
 
 KOKORO_BASE = "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0"
 KOKORO_FILES = ["kokoro-v1.0.onnx", "voices-v1.0.bin"]
-XTTS_FILES = ["config.json", "model.pth", "vocab.json", "speakers_xtts.pth", "hash.md5"]
+XTTS_FILES = ["config.json", "model.pth", "vocab.json", "speakers_xtts.pth", "dvae.pth", "mel_stats.pth", "hash.md5"]
 XTTS_REPO = "coqui/XTTS-v2"
 
 
 def download(url: str, dest: Path, label: str) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dest.with_suffix(dest.suffix + ".part")
     if dest.exists() and dest.stat().st_size > 0:
         print(f"  [skip] {label} ({dest.stat().st_size / 1e6:.1f} MB)")
         return
+    tmp = dest.with_suffix(dest.suffix + ".part")
     print(f"  [get ] {label} <- {url}")
-    req = urllib.request.Request(url, headers={"User-Agent": "LingoPal/0.6"})
-    with urllib.request.urlopen(req, timeout=120) as r, open(tmp, "wb") as f:
-        total = int(r.headers.get("Content-Length") or 0)
-        done = 0
-        last = 0
-        while True:
-            chunk = r.read(1024 * 1024)
-            if not chunk:
-                break
-            f.write(chunk)
-            done += len(chunk)
-            if done - last > 50 * 1024 * 1024 or done == total:
-                last = done
-                pct = f" ({done / total * 100:.0f}%)" if total else ""
-                print(f"         {done / 1e6:.1f}/{total / 1e6:.1f} MB{pct}", flush=True)
-    tmp.replace(dest)
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "LingoPal/0.6"})
+        with urllib.request.urlopen(req, timeout=120) as r, open(tmp, "wb") as f:
+            total = int(r.headers.get("Content-Length") or 0)
+            done = 0
+            last = 0
+            while True:
+                chunk = r.read(1024 * 1024)
+                if not chunk:
+                    break
+                f.write(chunk)
+                done += len(chunk)
+                if done - last > 50 * 1024 * 1024 or done == total:
+                    last = done
+                    pct = f" ({done / total * 100:.0f}%)" if total else ""
+                    print(f"         {done / 1e6:.1f}/{total / 1e6:.1f} MB{pct}", flush=True)
+            if total and done != total:
+                raise RuntimeError(f"incomplete download: {done}/{total} bytes")
+        tmp.replace(dest)
+    except Exception:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
+        raise
 
 
 def fetch_hf_file(repo: str, filename: str, dest: Path, mirror: bool) -> None:
@@ -58,8 +68,19 @@ def fetch_hf_file(repo: str, filename: str, dest: Path, mirror: bool) -> None:
     try:
         from huggingface_hub import hf_hub_download
 
-        path = hf_hub_download(repo_id=repo, filename=filename, local_dir=str(dest.parent), local_dir_use_symlinks=False)
-        return
+        path = hf_hub_download(repo_id=repo, filename=filename, local_dir=str(dest.parent))
+        got = Path(path)
+        if got.resolve() != dest.resolve() and got.exists():
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            if dest.exists():
+                dest.unlink()
+            try:
+                os.link(got, dest)
+            except OSError:
+                shutil.copyfile(got, dest)
+        if dest.exists() and dest.stat().st_size > 0:
+            print(f"  [ok  ] {filename} ({dest.stat().st_size / 1e6:.1f} MB)")
+            return
     except Exception as e:
         print(f"  [warn] huggingface_hub failed ({e}); trying direct URL")
     bases = ["https://hf-mirror.com", "https://huggingface.co"] if mirror else ["https://huggingface.co", "https://hf-mirror.com"]
@@ -112,14 +133,35 @@ def main():
     ap.add_argument("--kokoro", action="store_true")
     ap.add_argument("--xtts", action="store_true")
     ap.add_argument("--mirror", action="store_true")
+    ap.add_argument("--verify-only", action="store_true")
     args = ap.parse_args()
     all_ = not (args.asr or args.kokoro or args.xtts)
-    if all_ or args.asr:
-        fetch_asr(args.mirror)
-    if all_ or args.kokoro:
-        fetch_kokoro(args.mirror)
-    if all_ or args.xtts:
-        fetch_xtts(args.mirror)
+    if args.verify_only:
+        missing = []
+        if all_ or args.asr:
+            for f in ("config.json", "model.safetensors", "vocab.json", "merges.txt"):
+                if not (MODELS / "Qwen3-ASR-0.6B" / f).exists():
+                    missing.append(f"Qwen3-ASR-0.6B/{f}")
+        if all_ or args.kokoro:
+            for f in KOKORO_FILES:
+                if not (MODELS / "kokoro" / f).exists():
+                    missing.append(f"kokoro/{f}")
+        if all_ or args.xtts:
+            for f in XTTS_FILES:
+                if f != "hash.md5" and not (MODELS / "xtts_v2" / f).exists():
+                    missing.append(f"xtts_v2/{f}")
+        print("missing:", missing or "none")
+        sys.exit(1 if missing else 0)
+    try:
+        if all_ or args.asr:
+            fetch_asr(args.mirror)
+        if all_ or args.kokoro:
+            fetch_kokoro(args.mirror)
+        if all_ or args.xtts:
+            fetch_xtts(args.mirror)
+    except Exception as e:
+        print(f"download failed: {e}")
+        sys.exit(1)
     print("done. models dir:", MODELS)
 
 

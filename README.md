@@ -348,3 +348,27 @@ D:\_APP\_program-LingoPal\
 - 语音：本地更强的 TTS（CosyVoice / Fish Speech）、音素级发音评分、真流式 ASR（边说边识别）、XTTS 微调的稳定性与质量优化。
 - 长期学习报告（周/月趋势、知识点复习提醒）、更多评价体系、口音/发音专项评分（需额外 ASR 音素级能力）。
 - 导出 Anki 词卡、文档上传后自动生成练习题、多设备同步。
+
+## 10. 健壮性与安全加固（v0.6.1）
+
+经过多轮代码审计并修复，重点改动：
+
+**状态机与并发**
+- 所有 `async` 请求带 25–90 秒超时；用户输入/打断可立即取消在途请求与 TTS 队列（`AbortController`）。
+- OpenAI Realtime / 文本 / 本地三个适配器统一"未连接即排队、连接后按序发送"；`session.update` 在活跃回复期间自动延迟到 `response.done` 后补发；`response.create` 带 5 秒上限重试，避免卡死。
+- 前端会话启动用序号令牌防止"准备中返回设置再开始"造成双连接；`handleServerMessage` 在会话结束后忽略迟到消息；WS 消息按来源校验。
+- 结束流程幂等：`stop` → 解析 → 定级/评估（单次调用，失败回退 `coachModel`）→ 推送 → 关闭；中途断开也会在后台落库评估。
+
+**降级链**
+- 本地语音 sidecar 未启动/模型缺失 → 自动回退文本模型语音（浏览器识别+朗读）→ 再不行纯打字；界面横幅提示当前实际模式。
+- 文档知识点抽取模型 404/400 自动回退到 `COACH_MODEL`；教练/评估/抽取共用同一套回退与错误上报。
+- 组件/GPU 不可用时明确报错（如 CPU 上 qwen-asr 缺 vllm 的提示）。
+
+**资源生命周期**
+- 前端：`AudioContext`、`MediaStreamTrack`、Worklet 端口、TTS 队列、识别器、计时器、轮询定时器、`endTimer` 全都在切换视图/结束时释放与清理。
+- 后端：WS 关闭后不再向已关闭连接发送；定时器全部 `clearTimeout/clearInterval`；下载脚本支持 `.part` 中断重试、校验 Content-Length、`--verify-only`；XTTS 训练结束清理临时数据集并原子替换权重。
+
+**安全**
+- 本地 sidecar 绑定 `127.0.0.1`，校验 `Host`/`Origin`、请求体大小（`413`）、`Content-Type`（`415`）、路径参数与模型目录沙箱（禁止路径穿越）、文本长度、训练 epochs 与并发任务。
+- 文档上传限制类型与大小；前端所有服务端字符串统一 `esc()` 转义；`.env`、`data/`、`voice/models/`、`voice/.venv/` 均在 `.gitignore`。
+- 全部关键路径有 `node --check` + `python -m py_compile` + 23 个自动化测试覆盖。
