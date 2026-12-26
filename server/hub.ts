@@ -353,6 +353,9 @@ export function handleVoiceConnection(ws: WebSocket, sessionId: string, cfg: App
       d.userText ??
       (d.userItemId && !transcribeDisabled ? "（未能识别）" : undefined);
     const assistantText = (d.assistantText || "").trim();
+    // An opening/greeting draft cancelled before any text arrived (and with no
+    // learner input) is not a real turn — don't persist an empty assistant row.
+    if (userText === undefined && !assistantText) return;
     const idx = db.nextTurnIdx(sessionId);
     let userTurnId: number | undefined;
     let assistantTurnId: number | undefined;

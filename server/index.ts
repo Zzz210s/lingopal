@@ -861,7 +861,9 @@ server.listen(port, cfg.host, () => {
       ? `  → 引擎: OpenAI Realtime (${cfg.realtimeModel}) · 音色 ${cfg.voice} · 教练 ${cfg.coachModel} · 评估 ${cfg.assessModel}`
       : provider === "text"
         ? `  → 引擎: 文字模型语音模式 (${cfg.coachModel}) · AI 对话由模型生成，浏览器负责朗读与语音识别 · 评估 ${cfg.assessModel}`
-        : "  → 引擎: 模拟模式（未检测到 OPENAI_API_KEY；在 .env 填入后重启即可启用真实语音）",
+        : provider === "local"
+          ? `  → 引擎: 本地语音模式 (${cfg.voiceSidecarUrl}) · 对话 ${cfg.coachModel} · ASR/TTS 由本机 sidecar 提供 · 评估 ${cfg.assessModel}`
+          : "  → 引擎: 模拟模式（未检测到 OPENAI_API_KEY；在 .env 填入后重启即可启用真实语音）",
   );
   console.log("  按 Ctrl+C 退出\n");
   void maybeSpawnSidecar();
