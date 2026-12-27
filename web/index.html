@@ -95,6 +95,15 @@
               <label class="lbl" for="selLlmModel">对话模型（任一 OpenCode Go 模型）</label>
               <select id="selLlmModel"></select>
             </div>
+            <div class="field">
+              <label class="lbl" for="selVad">静音判定（说完后多久算你说完）</label>
+              <select id="selVad">
+                <option value="300">0.30 秒 · 极快（环境安静时推荐）</option>
+                <option value="350">0.35 秒 · 推荐（低延迟）</option>
+                <option value="500">0.50 秒 · 均衡</option>
+                <option value="640">0.64 秒 · 稳妥（旧版）</option>
+              </select>
+            </div>
           </div>
           <div class="row">
             <div class="field">
@@ -162,6 +171,7 @@
         </div>
         <div class="sess-right">
           <span id="docCov" class="pill hidden">文档覆盖 —</span>
+          <span id="latencyPill" class="pill hidden" title="端到端首响延迟（说话结束 → 第一块语音开始播放）">⏱ —</span>
           <span id="timer" class="pill">--:--</span>
           <span id="sessCost" class="pill">≈ $0.0000</span>
           <button id="btnStop" class="danger">结束会话</button>
@@ -181,6 +191,7 @@
                 <span class="ring"></span>
               </button>
               <div id="micHint" class="mic-hint">正在连接…</div>
+              <button id="btnDoneUtterance" class="ghost small" title="说完了：立即结束本句话，不等待静音判定">说完了</button>
             </div>
             <form id="typeForm" class="type-form" autocomplete="off">
               <input id="typeInput" type="text" maxlength="500" placeholder="也可以打字说（用目标语言）…">

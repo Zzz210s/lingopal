@@ -39,6 +39,7 @@ export const state = {
   turnCount: 0,
   turnTexts: new Map(),
   currentAudioItemId: null,
+  currentAudioResponseId: null,
   saveTimer: null,
   assessment: null,
   assessmentSystem: "",

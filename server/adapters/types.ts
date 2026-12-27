@@ -8,7 +8,7 @@ export type AdapterEvent =
   | { type: "user_transcript"; itemId: string; text: string }
   | { type: "transcript_failed"; itemId: string; message: string }
   | { type: "response_started"; responseId: string }
-  | { type: "audio_delta"; responseId: string; itemId: string; b64: string }
+  | { type: "audio_delta"; responseId: string; itemId: string; b64?: string; pcm?: Buffer }
   | { type: "assistant_transcript_delta"; responseId: string; itemId: string; delta: string }
   | { type: "assistant_transcript_done"; responseId: string; itemId: string; text: string }
   | {
@@ -20,6 +20,16 @@ export type AdapterEvent =
     }
   | { type: "notice"; message: string }
   | { type: "cost"; usd: number }
+  | {
+      type: "timing";
+      data: {
+        asrMs?: number;
+        ttftMs?: number;
+        firstChunkMs?: number;
+        firstAudioMs?: number;
+        totalMs?: number;
+      };
+    }
   | { type: "transcription_disabled" }
   | { type: "error"; message: string; code?: string }
   | { type: "closed"; code: number; reason: string };
@@ -43,6 +53,8 @@ export interface VoiceAdapter {
   interrupt(opts: { itemId?: string; audioEndMs?: number }): void;
   begin(): void; // ask the model to produce the opening greeting
   updateInstructions(instructions: string): void; // swap the session instructions mid-session (focus window changed)
+  /** Optional: end the current learner utterance immediately ("说完了" button). */
+  forceEndUtterance?(): void;
   close(): void;
 }
 

@@ -37,6 +37,7 @@ function bindSetupControls() {
     persistSettingsDebounced();
   });
   $("selLlmModel").addEventListener("change", () => { state.settings.llmModel = $("selLlmModel").value; persistSettingsDebounced(); });
+  $("selVad").addEventListener("change", () => { state.settings.vadSilenceMs = Number($("selVad").value) || 350; persistSettingsDebounced(); });
   $("btnTestTts").addEventListener("click", () => {
     const lang = state.settings?.targetLang || "es";
     const sample = lang === "fr"
@@ -108,6 +109,13 @@ function bindSetupControls() {
 
 function bindSessionControls() {
   $("btnStop").addEventListener("click", stopByUser);
+  $("btnDoneUtterance").addEventListener("pointerdown", (ev) => {
+    ev.preventDefault();
+    if (state.ws?.readyState === 1) {
+      try { state.ws.send(JSON.stringify({ type: "end_utterance" })); } catch { /* ignore */ }
+      showToast("已结束本句话，等待回答…");
+    }
+  });
   $("btnSetup").addEventListener("click", () => {
     if (!state.ended && state.session) stopByUser();
     else backToSetup();

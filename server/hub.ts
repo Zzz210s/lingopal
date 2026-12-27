@@ -1,4 +1,6 @@
 import type { WebSocket } from "ws";
+import { readdir } from "node:fs/promises";
+import { join } from "node:path";
 import * as db from "./db.ts";
 import {
   type AppConfig,
@@ -629,7 +631,16 @@ export function handleVoiceConnection(ws: WebSocket, sessionId: string, cfg: App
       case "audio_delta": {
         let d = findDraftByResponse(ev.responseId);
         if (d && !d.assistantItemId) d.assistantItemId = ev.itemId;
-        send({ type: "audio.delta", responseId: ev.responseId, itemId: ev.itemId, b64: ev.b64 });
+        // Binary frame: raw 24 kHz PCM16 little-endian (A+B latency: no base64 inflation).
+        if (ws.readyState === ws.OPEN) {
+          if (ev.pcm && ev.pcm.length) ws.send(ev.pcm);
+          else if (ev.b64) ws.send(Buffer.from(ev.b64, "base64"));
+        }
+        return;
+      }
+      case "timing": {
+        send({ type: "timing", data: ev.data });
+        console.log(`[timing] ${JSON.stringify(ev.data)}`);
         return;
       }
       case "assistant_transcript_delta": {
@@ -733,7 +744,7 @@ export function handleVoiceConnection(ws: WebSocket, sessionId: string, cfg: App
       transcribeLanguages: cfg.transcribeLanguages,
       onEvent: onAdapterEvent,
     };
-    const llmModel = (session.model || settings.llmModel || cfg.coachModel).trim();
+    const llmModel = (session.model || settings.llmModel || cfg.llmModel || cfg.coachModel).trim();
     if (provider === "mock") {
       adapter = new MockAdapter(opts);
       send({
@@ -775,6 +786,14 @@ export function handleVoiceConnection(ws: WebSocket, sessionId: string, cfg: App
           if (vp) {
             if (vp.ref_wav) refWav = vp.ref_wav;
             if (vp.model_dir) modelDir = vp.model_dir;
+            if (vp.kind === "trained" && !refWav && vp.corpus_dir) {
+              try {
+                const wavs = (await readdir(vp.corpus_dir)).filter((f) => /\.wav$/i.test(f)).sort();
+                if (wavs.length) refWav = join(vp.corpus_dir, wavs[0]);
+              } catch {
+                /* trained voice without readable reference: sidecar will report */
+              }
+            }
           }
         }
         adapter = new LocalVoiceAdapter({
@@ -787,6 +806,7 @@ export function handleVoiceConnection(ws: WebSocket, sessionId: string, cfg: App
           ttsVoice,
           langCode: lang,
           variant: session.variant,
+          vadSilenceMs: Number(settings.vadSilenceMs) || 350,
           refWav,
           modelDir,
         });
@@ -813,7 +833,23 @@ export function handleVoiceConnection(ws: WebSocket, sessionId: string, cfg: App
     }
   }
 
-  ws.on("message", (data) => {
+  ws.on("message", (data, isBinary) => {
+    if (isBinary) {
+      // Binary frame from the browser: raw 24 kHz PCM16 LE audio of the learner speaking.
+      const buf = Buffer.isBuffer(data) ? data : Buffer.from(data as ArrayBuffer);
+      if (!buf.length) return;
+      if (closed) return;
+      if (finishing) return;
+      if (!started) void startUpstream();
+      if (speechStartedAtMs) speechAudioMs += (buf.length / 48000) * 1000;
+      const b64 = buf.toString("base64");
+      if (!adapter) {
+        if (queuedMessages.length < 200) queuedMessages.push({ type: "audio", b64 });
+        return;
+      }
+      adapter.sendAudio(b64);
+      return;
+    }
     let msg: any;
     try {
       msg = JSON.parse(data.toString());
@@ -870,6 +906,11 @@ export function handleVoiceConnection(ws: WebSocket, sessionId: string, cfg: App
           return;
         }
         adapter.interrupt({ itemId, audioEndMs });
+        return;
+      }
+      case "end_utterance": {
+        // "Done speaking" button: end the utterance without waiting for the silence timer.
+        if (adapter && typeof (adapter as any).forceEndUtterance === "function") (adapter as any).forceEndUtterance();
         return;
       }
       case "stop": {

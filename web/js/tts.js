@@ -156,19 +156,20 @@ export function renderVoiceControls() {
     sel.disabled = !items.length;
   }
   const models = lv?.llmModels || [];
+  const defaultModel = lv?.llmModelDefault || m.coachModel || "";
   const mitems = models.length
     ? models.map((id) => ({ value: id, label: id }))
-    : [{ value: m.coachModel || "", label: m.coachModel || "默认" }];
+    : [{ value: defaultModel, label: defaultModel || "默认" }];
   if (s.llmModel && !mitems.some((x) => x.value === s.llmModel)) mitems.unshift({ value: s.llmModel, label: s.llmModel });
   const msel = $("selLlmModel");
-  if (msel) fillSelect(msel, mitems, s.llmModel || m.coachModel || "");
+  if (msel) fillSelect(msel, mitems, s.llmModel || defaultModel || "");
   const fv = $("fieldVoiceOpenai");
   if (fv) fv.style.display = m.provider === "openai" ? "" : "none";
   const hint = $("ttsHint");
   if (hint) {
     if (m.provider === "local") {
       hint.textContent = lv?.available
-        ? `本地语音就绪：Qwen3-ASR 识别 + ${engine} 合成；对话模型来自 OpenCode Go（${m.coachModel}）。`
+        ? `本地语音就绪：Qwen3-ASR 识别 + ${engine} 合成；对话模型来自 OpenCode Go（${s.llmModel || defaultModel}）。`
         : "本地语音 sidecar 未启动（运行 voice\\start_voice.cmd）。未启动时将自动回退为文字模式（浏览器朗读）。";
     } else if (m.provider === "text") {
       hint.textContent = "文字模型语音模式：浏览器语音识别 + 浏览器朗读。运行 voice\\start_voice.cmd 后可升级为本地 ASR + TTS。";

@@ -1,4 +1,4 @@
-# LingoPal · 本地 AI 口语陪练（英语 / 西班牙语 / 法语 / 日语，v0.7.0）
+# LingoPal · 本地 AI 口语陪练（英语 / 西班牙语 / 法语 / 日语，v0.8.0）
 
 一个**本地运行**的实时语音口语陪练 Web 应用：浏览器开麦 → 你的电脑后端 → AI 实时语音对话。
 AI 以你选择的**评价体系与等级**（英语：IELTS / Cambridge / TOEFL iBT；西班牙语：DELE / SIELE；法语：DELF/DALF；日语：JLPT 口语准备度）为准扮演陪练，
@@ -7,6 +7,8 @@ AI 以你选择的**评价体系与等级**（英语：IELTS / Cambridge / TOEFL
 
 > 设计评审文档：`PROPOSAL.md`（v0.2 基础方案）、`PROPOSAL-v0.3.md`（v0.4 评价体系 + 文档巩固方案）、`PROPOSAL-voice.md`（v0.6 本地语音方案）。
 > 评测体系中的 TOEFL iBT / SIELE / DELF/DALF / JLPT 口语准备度均为**本地模拟评估，非官方成绩**；JLPT 官方无口语考试，本项目以 0–5 模拟口语准备度。
+
+> **v0.8.0 重点（低延迟 A+B）**：回复默认改用快模型 `deepseek-v4.1-flash-fast`（支持 `/responses` 流式，可设置页切换）、端点静音判定 640→**350ms**（可在设置页调 300–640ms）、首句短句约束、**TTS 流式合成边收边播**（sidecar `/tts stream:true` + 子句级首块切分）、WS **二进制音频帧**双向传输、sidecar 启动后台预热 Kokoro/XTTS/ASR、新增「说完了」强制提交按钮与首响延迟胶囊 `⏱ 首响 x.xs`（`timing` 事件含 `asrMs/ttftMs/firstChunkMs/firstAudioMs/totalMs`）。
 
 > **v0.7.0 重点**：每日预算**硬拦截**（HTTP 402 / WS `budget_exceeded`）、文档格式扩展与全局串行抽取队列、本地语音 sidecar 自动拉起与自检、SQLite 版本化迁移（v2 + `kp_embeddings`）、历史搜索分页与备份导入导出、前端 ES Modules 拆分、语义检索知识点（BM25 + 可选 embedding）、结构化日志与优雅退出、Playwright 冒烟测试。
 
@@ -58,6 +60,7 @@ npm start                   # 启动 LingoPal 后端（也可直接双击项目�
 | `COACH_MODEL` | `gpt-4o-mini` | 文字教练模型（纠错 + 重述） |
 | `ASSESS_MODEL` | `gpt-5.4-mini` | 水平评估 / 定级模型（评估质量的关键） |
 | `EXTRACT_MODEL` | `gpt-5.4-mini` | 文档/音频知识点抽取模型 |
+| `LLM_MODEL` | `deepseek-v4.1-flash-fast` | 本地语音模式「对话」默认模型（可用设置页 `对话模型` 覆盖） |
 | `VOICE` | `marin` | 音色：`alloy ash ballad coral echo sage shimmer verse marin cedar`（推荐 `marin` / `cedar`） |
 | `VOICE_SPEED` | `1.0` | 0.25–1.5 |
 | `PORT` | `8787` | 只监听 `127.0.0.1`（或 `::1`），不对外暴露 |
@@ -86,7 +89,7 @@ EXTRACT_MODEL=gpt-5.6-luna
 ```
 
 - Go 网关要求每个请求带 `x-opencode-session` 与自定义 User-Agent，程序检测到 `opencode.ai/inference/go` 会自动附带。
-- 模型需选 Go 列表里声明支持 `responses` 的模型（如 `gpt-5.6-luna` / `gpt-6-luna` / `grok-4.7`）；`deepseek-*`、`glm-*` 等仅支持 `chat/completions`，不能用于教练/评估。
+- 模型需选 Go 列表里声明支持 `responses` 的模型（如 `gpt-5.6-luna` / `gpt-6-luna` / `grok-4.7`）；`deepseek-v4.1-flash-fast` 实测 `/responses` 可用且为本地语音对话默认模型（最快），但 `glm-*` 等仅支持 `chat/completions`，不能用于教练/评估。
 - 没有实时语音 Key 时自动进入 **本地语音模式（`local`）**：你的语音由本机 **Qwen3-ASR**（`voice/voice_server.py`）识别，AI 回复由所选 Go 模型（设置页「对话模型」可任选 Go 列表中的模型）流式生成，再经 **Kokoro / Edge TTS / XTTS** 合成 24kHz PCM 回传浏览器播放——任一 Go 模型的输出都能直接语音给你。
 - 若 sidecar 未启动（且 `VOICE_AUTOSTART=0` 关闭自动拉起或启动失败），自动回退为 **文字模型语音模式（`text`）**：浏览器 `speechSynthesis` 朗读 + Web Speech API 识别（推荐 Chrome / Edge）。
 - 对话、教练纠错、水平评估、定级、文档知识点抽取均为真实模型结果；语音识别/合成语言跟随当前语言变体（如 `es-ES` / `en-US`）。
@@ -99,7 +102,7 @@ EXTRACT_MODEL=gpt-5.6-luna
   - `kokoro`：Kokoro-82M ONNX 本地推理，零费用、低延迟，内置多语言音色（es / en / zh / fr / ja）。
   - `edge`：Microsoft Edge 神经网络音色（在线、免费、音质最自然，需联网；支持 es / en / zh / fr / ja）。
   - `xtts`：XTTS-v2 零样本克隆（上传 6–15 秒参考音频即可模仿音色）或语料微调（登记 `metadata.csv + wavs/` 目录，在 GPU 上训练专属音色，实验性，见 `voice/train_xtts.py`）。
-- **对话模型**：设置页「对话模型」下拉列出 OpenCode Go 全部可用模型（也可填任意 OpenAI 兼容 `/responses` 模型），每轮都走流式生成；`gpt-5.6-luna` 等支持 responses 的模型为默认。
+- **对话模型**：设置页「对话模型」下拉列出 OpenCode Go 全部可用模型（也可填任意 OpenAI 兼容 `/responses` 模型），每轮都走流式生成；默认 `deepseek-v4.1-flash-fast`（快）；`gpt-5.6-luna` 等支持 responses 的模型可选，`gpt-5.*`/`gpt-6.*` 对话请求自动带 `reasoning: {effort:"none"}` 降首字延迟。
 - **朗读按钮**：教练纠错、生词、历史记录、生词本里的任意句子都可点 🔊 用当前引擎朗读。
 - **sidecar 接口**（`http://127.0.0.1:8178`，仅本机）：`GET /health`、`GET /voices`、`POST /asr?lang=es`、`POST /asr_file`（任意常见音频格式，≤25MB，自动解码识别）、`POST /tts`、`POST /train`、`GET /train/status`。
 - **health 字段**：`ok`、`port`、`pid`、`asr_ready`、`tts_ready`、`models_loaded`，以及 `asr{model,present,loaded,loading,error,device}`、`tts{kokoro,edge,xtts}`；可用的 TTS 引擎与语言列表见 `GET /api/meta` 的 `localVoice.engines` / `localVoice.langs`。
@@ -107,6 +110,7 @@ EXTRACT_MODEL=gpt-5.6-luna
 - **自动拉起**：`VOICE_AUTOSTART=1`（默认）时，后端起服务后若 provider=`local` 且 health 失败，会自动启动 sidecar 并轮询 health 20 秒；`voice/start_voice.cmd` 支持 `--quiet`。
 - **模型位置**：`voice/models/Qwen3-ASR-0.6B`、`voice/models/kokoro`、`voice/models/xtts_v2`；克隆参考音频保存在 `data/voices/`。
 - **本机实测**（RTX 3060 Laptop 6GB）：Qwen3-ASR-0.6B 首句约 7 秒（含预热），之后 2.7 秒西语语音约 0.6 秒识别完成；Kokoro 西语一句约 1–3 秒合成；Edge TTS 约 3 秒。完整链路（识别 → gpt-5.6-luna 回复 → TTS 播放 → 教练 → 评估）已用真实 Go Key 跑通。
+- **v0.8.0 实测（warm sidecar + deepseek-v4.1-flash-fast）**：WS 文字输入 → 本地语音，第 1 轮 `ttftMs 763 / firstChunkMs 764 / firstAudioMs 1350`，第 2 轮 `704 / 705 / 1272`（首响约 1.3s，较之前 3.5–6.5s 明显缩短）；`/tts stream:true` 首块：Kokoro ~1.4s（整句 4.2s 音频），Furina 克隆 warm 首块 **442ms** / 整句 2.4s，Furina 微调 warm 首块 2.4s / 整句 8.9s。
 
 ### 芙宁娜（Furina）预置音色（v0.7.1）
 
@@ -202,7 +206,7 @@ EXTRACT_MODEL=gpt-5.6-luna
 
 - **前端模块**：`web/app.js` 只有一行入口 `import "./js/main.js"`；其余拆分到 `web/js/`：`core.js`（状态/API/工具/用量）、`audio.js`（采集/播放/打断）、`tts.js`（朗读/TTS/音色）、`recognition.js`（浏览器识别）、`chat.js`（对话渲染/输入）、`docs.js`（文档/进度）、`history.js`（历史搜索分页 + 备份导入导出）、`session.js`（会话生命周期/结束面板）、`setup.js`（设置/体系/等级）、`main.js`（初始化与事件绑定）。
 
-- **音频**：浏览器麦克风采集 24kHz 16-bit PCM 单声道 → base64 通过 WS 发后端 → 后端转发给 Realtime；模型输出 24kHz PCM → 前端用 `AudioBufferSourceNode` 排程无缝播放（客户端收到 `response.output_audio.delta` 即播，`response.output_audio_transcript.delta` 实时显示字幕）。静音功能通过切换 `track.enabled` 真正断麦。
+- **音频**：浏览器麦克风采集 24kHz 16-bit PCM 单声道 → 以**二进制 WS 帧**发送（`ArrayBuffer`）→ 后端转发给 Realtime 或本地适配器；AI 输出 24kHz PCM 同样以二进制帧回传（`response_started` 记 `currentAudioResponseId` 关联），前端用 `AudioBufferSourceNode` 排程无缝播放；字幕通过文本 delta 实时显示。静音功能通过切换 `track.enabled` 真正断麦。
 - **本地打断**：前端按已播放时长估算 `audioEndMs`，检测到用户开口（RMS 阈值）立即停止播放并向 Realtime 发 `response.cancel` + `conversation.item.truncate`（`content_index:0`，`audio_end_ms` 为已播放毫秒数），后端把被打断的轮次标记为 `interrupted`。
 - **API Key 只在后端**：浏览器只连本机 WS/HTTP，不接触 Key；静态文件目录已做路径穿越防护；Host/Origin 校验防 DNS 重绑定。
 - **轮次落库**：Realtime 不提供历史 → 每轮结束后端用草稿对象组装 `{userText, assistantText}` 写入 SQLite；用户语音转写与 AI 输出转写均来自 Realtime 事件（服务端转写，前端只显示）。
@@ -307,7 +311,7 @@ npm run test:browser      # Playwright 冒烟（mock 模式端到端跑通页面
 npm run eval-levels       # 真实 API 的评估质量自检（需 Key，约几分钱；验证不同级别区分度）
 ```
 
-- `npm test`（node:test，全部通过）：当前 50 个用例（以实际运行输出为准，后续可能增加），测试文件：
+- `npm test`（node:test，全部通过）：当前 52 个用例（以实际运行输出为准，后续可能增加），测试文件：
   - `tests/unit.test.js`：提示构建（水平契约、西语/英语变体、脚手架）、目录完整性、费用估算（含缓存音频 token）、provider 解析（含 OpenCode Go → 本地语音）、Go 请求头、教练价格/报告解析、设置校验。
   - `tests/db.test.js`：设置校验与跨体系等级映射、文档/知识点/掌握度规则/覆盖度、会话/评估/定级/导出/清空、SQLite 版本化迁移（user_version=2、旧库幂等升级）、导入导出/回滚、历史分页搜索、`kp_embeddings` 读写、v0.6 语音设置与音色档案。
   - `tests/docs.test.js`：等级归一化、评价体系元数据（含 IELTS 各级别通过线）、指令含水平契约与知识点、教练载荷与解析、评估解析与模拟评估（全体系）、文档类型识别（PDF/DOCX/EPUB/PPTX/TXT/MD/SRT/VTT/音频）、EPUB/PPTX 解析、切块、知识点抽取合并、全局串行抽取队列与 `queued` 状态、音频 `/asr_file` 转写。
@@ -463,9 +467,20 @@ D:\_APP\_program-LingoPal\
 **安全**
 - 本地 sidecar 绑定 `127.0.0.1`，校验 `Host`/`Origin`、请求体大小（`413`）、`Content-Type`（`415`）、路径参数与模型目录沙箱（禁止路径穿越）、文本长度、训练 epochs 与并发任务。
 - 文档上传限制类型与大小；前端所有服务端字符串统一 `esc()` 转义；`.env`、`data/`、`voice/models/`、`voice/.venv/` 均在 `.gitignore`。
-- 全部关键路径有 `node --check` + `python -m py_compile` + `npm test`（node:test，当前 50 个用例）+ `npm run test:browser`（Playwright + 系统 Edge）覆盖。
+- 全部关键路径有 `node --check` + `python -m py_compile` + `npm test`（node:test，当前 52 个用例）+ `npm run test:browser`（Playwright + 系统 Edge）覆盖。
 
 ## 11. 更新日志
+
+### v0.8.0（低延迟 A+B）
+- **对话默认快模型**：本地语音模式默认 `deepseek-v4.1-flash-fast`（`LLM_MODEL` 可改，设置页可切）；`gpt-5.*`/`gpt-6.*` 对话请求自动带 `reasoning:{effort:"none"}`。
+- **端点静音 350ms**：`vadSilenceMs` 设置（150–1500，默认 350），前端设置页 `selVad` 可选 300/350/500/640ms。
+- **首句短句**：提示词要求第一句 6–8 词完整句；本地适配器 `takeFirstChunk` 在 ≥4 词子句标点（, ; : — 、）或 6–7 词边界切首个短块先送 TTS。
+- **TTS 流式**：sidecar `/tts` 支持 `stream:true`（Kokoro/XTTS 分块回传，XTTS 缓存说话人 latents）；后端 `sidecarTtsStream`；本地适配器边收边发 `audio_delta`。
+- **二进制音频帧**：上下行 PCM 音频改用二进制 WS 帧（上行为 `ArrayBuffer`，下行 `audio_delta` 发 PCM Buffer）；前端 `ws.binaryType="arraybuffer"`、`playPcmBytes`；`response_started` 记录 `currentAudioResponseId`。
+- **预热**：sidecar 启动后台线程预热 Kokoro/XTTS/ASR；Furina 微调档案无 `ref_wav` 时从 `corpus_dir` 自动取首个 wav 作参考。
+- **说完了按钮**：会话控制栏 `btnDoneUtterance` 发送 `{type:"end_utterance"}` 立即结束当前语音。
+- **延迟胶囊**：后端 `timing` 事件 `{asrMs, ttftMs, firstChunkMs, firstAudioMs, totalMs}`，前端 `#latencyPill` 显示 `⏱ 首响 x.xs`（悬停看明细）。
+- **测试**：52 个用例全部通过（新增 `takeFirstChunk` 切分与 `vadSilenceMs` 校验）。
 
 ### v0.7.0
 - **预算硬限制**：`POST /api/sessions` 超预算返回 HTTP 402 `{error, code:"budget_exceeded"}`；WS 收到 `{type:"budget_exceeded", dailyBudgetUsd, todayCostUsd}` 自动结束（`session_ended` reason="budget"）；`dailyBudgetUsd<=0` 不限；前端 `#usagePill.warn`、结束面板提示。

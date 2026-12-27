@@ -93,6 +93,12 @@ export function renderSetup() {
   fillSelect($("selMinutes"), [5, 10, 15, 20, 30].map((n) => ({ value: String(n), label: `${n} 分钟` })), String(s.sessionMinutes));
   $("rngSpeed").value = String(s.speed);
   $("speedVal").textContent = `${Number(s.speed).toFixed(2).replace(/0$/, "")}×`;
+  const vad = $("selVad");
+  if (vad) {
+    const v = String(s.vadSilenceMs || 350);
+    if (![...vad.options].some((o) => o.value === v)) vad.add(new Option(`${v} 毫秒`, v));
+    vad.value = v;
+  }
   renderVoiceControls();
   renderDocsPicker();
   updateScenarioHint();

@@ -126,7 +126,8 @@ export function onMicBuffer(ab) {
   const rms = Math.sqrt(sum / i16.length);
   updateMicLevel(rms);
   if (state.ws && state.ws.readyState === 1 && !state.micMuted) {
-    state.ws.send(JSON.stringify({ type: "audio", b64: i16ToB64(i16) }));
+    // A+B: audio goes upstream as raw binary PCM16 LE frames (no base64/set JSON overhead)
+    state.ws.send(new Uint8Array(i16.buffer, i16.byteOffset, i16.byteLength));
   }
   // 本地打断兜底：AI 还在播报时，检测到持续人声 → 主动取消并截断
   if (!state.micMuted && rms > 0.055 && (state.audio?.playing || (state.assistantPlaying && state.textVoice))) {
@@ -143,10 +144,22 @@ export function updateMicLevel(rms) {
 }
 
 export function playPcm(b64, rid) {
+  playSamples(b64ToI16(b64), rid);
+}
+
+/** A+B: play binary PCM16 LE bytes received from the server (lowest latency path) */
+export function playPcmBytes(bytes, rid) {
+  const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  if (!u8.length) return;
+  const copy = u8.slice();
+  playSamples(new Int16Array(copy.buffer, 0, Math.floor(copy.length / 2)), rid);
+}
+
+function playSamples(i16, rid) {
   const a = state.audio;
   if (!a) return;
   if (a.ctx.state !== "running") {
-    a.pending.push([b64, rid]);
+    a.pending.push([i16, rid]);
     a.ctx.resume().catch(() => {});
     if (!a.pendingTimer) {
       const tryFlush = () => {
@@ -154,7 +167,7 @@ export function playPcm(b64, rid) {
         if (a.ctx.state === "running" && a.pending.length) {
           const p = a.pending;
           a.pending = [];
-          for (const [b, r] of p) playPcm(b, r);
+          for (const [s, r] of p) playSamples(s, r);
         } else if (a.pending.length) {
           a.pendingTimer = setTimeout(tryFlush, 120);
         }
@@ -163,7 +176,6 @@ export function playPcm(b64, rid) {
     }
     return;
   }
-  const i16 = b64ToI16(b64);
   if (!i16.length) return;
   if (rid && rid !== a.respId) { a.respId = rid; a.chunks = []; }
   const buf = a.ctx.createBuffer(1, i16.length, 24000);

@@ -42,7 +42,7 @@ import { textHeaders } from "./config.ts";
 const cfg = loadConfig();
 const provider = resolveProvider(cfg);
 const webDir = path.join(ROOT, "web");
-const VERSION = "0.7.0";
+const VERSION = "0.8.0";
 const DATA_DIR = path.join(ROOT, "data");
 const VOICES_DIR = path.join(DATA_DIR, "voices");
 const BACKUPS_DIR = path.join(DATA_DIR, "backups");
@@ -298,9 +298,9 @@ async function meta() {
       provider === "openai"
         ? cfg.realtimeModel
         : provider === "local"
-          ? settings.llmModel || cfg.coachModel
+          ? settings.llmModel || cfg.llmModel || cfg.coachModel
           : provider === "text"
-            ? settings.llmModel || cfg.coachModel
+            ? settings.llmModel || cfg.llmModel || cfg.coachModel
             : "mock",
     transcribeModel: cfg.transcribeModel,
     coachModel: cfg.coachModel,
@@ -316,6 +316,7 @@ async function meta() {
       voices: voices || null,
       engines: ["kokoro", "edge", "xtts"],
       llmModels,
+      llmModelDefault: cfg.llmModel,
     },
     voices: VOICES,
     langs: Object.values(LANGS).map((l) => ({
@@ -591,7 +592,7 @@ const server = http.createServer(async (req, res) => {
             provider === "openai"
               ? cfg.realtimeModel
               : provider === "local" || provider === "text"
-                ? s.llmModel || cfg.coachModel
+                ? s.llmModel || cfg.llmModel || cfg.coachModel
                 : "mock",
           voice:
             provider === "openai"
@@ -889,7 +890,7 @@ server.listen(port, cfg.host, () => {
       : provider === "text"
         ? `  → 引擎: 文字模型语音模式 (${cfg.coachModel}) · AI 对话由模型生成，浏览器负责朗读与语音识别 · 评估 ${cfg.assessModel}`
         : provider === "local"
-          ? `  → 引擎: 本地语音模式 (${cfg.voiceSidecarUrl}) · 对话 ${cfg.coachModel} · ASR/TTS 由本机 sidecar 提供 · 评估 ${cfg.assessModel}`
+          ? `  → 引擎: 本地语音模式 (${cfg.voiceSidecarUrl}) · 对话 ${cfg.llmModel} · ASR/TTS 由本机 sidecar 提供 · 评估 ${cfg.assessModel}`
           : "  → 引擎: 模拟模式（未检测到 OPENAI_API_KEY；在 .env 填入后重启即可启用真实语音）",
   );
   console.log("  按 Ctrl+C 退出\n");

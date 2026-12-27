@@ -42,6 +42,8 @@ export interface AppConfig {
   coachModel: string;
   assessModel: string;
   extractModel: string;
+  /** Default conversation model for local/text providers when settings.llmModel is empty. */
+  llmModel: string;
   voice: string;
   speed: number;
   providerPreference: string;
@@ -88,6 +90,7 @@ export function loadConfig(): AppConfig {
     coachModel: process.env.COACH_MODEL || "gpt-4o-mini",
     assessModel: process.env.ASSESS_MODEL || "gpt-5.4-mini",
     extractModel: process.env.EXTRACT_MODEL || "gpt-5.4-mini",
+    llmModel: process.env.LLM_MODEL || "deepseek-v4.1-flash-fast",
     voice: process.env.VOICE || "marin",
     speed: Number(process.env.VOICE_SPEED || 1.0),
     providerPreference: (process.env.VOICE_PROVIDER || "auto").toLowerCase(),

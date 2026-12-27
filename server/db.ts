@@ -34,6 +34,8 @@ export interface Settings {
   llmModel: string;
   /** XTTS voice profile id (clone reference or fine-tuned model), "" = none. */
   voiceProfileId: string;
+  /** Local mode endpoint silence: ms of silence that ends the learner's utterance (150–1500). */
+  vadSilenceMs: number;
 }
 
 export interface SessionRow {
@@ -432,6 +434,7 @@ export function defaultSettings(cfgVoice: string, cfgSpeed: number): Settings {
     ttsVoice: "",
     llmModel: "",
     voiceProfileId: "",
+    vadSilenceMs: 350,
   };
 }
 
@@ -469,6 +472,9 @@ export function coerceSettings(s: Settings): Settings {
   if (typeof out.ttsVoice !== "string") out.ttsVoice = "";
   if (typeof out.llmModel !== "string") out.llmModel = "";
   if (typeof out.voiceProfileId !== "string") out.voiceProfileId = "";
+  out.vadSilenceMs = Number.isFinite(Number(out.vadSilenceMs))
+    ? Math.min(1500, Math.max(150, Math.round(Number(out.vadSilenceMs))))
+    : 350;
   return out;
 }
 
@@ -558,6 +564,8 @@ export function validateSettingsPatch(patch: Record<string, unknown>, base: Sett
     const id = patch.voiceProfileId.trim();
     if (id === "" || /^[A-Za-z0-9-]{1,64}$/.test(id)) out.voiceProfileId = id;
   }
+  const vad = num(patch.vadSilenceMs, 150, 1500);
+  if (vad !== null) out.vadSilenceMs = Math.round(vad);
   return coerceSettings(out);
 }
 

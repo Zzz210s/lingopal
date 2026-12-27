@@ -1282,6 +1282,7 @@ export function buildInstructions(p: PromptInput): string {
   lines.push("");
   lines.push(`# Conversation style`);
   lines.push(`- Reply in 1–2 short sentences (at most 25 words total in your main reply), then usually end with one easy follow-up question.`);
+  lines.push(`- Your FIRST sentence must be a very short COMPLETE sentence (about 6–8 words, never a fragment, never a list) so the learner hears a reply immediately; you may add one more short sentence or the follow-up question after it.`);
   lines.push(`- Sound like a warm human conversation partner: react naturally (${reactions[lang.code]}), give a tiny bit of your own opinion, then ask.`);
   lines.push(`- Do not lecture. Do not list bullet points. No emojis. Do not mention that you are an AI.`);
   lines.push(`- Never use tools.`);

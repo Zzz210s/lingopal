@@ -136,6 +136,64 @@ export async function sidecarTts(url: string, req: SidecarTtsRequest): Promise<B
   return r.body;
 }
 
+/** Streams raw PCM s16le 24 kHz mono chunks from the sidecar's streaming /tts endpoint. */
+export async function sidecarTtsStream(
+  url: string,
+  req: SidecarTtsRequest,
+  onChunk: (pcm: Buffer) => void,
+  signal?: AbortSignal,
+): Promise<void> {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(new Error("sidecar tts stream timeout")), SIDECAR_TTS_TIMEOUT_MS);
+  const onAbort = () => ctrl.abort(new Error("aborted"));
+  if (signal) {
+    if (signal.aborted) {
+      clearTimeout(timer);
+      throw new Error("aborted");
+    }
+    signal.addEventListener("abort", onAbort, { once: true });
+  }
+  let total = 0;
+  try {
+    const res = await fetch(`${base(url)}/tts`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        text: req.text,
+        engine: req.engine,
+        voice: req.voice || "",
+        lang: req.lang,
+        speed: req.speed ?? 1.0,
+        ref_wav: req.refWav || "",
+        model_dir: req.modelDir || "",
+        stream: true,
+      }),
+      signal: ctrl.signal,
+    });
+    if (!res.ok) {
+      const text = await res.text().catch(() => "");
+      throw new Error(`sidecar tts HTTP ${res.status}: ${text.slice(0, 200)}`);
+    }
+    const reader = (res.body as any)?.getReader?.();
+    if (!reader) throw new Error("sidecar tts stream empty body");
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (value && value.length) {
+        total += value.length;
+        onChunk(Buffer.from(value));
+      }
+    }
+    if (!total) throw new Error("sidecar tts stream returned empty audio");
+  } catch (err) {
+    if (signal?.aborted) throw new Error("aborted");
+    throw err;
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", onAbort);
+  }
+}
+
 export interface SidecarAsrResult {
   text: string;
   language: string;

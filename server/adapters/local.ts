@@ -1,5 +1,5 @@
 import { coachPrice, textHeaders } from "../config.ts";
-import { b64PcmToFloat, floatToPcm16, pcmToWav, sidecarAsr, sidecarTts } from "../tts.ts";
+import { b64PcmToFloat, floatToPcm16, pcmToWav, sidecarAsr, sidecarTtsStream } from "../tts.ts";
 import type { AdapterEvent, AdapterOptions, VoiceAdapter } from "./types.ts";
 import type { LangCode } from "../prompt.ts";
 
@@ -22,6 +22,7 @@ export interface LocalVoiceOptions extends AdapterOptions {
   variant: string; // es-ES | es-MX | en-US | en-GB ...
   refWav?: string; // XTTS clone reference audio
   modelDir?: string; // XTTS fine-tuned model directory
+  vadSilenceMs?: number; // ms of silence that ends the learner's utterance (default 350)
 }
 
 interface ChatTurn {
@@ -32,7 +33,7 @@ interface ChatTurn {
 const SR = 24000;
 const FRAME = 480; // 20 ms
 const PREROLL_FRAMES = 15; // 300 ms before speech onset
-const SILENCE_FRAMES = 32; // 640 ms of silence ends the utterance
+const DEFAULT_SILENCE_MS = 350; // silence that ends the utterance (was 640 ms)
 const MIN_SPEECH_FRAMES = 8; // ignore blips shorter than 160 ms
 const MAX_UTTERANCE_FRAMES = 1000; // 20 s hard cap
 
@@ -81,6 +82,43 @@ function takeSentences(buf: string): [string[], string] {
   return [out, buf.slice(start)];
 }
 
+function wordCount(s: string): number {
+  return (s.match(/[\p{L}\p{N}]+(?:['’][\p{L}]+)?/gu) || []).length;
+}
+
+/**
+ * First-piece splitter for low-latency TTS: as soon as a usable first piece is streamed,
+ * return it instead of waiting for a full sentence (A+B latency optimisation).
+ * Priority: complete sentence → clause punctuation with ≥4 words → 7-word boundary → 80 chars.
+ */
+export function takeFirstChunk(buf: string): [string | null, string] {
+  const [sents, rest] = takeSentences(buf);
+  if (sents.length) {
+    const tail = sents.length > 1 ? sents.slice(1).join(" ") + (rest ? " " + rest : "") : rest;
+    return [sents[0], tail];
+  }
+  for (let i = 0; i < buf.length; i++) {
+    const ch = buf[i];
+    const isClause = ",;:،；：".includes(ch) || ((ch === "—" || ch === "–") && buf[i + 1] !== ch);
+    if (!isClause) continue;
+    if (wordCount(buf.slice(0, i)) >= 4) {
+      return [buf.slice(0, i + 1).trim(), buf.slice(i + 1)];
+    }
+  }
+  const words = [...buf.matchAll(/[\p{L}\p{N}]+(?:['’][\p{L}]+)?/gu)];
+  if (words.length >= 8) {
+    const w = words[6];
+    let end = (w.index ?? 0) + w[0].length;
+    while (end < buf.length && ".,!?;:،；：”’\")]".includes(buf[end])) end++;
+    return [buf.slice(0, end).trim(), buf.slice(end)];
+  }
+  if (buf.length > 80) {
+    const sp = buf.lastIndexOf(" ", 80);
+    if (sp > 10) return [buf.slice(0, sp).trim(), buf.slice(sp + 1)];
+  }
+  return [null, buf];
+}
+
 export class LocalVoiceAdapter implements VoiceAdapter {
   readonly name = "local-voice";
   private opts: LocalVoiceOptions;
@@ -95,6 +133,13 @@ export class LocalVoiceAdapter implements VoiceAdapter {
   private ttsQueue: { text: string; responseId: string; itemId: string; epoch: number }[] = [];
   private ttsRunning = false;
   private ttsEpoch = 0;
+  private ttsAbort: AbortController | null = null;
+  // latency timing (A+B): times are ms since the learner finished speaking
+  private speechEndAt = 0;
+  private turnAsrMs: number | undefined;
+  private turnTtftMs: number | undefined;
+  private turnFirstChunkMs: number | undefined;
+  private timingEmittedFor = "";
   // residual samples for partial frames + audio captured while ASR is busy
   private frameCarry: Float32Array | null = null;
   private pendingAudio: Float32Array[] = [];
@@ -131,6 +176,10 @@ export class LocalVoiceAdapter implements VoiceAdapter {
   }
 
   begin(): void {
+    this.speechEndAt = Date.now();
+    this.turnAsrMs = undefined;
+    this.turnTtftMs = undefined;
+    this.turnFirstChunkMs = undefined;
     void this.generate(
       "请用目标语言向学习者自然打招呼（1 句，简短，符合场景与等级），然后开始对话。只输出这一句话。",
     );
@@ -220,15 +269,26 @@ export class LocalVoiceAdapter implements VoiceAdapter {
     const endThreshold = Math.max(0.008, this.noiseFloor * 2.2);
     if (rms < endThreshold) this.silenceCount += 1;
     else this.silenceCount = 0;
-    if (this.silenceCount >= SILENCE_FRAMES || this.speechFrameCount >= MAX_UTTERANCE_FRAMES) {
+    const silenceMs = Number.isFinite(this.opts.vadSilenceMs) ? this.opts.vadSilenceMs! : DEFAULT_SILENCE_MS;
+    const silenceFrames = Math.max(3, Math.round(silenceMs / 20));
+    if (this.silenceCount >= silenceFrames || this.speechFrameCount >= MAX_UTTERANCE_FRAMES) {
       this.endUtterance();
     }
+  }
+
+  forceEndUtterance(): void {
+    if (!this.closed && this.speaking) this.endUtterance();
   }
 
   private endUtterance(): void {
     const itemId = this.speechItemId;
     const frames = this.speechFrames;
     const speechFrames = this.speechFrameCount;
+    // approximate the moment the learner actually stopped talking (end of last voiced frame)
+    this.speechEndAt = Date.now() - this.silenceCount * 20;
+    this.turnAsrMs = undefined;
+    this.turnTtftMs = undefined;
+    this.turnFirstChunkMs = undefined;
     this.speaking = false;
     this.speechFrames = [];
     this.speechItemId = "";
@@ -255,9 +315,11 @@ export class LocalVoiceAdapter implements VoiceAdapter {
       const wav = pcmToWav(floatToPcm16(all), SR);
       const lang = this.opts.langCode || "en";
       let text = "";
+      const asrT0 = Date.now();
       try {
         const res = await sidecarAsr(this.opts.sidecarUrl, wav, lang);
         text = res.text;
+        this.turnAsrMs = Date.now() - asrT0;
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         this.opts.onEvent({ type: "transcript_failed", itemId, message: `语音识别失败：${msg}` });
@@ -297,6 +359,8 @@ export class LocalVoiceAdapter implements VoiceAdapter {
   sendUserText(text: string): void {
     const clean = text.trim();
     if (!clean || this.closed) return;
+    this.speechEndAt = Date.now();
+    this.turnAsrMs = undefined;
     this.history.push({ role: "user", content: clean });
     if (this.history.length > 12) this.history = this.history.slice(-12);
     void this.generate();
@@ -327,6 +391,14 @@ export class LocalVoiceAdapter implements VoiceAdapter {
       }
       this.abort = null;
     }
+    if (this.ttsAbort) {
+      try {
+        this.ttsAbort.abort();
+      } catch {
+        /* ignore */
+      }
+      this.ttsAbort = null;
+    }
   }
 
   // ------------------------------------------------------------------ generation
@@ -339,6 +411,9 @@ export class LocalVoiceAdapter implements VoiceAdapter {
     const current = { responseId, itemId, text: "", status: "completed" };
     this.current = current;
     const epoch = this.ttsEpoch;
+    if (!this.speechEndAt) this.speechEndAt = Date.now();
+    this.turnTtftMs = undefined;
+    this.turnFirstChunkMs = undefined;
     this.opts.onEvent({ type: "response_started", responseId });
 
     const ctrl = new AbortController();
@@ -357,17 +432,20 @@ export class LocalVoiceAdapter implements VoiceAdapter {
     let usage: { input_tokens?: number; output_tokens?: number } | null = null;
     let ttsBuf = "";
     let enqueuedAny = false;
+    let firstChunkDone = false;
+    const chatBody: Record<string, unknown> = {
+      model: this.opts.chatModel,
+      instructions,
+      input,
+      stream: true,
+      max_output_tokens: 400,
+    };
+    if (/^gpt-(5|6)\./i.test(this.opts.chatModel)) chatBody.reasoning = { effort: "none" };
     try {
       const res = await fetch(`${this.opts.baseUrl}/responses`, {
         method: "POST",
         headers: textHeaders({ openaiApiKey: this.opts.apiKey, openaiBaseUrl: this.opts.baseUrl }),
-        body: JSON.stringify({
-          model: this.opts.chatModel,
-          instructions,
-          input,
-          stream: true,
-          max_output_tokens: 400,
-        }),
+        body: JSON.stringify(chatBody),
         signal: ctrl.signal,
       });
       if (!res.ok || !res.body) {
@@ -404,12 +482,24 @@ export class LocalVoiceAdapter implements VoiceAdapter {
             }
             current.text += ev.delta;
             this.opts.onEvent({ type: "assistant_transcript_delta", responseId, itemId, delta: ev.delta });
+            if (this.turnTtftMs === undefined) this.turnTtftMs = Date.now() - this.speechEndAt;
             ttsBuf += ev.delta;
-            const [sents, rest] = takeSentences(ttsBuf);
-            ttsBuf = rest;
-            for (const s of sents) {
-              this.enqueueTts(s, responseId, itemId, epoch);
-              enqueuedAny = true;
+            if (!firstChunkDone) {
+              const [chunk, rest] = takeFirstChunk(ttsBuf);
+              if (chunk) {
+                ttsBuf = rest;
+                firstChunkDone = true;
+                this.enqueueTts(chunk, responseId, itemId, epoch);
+                enqueuedAny = true;
+                if (this.turnFirstChunkMs === undefined) this.turnFirstChunkMs = Date.now() - this.speechEndAt;
+              }
+            } else {
+              const [sents, rest] = takeSentences(ttsBuf);
+              ttsBuf = rest;
+              for (const s of sents) {
+                this.enqueueTts(s, responseId, itemId, epoch);
+                enqueuedAny = true;
+              }
             }
           } else if (type === "response.completed" || type === "response.incomplete") {
             const u = ev?.response?.usage;
@@ -461,6 +551,9 @@ export class LocalVoiceAdapter implements VoiceAdapter {
       const usd = ((usage.input_tokens || 0) * p.in + (usage.output_tokens || 0) * p.out) / 1_000_000;
       if (usd > 0) this.opts.onEvent({ type: "cost", usd });
     }
+    if (this.timingEmittedFor !== responseId && !enqueuedAny && this.current === current) {
+      this.emitTiming(responseId, false);
+    }
     // wait for this response's TTS queue to drain before signalling response_done
     await this.drainTts(epoch);
     if (this.closed) return;
@@ -511,33 +604,56 @@ export class LocalVoiceAdapter implements VoiceAdapter {
     return "af_heart";
   }
 
+  private emitTiming(responseId: string, audio: boolean): void {
+    if (this.timingEmittedFor === responseId) return;
+    this.timingEmittedFor = responseId;
+    const totalMs = Math.max(0, Date.now() - this.speechEndAt);
+    const data: { asrMs?: number; ttftMs?: number; firstChunkMs?: number; firstAudioMs?: number; totalMs: number } = { totalMs };
+    if (this.turnAsrMs !== undefined) data.asrMs = this.turnAsrMs;
+    if (this.turnTtftMs !== undefined) data.ttftMs = this.turnTtftMs;
+    if (this.turnFirstChunkMs !== undefined) data.firstChunkMs = this.turnFirstChunkMs;
+    if (audio) data.firstAudioMs = totalMs;
+    this.opts.onEvent({ type: "timing", data });
+  }
+
   private async runTtsLoop(): Promise<void> {
     while (this.ttsQueue.length && !this.closed) {
       const item = this.ttsQueue.shift()!;
       if (item.epoch !== this.ttsEpoch) continue;
-      let pcm: Buffer;
+      const ctrl = new AbortController();
+      this.ttsAbort = ctrl;
+      let itemFirst = false;
       try {
-        pcm = await sidecarTts(this.opts.sidecarUrl, {
-          text: item.text,
-          engine: this.opts.ttsEngine,
-          voice: this.defaultVoice(),
-          lang: this.ttsLang(),
-          speed: this.opts.speed,
-          refWav: this.opts.refWav,
-          modelDir: this.opts.modelDir,
-        });
+        await sidecarTtsStream(
+          this.opts.sidecarUrl,
+          {
+            text: item.text,
+            engine: this.opts.ttsEngine,
+            voice: this.defaultVoice(),
+            lang: this.ttsLang(),
+            speed: this.opts.speed,
+            refWav: this.opts.refWav,
+            modelDir: this.opts.modelDir,
+          },
+          (pcm) => {
+            if (this.closed || item.epoch !== this.ttsEpoch) return;
+            if (!itemFirst) {
+              itemFirst = true;
+              this.emitTiming(item.responseId, true);
+            }
+            this.opts.onEvent({ type: "audio_delta", responseId: item.responseId, itemId: item.itemId, pcm });
+          },
+          ctrl.signal,
+        );
       } catch (err) {
+        if (this.closed || item.epoch !== this.ttsEpoch) continue;
+        this.emitTiming(item.responseId, false);
         const msg = err instanceof Error ? err.message : String(err);
-        this.opts.onEvent({ type: "notice", message: `语音合成失败：${msg.slice(0, 160)}` });
+        this.opts.onEvent({ type: "notice", message: `语音合成失败：${msg.slice(0, 180)}` });
         continue;
+      } finally {
+        if (this.ttsAbort === ctrl) this.ttsAbort = null;
       }
-      if (this.closed || item.epoch !== this.ttsEpoch) continue;
-      this.opts.onEvent({
-        type: "audio_delta",
-        responseId: item.responseId,
-        itemId: item.itemId,
-        b64: pcm.toString("base64"),
-      });
     }
   }
 

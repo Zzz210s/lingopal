@@ -206,3 +206,32 @@ test("db: settings patch coerces variant on language switch and rejects unknown 
   assert.equal(enGb.variant, "en-GB");
   assert.equal(enGb.scenario, "hotel", "untouched fields persist");
 });
+
+test("latency: takeFirstChunk splits early at sentence / clause / word boundary", async () => {
+  const { takeFirstChunk } = await import("../server/adapters/local.ts");
+  let [c, rest] = takeFirstChunk("Hola, ¿cómo estás? Bien.");
+  assert.equal(c, "Hola, ¿cómo estás?");
+  assert.equal(rest.trim(), "Bien.");
+  [c, rest] = takeFirstChunk("Well I think that, if you want");
+  assert.equal(c, "Well I think that,");
+  assert.equal(rest.trim(), "if you want");
+  [c, rest] = takeFirstChunk("Sure, let me");
+  assert.equal(c, null, "fewer than 4 words before a comma keep waiting");
+  [c, rest] = takeFirstChunk("one two three four five six seven eight nine");
+  assert.equal(c, "one two three four five six seven");
+  assert.equal(rest.trim(), "eight nine");
+  [c, rest] = takeFirstChunk("just a few words");
+  assert.equal(c, null);
+});
+
+test("db: vadSilenceMs setting validated (150–1500 ms)", async () => {
+  const { defaultSettings, validateSettingsPatch } = await import("../server/db.ts");
+  const base = defaultSettings("marin", 1);
+  assert.equal(base.vadSilenceMs, 350);
+  const ok = validateSettingsPatch({ vadSilenceMs: 200 }, base);
+  assert.equal(ok.vadSilenceMs, 200);
+  const bad = validateSettingsPatch({ vadSilenceMs: 50 }, base);
+  assert.equal(bad.vadSilenceMs, 350, "out-of-range values are rejected and keep the default");
+  const bad2 = validateSettingsPatch({ vadSilenceMs: 9999 }, base);
+  assert.equal(bad2.vadSilenceMs, 350);
+});

@@ -4,7 +4,7 @@ import {
   langName, variantLabel, flagOf, systemShort, scenarioLabel, profileLabel, modeLabel,
   updateUsagePill, collectSettings,
 } from "./core.js";
-import { setupAudio, teardownAudio, flushPlayback, sendInterrupt, refreshMic, playPcm } from "./audio.js";
+import { setupAudio, teardownAudio, flushPlayback, sendInterrupt, refreshMic, playPcm, playPcmBytes } from "./audio.js";
 import { stopTts, stopServerTts, speakText } from "./tts.js";
 import {
   newDraft, findDraftByUserItem, findDraftByResponse, appendUserBubble, ensureAssistantBubble,
@@ -105,8 +105,13 @@ export function handleServerMessage(msg) {
       updateLiveCaption("");
       ensureAssistantBubble(d, "");
       state.liveDraftResponse = d;
+      state.currentAudioResponseId = msg.responseId;
       if (state.textVoice) stopTts();
       refreshMic();
+      return;
+    }
+    case "timing": {
+      onTiming(msg.data);
       return;
     }
     case "audio.delta": {
@@ -178,6 +183,16 @@ function onUsage(msg) {
     if (pill) pill.title = "今日预算已用完，建议结束本次练习（可在设置中调高每日预算）";
     showBanner("已超过今日预算上限：建议结束本次练习（可在记录里查看费用）。", "", true);
   }
+}
+
+function onTiming(d) {
+  const pill = $("latencyPill");
+  if (!pill || !d) return;
+  const f = (v) => (typeof v === "number" ? `${(v / 1000).toFixed(2)}s` : "—");
+  const first = typeof d.firstAudioMs === "number" ? d.firstAudioMs : d.totalMs;
+  if (typeof first === "number") pill.textContent = `⏱ 首响 ${(first / 1000).toFixed(1)}s`;
+  pill.title = `说话结束→首块语音 ${f(first)}｜识别 ${f(d.asrMs)}｜模型首字 ${f(d.ttftMs)}｜首句切分 ${f(d.firstChunkMs)}｜端到端 ${f(d.totalMs)}`;
+  pill.classList.remove("hidden");
 }
 
 function onReady(msg) {
@@ -262,6 +277,8 @@ function resetSessionUI() {
   state.assistantPlaying = false;
   state.userSpeaking = false;
   state.currentAudioItemId = null;
+  state.currentAudioResponseId = null;
+  $("latencyPill")?.classList.add("hidden");
   state.bargeChunks = 0;
   state.bargeGuardAt = 0;
   state.micMuted = false;
@@ -345,12 +362,18 @@ function connectWs(sessionId) {
     return;
   }
   state.ws = ws;
+  ws.binaryType = "arraybuffer";
   ws.onopen = () => {
     state.wsOpen = true;
     try { ws.send(JSON.stringify({ type: "start" })); } catch { /* ignore */ }
   };
   ws.onmessage = (ev) => {
     if (state.ws !== ws) return;
+    if (ev.data instanceof ArrayBuffer) {
+      // A+B: server → browser audio is a raw binary PCM16 LE frame
+      if (!state.ended && !state.stopping) playPcmBytes(new Uint8Array(ev.data), state.currentAudioResponseId);
+      return;
+    }
     let msg;
     try { msg = JSON.parse(ev.data); } catch { return; }
     if (msg && typeof msg === "object") handleServerMessage(msg);

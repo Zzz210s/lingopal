@@ -534,6 +534,125 @@ def xtts_tts_safe(text: str, ref_wav: str, lang: str, speed: float, model_dir: s
     return arr
 
 
+# ------------------------------------------------------------------ streaming TTS (yields float32 chunks @ OUT_SR)
+
+def _pick_kokoro_voice(voice: str, lang: str) -> str:
+    voices = set(kokoro_voices())
+    if voice in voices:
+        return voice
+    prefix = {"es": "ef_", "en": "af_", "zh": "zf_", "fr": "ff_", "ja": "jf_"}.get((lang or "en").split("-")[0].lower(), "af_")
+    cand = [v for v in sorted(voices) if v.startswith(prefix)]
+    return cand[0] if cand else (sorted(voices)[0] if voices else "af_heart")
+
+
+def _kokoro_stream(text: str, voice: str, lang: str, speed: float):
+    """Streaming Kokoro TTS via create_stream() consumed in a worker thread."""
+    import asyncio
+    import queue
+
+    _load_kokoro()
+    if _kokoro is None:
+        raise RuntimeError(_kokoro_error or "Kokoro not available")
+    lang_code = KOKORO_LANG.get((lang or "en").split("-")[0].lower(), "en-us")
+    v = _pick_kokoro_voice(voice, lang)
+    q: "queue.Queue" = queue.Queue(maxsize=16)
+
+    def worker() -> None:
+        async def run() -> None:
+            async for samples, sr in _kokoro.create_stream(text, voice=v, speed=float(speed or 1.0), lang=lang_code):
+                arr = np.asarray(samples, dtype=np.float32).reshape(-1)
+                if arr.size == 0:
+                    continue
+                if sr != OUT_SR:
+                    arr = resample(arr, sr, OUT_SR)
+                q.put(("ok", arr))
+
+        try:
+            asyncio.run(run())
+        except Exception as e:  # noqa: BLE001
+            q.put(("err", e))
+        finally:
+            q.put(None)
+
+    threading.Thread(target=worker, daemon=True).start()
+    while True:
+        item = q.get()
+        if item is None:
+            break
+        if item[0] == "err":
+            raise item[1]
+        yield item[1]
+
+
+def _xtts_stream(text: str, ref_wav: str, lang: str, speed: float, model_dir: str = ""):
+    """Streaming XTTS via model.inference_stream() with cached conditioning latents."""
+    if model_dir:
+        model_dir = str(_resolve_under_roots(model_dir, _XTTS_MODEL_ROOTS, "model_dir"))
+    _load_xtts(model_dir)
+    key = model_dir or "default"
+    tts = _xtts_models.get(key)
+    if tts is None:
+        raise RuntimeError(_xtts_errors.get(key) or "XTTS not available")
+    if not ref_wav:
+        raise ValueError("ref_wav required for XTTS")
+    rp = _resolve_under_roots(ref_wav, _ALLOWED_ROOTS + [VOICES_STORE.resolve()], "ref_wav")
+    if not rp.is_file():
+        raise ValueError("ref_wav not found")
+    lang_code = (lang or "en").split("-")[0].lower()
+    if lang_code not in {"en", "es", "fr", "de", "it", "pt", "pl", "tr", "ru", "nl", "cs", "ar", "zh", "ja", "hu", "ko", "hi"}:
+        lang_code = "en"
+    model = getattr(getattr(tts, "synthesizer", None), "tts_model", None)
+    if model is None or not hasattr(model, "inference_stream"):
+        raise RuntimeError("XTTS streaming unsupported in this build")
+    lk = f"{key}|{rp}|{int(rp.stat().st_mtime)}"
+    lat = _xtts_latents.get(lk)
+    if lat is None:
+        lat = model.get_conditioning_latents(audio_path=[str(rp)])
+        if len(_xtts_latents) > 16:
+            _xtts_latents.clear()
+        _xtts_latents[lk] = lat
+    gpt_cond_latent, speaker_embedding = lat
+    out_sr = 0
+    try:
+        out_sr = int(getattr(getattr(tts, "synthesizer", None), "output_sample_rate", 0) or 0)
+    except Exception:
+        out_sr = 0
+    if not out_sr:
+        out_sr = int(getattr(model, "output_sample_rate", 0) or 24000)
+    stream = model.inference_stream(
+        text=text,
+        language=lang_code,
+        gpt_cond_latent=gpt_cond_latent,
+        speaker_embedding=speaker_embedding,
+        stream_chunk_size=20,
+        speed=float(speed or 1.0),
+    )
+    for chunk in stream:
+        if hasattr(chunk, "detach"):
+            chunk = chunk.detach().cpu().numpy()
+        arr = np.asarray(chunk, dtype=np.float32).reshape(-1)
+        if arr.size == 0:
+            continue
+        if out_sr != OUT_SR:
+            arr = resample(arr, out_sr, OUT_SR)
+        yield arr
+
+
+def _tts_stream(engine: str, text: str, voice: str, lang: str, speed: float, ref_wav: str, model_dir: str):
+    if engine == "edge":
+        arr = edge_tts(text, voice, lang, speed)
+        arr = np.asarray(arr, dtype=np.float32).reshape(-1)
+        step = max(1, int(OUT_SR * 0.08))
+        for i in range(0, arr.size, step):
+            yield arr[i : i + step]
+    elif engine == "xtts":
+        yield from _xtts_stream(text, ref_wav, lang, speed, model_dir)
+    elif engine == "kokoro":
+        yield from _kokoro_stream(text, voice, lang, speed)
+    else:
+        raise ValueError("unsupported engine")
+
+
 # ------------------------------------------------------------------ training jobs (XTTS fine-tune)
 
 _jobs: dict[str, dict] = {}
@@ -666,6 +785,23 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(body)
+
+    def _start_chunked(self, ctype: str = "application/octet-stream") -> None:
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Transfer-Encoding", "chunked")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+
+    def _write_chunk(self, data: bytes) -> None:
+        if not data:
+            return
+        self.wfile.write(f"{len(data):X}\r\n".encode("ascii") + data + b"\r\n")
+        self.wfile.flush()
+
+    def _end_chunked(self) -> None:
+        self.wfile.write(b"0\r\n\r\n")
+        self.wfile.flush()
 
     def _read_body(self, limit: int = MAX_JSON_BODY) -> bytes:
         raw_len = self.headers.get("Content-Length")
@@ -845,7 +981,50 @@ class Handler(BaseHTTPRequestHandler):
                 speed = max(0.5, min(2.0, speed))
                 ref_wav = str(req.get("ref_wav") or "")
                 model_dir = str(req.get("model_dir") or "")
+                stream_mode = bool(req.get("stream"))
                 t0 = time.time()
+                if stream_mode:
+                    stream_started = False
+                    try:
+                        with _tts_lock:
+                            gen = _tts_stream(engine, text, voice, lang, speed, ref_wav, model_dir)
+                            try:
+                                first = next(gen)
+                            except StopIteration:
+                                raise _HttpError(500, "tts returned no audio")
+                            self._start_chunked()
+                            stream_started = True
+                            try:
+                                pcm = float_to_pcm16(first)
+                                for i in range(0, len(pcm), 8192):
+                                    self._write_chunk(pcm[i : i + 8192])
+                                for arr in gen:
+                                    pcm = float_to_pcm16(np.asarray(arr, dtype=np.float32))
+                                    for i in range(0, len(pcm), 8192):
+                                        self._write_chunk(pcm[i : i + 8192])
+                            finally:
+                                try:
+                                    gen.close()
+                                except Exception:
+                                    pass
+                            self._end_chunked()
+                        log(f"tts-stream {engine}/{voice or 'default'}/{lang} {len(text)}ch in {time.time()-t0:.2f}s")
+                    except _HttpError:
+                        raise
+                    except ValueError as e:
+                        if stream_started:
+                            self.close_connection = True
+                            log("tts-stream failed mid-stream:", e)
+                            return
+                        raise _HttpError(400, str(e))
+                    except Exception as e:  # noqa: BLE001
+                        if stream_started:
+                            self.close_connection = True
+                            log("tts-stream failed mid-stream:", e)
+                            return
+                        log("tts-stream unavailable:", e)
+                        raise _HttpError(503, "tts unavailable")
+                    return
                 try:
                     with _tts_lock:
                         if engine == "edge":
@@ -1006,6 +1185,19 @@ def _install_signal_handlers() -> None:
             pass
 
 
+def _warm_tts() -> None:
+    """Warm Kokoro + default XTTS in the background so TTS is ready without waiting for ASR."""
+    try:
+        _load_kokoro()
+    except Exception as e:  # noqa: BLE001
+        log("warm kokoro failed:", e)
+    try:
+        if (XTTS_DIR / "model.pth").is_file() and (XTTS_DIR / "config.json").is_file():
+            _load_xtts("")
+    except Exception as e:  # noqa: BLE001
+        log("warm xtts failed:", e)
+
+
 def main():
     global _server
     log(f"sidecar starting on http://{HOST}:{PORT}")
@@ -1018,7 +1210,8 @@ def main():
         sys.exit(1)
     _server = srv
     _install_signal_handlers()
-    # Warm-load ASR in background so first utterance is fast.
+    # Warm-load ASR and TTS in background so the first utterance is fast.
+    threading.Thread(target=_warm_tts, daemon=True).start()
     threading.Thread(target=_load_asr, daemon=True).start()
     try:
         srv.serve_forever()
