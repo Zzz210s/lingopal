@@ -235,3 +235,19 @@ test("db: vadSilenceMs setting validated (150–1500 ms)", async () => {
   const bad2 = validateSettingsPatch({ vadSilenceMs: 9999 }, base);
   assert.equal(bad2.vadSilenceMs, 350);
 });
+
+test("db: ttsMode / bargeIn settings validated (P+Q defaults)", async () => {
+  const { defaultSettings, validateSettingsPatch, coerceSettings } = await import("../server/db.ts");
+  const base = defaultSettings("marin", 1);
+  assert.equal(base.ttsMode, "whole", "default is whole-reply synthesis (smoothest)");
+  assert.equal(base.bargeIn, "off", "default is half-duplex (no echo-triggered barge-in)");
+  const ok = validateSettingsPatch({ ttsMode: "stream", bargeIn: "auto" }, base);
+  assert.equal(ok.ttsMode, "stream");
+  assert.equal(ok.bargeIn, "auto");
+  const bad = validateSettingsPatch({ ttsMode: "nope", bargeIn: "always" }, base);
+  assert.equal(bad.ttsMode, "whole");
+  assert.equal(bad.bargeIn, "off");
+  const c = coerceSettings({ ...base, ttsMode: "weird", bargeIn: "yes" });
+  assert.equal(c.ttsMode, "whole");
+  assert.equal(c.bargeIn, "off");
+});

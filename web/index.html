@@ -104,6 +104,20 @@
                 <option value="640">0.64 秒 · 稳妥（旧版）</option>
               </select>
             </div>
+            <div class="field">
+              <label class="lbl" for="selTtsMode">语音输出模式（本地/文字模型朗读）</label>
+              <select id="selTtsMode">
+                <option value="whole">整段预合成 · 最平滑（推荐）</option>
+                <option value="stream">流式首包 · 延迟略低，可能偶有停顿</option>
+              </select>
+            </div>
+            <div class="field">
+              <label class="lbl" for="selBarge">自动打断 AI（本地语音）</label>
+              <select id="selBarge">
+                <option value="off">关闭 · 半双工（推荐，不被回声误打断）</option>
+                <option value="auto">开启 · 严格自动打断（需大声持续 0.3 秒）</option>
+              </select>
+            </div>
           </div>
           <div class="row">
             <div class="field">

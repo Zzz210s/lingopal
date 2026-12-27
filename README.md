@@ -1,4 +1,4 @@
-# LingoPal · 本地 AI 口语陪练（英语 / 西班牙语 / 法语 / 日语，v0.8.0）
+# LingoPal · 本地 AI 口语陪练（英语 / 西班牙语 / 法语 / 日语，v0.8.1）
 
 一个**本地运行**的实时语音口语陪练 Web 应用：浏览器开麦 → 你的电脑后端 → AI 实时语音对话。
 AI 以你选择的**评价体系与等级**（英语：IELTS / Cambridge / TOEFL iBT；西班牙语：DELE / SIELE；法语：DELF/DALF；日语：JLPT 口语准备度）为准扮演陪练，
@@ -467,9 +467,18 @@ D:\_APP\_program-LingoPal\
 **安全**
 - 本地 sidecar 绑定 `127.0.0.1`，校验 `Host`/`Origin`、请求体大小（`413`）、`Content-Type`（`415`）、路径参数与模型目录沙箱（禁止路径穿越）、文本长度、训练 epochs 与并发任务。
 - 文档上传限制类型与大小；前端所有服务端字符串统一 `esc()` 转义；`.env`、`data/`、`voice/models/`、`voice/.venv/` 均在 `.gitignore`。
-- 全部关键路径有 `node --check` + `python -m py_compile` + `npm test`（node:test，当前 52 个用例）+ `npm run test:browser`（Playwright + 系统 Edge）覆盖。
+- 全部关键路径有 `node --check` + `python -m py_compile` + `npm test`（node:test，当前 53 个用例）+ `npm run test:browser`（Playwright + 系统 Edge）覆盖。
 
 ## 11. 更新日志
+
+### v0.8.1（稳定性修复 P+Q：防卡顿 / 防假打断 / sidecar 单实例）
+- **sidecar 单实例**：`VoiceHTTPServer` 关闭 `allow_reuse_address`，Windows 下 `SO_EXCLUSIVEADDRUSE` 独占绑定 8178；重复启动直接退出（码 0）并提示 `another sidecar instance is already running`。修复此前双实例同时加载模型（显存 5.9/6.1GB）导致的语音卡顿/失败。
+- **整段预合成模式（默认 `ttsMode:"whole"`）**：本地/文字朗读模式下，回复一次性非流式合成并整块回传（单个二进制帧），播放端天然连续无欠载；设置页可切「流式首包」（`stream`）。`/tts` 流式接口保留。
+- **播放调度（`web/js/audio.js`）**：首包预缓冲（<120ms 先合并再起播，最多等 90ms）、小碎块合并为单个 AudioBuffer、晚到块重锚 +45ms 缓冲垫、新回复到达先停掉上一段残留；`flushPlayback` 同时清理缓冲队列。
+- **打断语义（默认 `bargeIn:"off"` 半双工）**：AI 说话/播放期间（含已发送音频的播放尾巴）忽略麦克风起讲判定、只保留 300ms 预卷，避免扬声器回声/噪声被当作抢话而截断 AI 语音；前端本地打断兜底默认关闭，`auto` 时需持续 0.3s 且更响才触发；本地模式下 `speech_started` 仅 `bargeIn=auto`（或 realtime/浏览器朗读）才发送 `interrupt`。
+- **设置**：新增 `ttsMode`（whole/stream，默认 whole）、`bargeIn`（off/auto，默认 off），`PUT /api/settings` 校验；设置页新增「语音输出模式」「自动打断 AI（本地语音）」下拉。
+- **实测（warm sidecar，Kokoro，deepseek-v4.1-flash-fast）**：整段模式每轮 1 个音频帧（无碎帧间隙），首响 1.9s（ttft 0.77s）；`/tts` 整段合成：Kokoro 1.8s（5.5s 音频）、Edge 2.5s（9.1s 音频）、Furina 克隆 XTTS warm 4.9s（9.4s 音频）。Furina 克隆整段首响约 5.5–6.5s，更在意首响可切 `stream`。
+- **测试**：53 个用例全部通过（新增 `ttsMode/bargeIn` 校验）。
 
 ### v0.8.0（低延迟 A+B）
 - **对话默认快模型**：本地语音模式默认 `deepseek-v4.1-flash-fast`（`LLM_MODEL` 可改，设置页可切）；`gpt-5.*`/`gpt-6.*` 对话请求自动带 `reasoning:{effort:"none"}`。

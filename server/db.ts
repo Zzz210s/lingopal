@@ -36,6 +36,10 @@ export interface Settings {
   voiceProfileId: string;
   /** Local mode endpoint silence: ms of silence that ends the learner's utterance (150–1500). */
   vadSilenceMs: number;
+  /** TTS delivery for local/text voice modes: whole = synthesize full reply (smoothest) | stream = low first-chunk latency. */
+  ttsMode: "whole" | "stream";
+  /** Barge-in: off = half-duplex (ignore mic while AI speaks) | auto = strict automatic barge-in. */
+  bargeIn: "off" | "auto";
 }
 
 export interface SessionRow {
@@ -435,6 +439,8 @@ export function defaultSettings(cfgVoice: string, cfgSpeed: number): Settings {
     llmModel: "",
     voiceProfileId: "",
     vadSilenceMs: 350,
+    ttsMode: "whole",
+    bargeIn: "off",
   };
 }
 
@@ -475,6 +481,8 @@ export function coerceSettings(s: Settings): Settings {
   out.vadSilenceMs = Number.isFinite(Number(out.vadSilenceMs))
     ? Math.min(1500, Math.max(150, Math.round(Number(out.vadSilenceMs))))
     : 350;
+  out.ttsMode = out.ttsMode === "stream" ? "stream" : "whole";
+  out.bargeIn = out.bargeIn === "auto" ? "auto" : "off";
   return out;
 }
 
@@ -566,6 +574,8 @@ export function validateSettingsPatch(patch: Record<string, unknown>, base: Sett
   }
   const vad = num(patch.vadSilenceMs, 150, 1500);
   if (vad !== null) out.vadSilenceMs = Math.round(vad);
+  if (patch.ttsMode === "whole" || patch.ttsMode === "stream") out.ttsMode = patch.ttsMode;
+  if (patch.bargeIn === "off" || patch.bargeIn === "auto") out.bargeIn = patch.bargeIn;
   return coerceSettings(out);
 }
 

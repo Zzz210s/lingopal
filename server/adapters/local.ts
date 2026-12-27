@@ -1,5 +1,5 @@
 import { coachPrice, textHeaders } from "../config.ts";
-import { b64PcmToFloat, floatToPcm16, pcmToWav, sidecarAsr, sidecarTtsStream } from "../tts.ts";
+import { b64PcmToFloat, floatToPcm16, pcmToWav, sidecarAsr, sidecarTts, sidecarTtsStream } from "../tts.ts";
 import type { AdapterEvent, AdapterOptions, VoiceAdapter } from "./types.ts";
 import type { LangCode } from "../prompt.ts";
 
@@ -23,6 +23,8 @@ export interface LocalVoiceOptions extends AdapterOptions {
   refWav?: string; // XTTS clone reference audio
   modelDir?: string; // XTTS fine-tuned model directory
   vadSilenceMs?: number; // ms of silence that ends the learner's utterance (default 350)
+  ttsMode?: "whole" | "stream"; // whole (default): synthesize the full reply once (smooth); stream: sentence streaming
+  bargeIn?: boolean; // true = strict automatic barge-in; false (default) = half-duplex while AI speaks
 }
 
 interface ChatTurn {
@@ -134,6 +136,7 @@ export class LocalVoiceAdapter implements VoiceAdapter {
   private ttsRunning = false;
   private ttsEpoch = 0;
   private ttsAbort: AbortController | null = null;
+  private playbackEndsAt = 0; // estimated end (ms epoch) of the audio already sent to the client
   // latency timing (A+B): times are ms since the learner finished speaking
   private speechEndAt = 0;
   private turnAsrMs: number | undefined;
@@ -218,10 +221,12 @@ export class LocalVoiceAdapter implements VoiceAdapter {
   }
 
   private feedSamples(chunk: Float32Array): void {
-    const assistantSpeaking = this.ttsRunning || this.ttsQueue.length > 0;
+    const ttsBusy = this.ttsRunning || this.ttsQueue.length > 0;
     for (let off = 0; off < chunk.length; off += FRAME) {
       const frame = chunk.subarray(off, Math.min(chunk.length, off + FRAME));
       if (frame.length < FRAME) break;
+      // include the playback tail (already-sent PCM still sounding on the client) as "assistant speaking"
+      const assistantSpeaking = ttsBusy || Date.now() < this.playbackEndsAt + 150;
       this.processFrame(frame, assistantSpeaking);
     }
   }
@@ -233,6 +238,14 @@ export class LocalVoiceAdapter implements VoiceAdapter {
   }
 
   private processFrame(frame: Float32Array, assistantSpeaking: boolean): void {
+    if (assistantSpeaking && this.opts.bargeIn !== true && !this.speaking) {
+      // 半双工（默认，bargeIn=off）：AI 正在说话/播放时忽略麦克风起讲判定，只保留预卷。
+      // 避免扬声器回声/噪声被误判为“抢话”而反复打断、截断 AI 语音（卡顿感的主因之一）。
+      this.loudFrames = 0;
+      this.preRoll.push(frame.slice());
+      if (this.preRoll.length > PREROLL_FRAMES) this.preRoll.shift();
+      return;
+    }
     const rms = this.frameRms(frame);
     if (!this.speaking) {
       // adaptive noise floor (slow EMA), clamped
@@ -433,6 +446,7 @@ export class LocalVoiceAdapter implements VoiceAdapter {
     let ttsBuf = "";
     let enqueuedAny = false;
     let firstChunkDone = false;
+    const wholeMode = this.opts.ttsMode !== "stream";
     const chatBody: Record<string, unknown> = {
       model: this.opts.chatModel,
       instructions,
@@ -484,21 +498,23 @@ export class LocalVoiceAdapter implements VoiceAdapter {
             this.opts.onEvent({ type: "assistant_transcript_delta", responseId, itemId, delta: ev.delta });
             if (this.turnTtftMs === undefined) this.turnTtftMs = Date.now() - this.speechEndAt;
             ttsBuf += ev.delta;
-            if (!firstChunkDone) {
-              const [chunk, rest] = takeFirstChunk(ttsBuf);
-              if (chunk) {
+            if (!wholeMode) {
+              if (!firstChunkDone) {
+                const [chunk, rest] = takeFirstChunk(ttsBuf);
+                if (chunk) {
+                  ttsBuf = rest;
+                  firstChunkDone = true;
+                  this.enqueueTts(chunk, responseId, itemId, epoch);
+                  enqueuedAny = true;
+                  if (this.turnFirstChunkMs === undefined) this.turnFirstChunkMs = Date.now() - this.speechEndAt;
+                }
+              } else {
+                const [sents, rest] = takeSentences(ttsBuf);
                 ttsBuf = rest;
-                firstChunkDone = true;
-                this.enqueueTts(chunk, responseId, itemId, epoch);
-                enqueuedAny = true;
-                if (this.turnFirstChunkMs === undefined) this.turnFirstChunkMs = Date.now() - this.speechEndAt;
-              }
-            } else {
-              const [sents, rest] = takeSentences(ttsBuf);
-              ttsBuf = rest;
-              for (const s of sents) {
-                this.enqueueTts(s, responseId, itemId, epoch);
-                enqueuedAny = true;
+                for (const s of sents) {
+                  this.enqueueTts(s, responseId, itemId, epoch);
+                  enqueuedAny = true;
+                }
               }
             }
           } else if (type === "response.completed" || type === "response.incomplete") {
@@ -535,14 +551,25 @@ export class LocalVoiceAdapter implements VoiceAdapter {
     if (current.status === "completed" && !text) current.status = "failed";
     // flush remaining text to TTS
     if (current.status !== "failed") {
-      const rest = cleanForTts(ttsBuf);
-      if (rest) {
-        this.enqueueTts(rest, responseId, itemId, epoch);
-        enqueuedAny = true;
-      }
-      // fall back to synthesizing the whole reply only if nothing was enqueued (e.g. no sentence split)
-      if (!enqueuedAny && text) {
-        this.enqueueTts(cleanForTts(text), responseId, itemId, epoch);
+      if (wholeMode) {
+        // Q 模式（默认）：整段回复一次性送入 TTS，整块音频回传 → 客户端播放连续无欠载
+        const whole = cleanForTts(text);
+        if (whole) {
+          if (this.turnFirstChunkMs === undefined) this.turnFirstChunkMs = Date.now() - this.speechEndAt;
+          this.enqueueTts(whole, responseId, itemId, epoch);
+          enqueuedAny = true;
+        }
+      } else {
+        const rest = cleanForTts(ttsBuf);
+        if (rest) {
+          this.enqueueTts(rest, responseId, itemId, epoch);
+          enqueuedAny = true;
+        }
+        // fall back to synthesizing the whole reply only if nothing was enqueued (e.g. no sentence split)
+        if (!enqueuedAny && text) {
+          this.enqueueTts(cleanForTts(text), responseId, itemId, epoch);
+          enqueuedAny = true;
+        }
       }
     }
     this.opts.onEvent({ type: "assistant_transcript_done", responseId, itemId, text });
@@ -623,28 +650,34 @@ export class LocalVoiceAdapter implements VoiceAdapter {
       const ctrl = new AbortController();
       this.ttsAbort = ctrl;
       let itemFirst = false;
+      const ttsReq = {
+        text: item.text,
+        engine: this.opts.ttsEngine,
+        voice: this.defaultVoice(),
+        lang: this.ttsLang(),
+        speed: this.opts.speed,
+        refWav: this.opts.refWav,
+        modelDir: this.opts.modelDir,
+      };
+      const emitChunk = (pcm: Uint8Array): void => {
+        if (this.closed || item.epoch !== this.ttsEpoch || !pcm?.length) return;
+        const durMs = ((pcm.length / 2) / SR) * 1000;
+        // track when the already-sent audio will finish playing on the client
+        this.playbackEndsAt = Math.max(Date.now(), this.playbackEndsAt) + durMs;
+        if (!itemFirst) {
+          itemFirst = true;
+          this.emitTiming(item.responseId, true);
+        }
+        this.opts.onEvent({ type: "audio_delta", responseId: item.responseId, itemId: item.itemId, pcm });
+      };
       try {
-        await sidecarTtsStream(
-          this.opts.sidecarUrl,
-          {
-            text: item.text,
-            engine: this.opts.ttsEngine,
-            voice: this.defaultVoice(),
-            lang: this.ttsLang(),
-            speed: this.opts.speed,
-            refWav: this.opts.refWav,
-            modelDir: this.opts.modelDir,
-          },
-          (pcm) => {
-            if (this.closed || item.epoch !== this.ttsEpoch) return;
-            if (!itemFirst) {
-              itemFirst = true;
-              this.emitTiming(item.responseId, true);
-            }
-            this.opts.onEvent({ type: "audio_delta", responseId: item.responseId, itemId: item.itemId, pcm });
-          },
-          ctrl.signal,
-        );
+        if (this.opts.ttsMode !== "stream") {
+          // Q 模式：整段非流式合成，一块 PCM 一次回传（不可打断地连续播放）
+          const pcm = await sidecarTts(this.opts.sidecarUrl, ttsReq, ctrl.signal);
+          emitChunk(pcm);
+        } else {
+          await sidecarTtsStream(this.opts.sidecarUrl, ttsReq, emitChunk, ctrl.signal);
+        }
       } catch (err) {
         if (this.closed || item.epoch !== this.ttsEpoch) continue;
         this.emitTiming(item.responseId, false);

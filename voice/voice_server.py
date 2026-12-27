@@ -25,6 +25,7 @@ import os
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -1107,7 +1108,17 @@ class _HttpError(Exception):
 
 class VoiceHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
-    allow_reuse_address = True
+    allow_reuse_address = False
+
+    def server_bind(self) -> None:
+        # 单实例保护：独占绑定端口（Windows 下 allow_reuse_address 会让两个 sidecar 同时绑定 8178，
+        # 导致模型被重复加载、GPU/CPU 争抢、语音卡顿甚至 OOM）。
+        if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            try:
+                self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            except OSError:
+                pass
+        super().server_bind()
 
 
 _server: VoiceHTTPServer | None = None
@@ -1206,6 +1217,11 @@ def main():
     try:
         srv = VoiceHTTPServer((HOST, PORT), Handler)
     except OSError as e:
+        err_no = getattr(e, "winerror", None) or getattr(e, "errno", None)
+        msg = str(e)
+        if err_no in (98, 10048) or "10048" in msg or "Address already in use" in msg or "Only one usage" in msg or "通常每个套接字地址" in msg:
+            log(f"another sidecar instance is already running on {HOST}:{PORT}; exiting duplicate instance")
+            sys.exit(0)
         log(f"failed to start server on {HOST}:{PORT}: {e}")
         sys.exit(1)
     _server = srv

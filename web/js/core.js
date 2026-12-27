@@ -162,6 +162,8 @@ export function collectSettings() {
     ttsVoice: $("selTtsVoice")?.value || state.settings.ttsVoice || "",
     llmModel: $("selLlmModel")?.value || state.settings.llmModel || "",
     voiceProfileId: state.settings.voiceProfileId || "",
+    ttsMode: $("selTtsMode")?.value || state.settings.ttsMode || "whole",
+    bargeIn: $("selBarge")?.value || state.settings.bargeIn || "off",
   };
 }
 export function persistSettingsDebounced() {

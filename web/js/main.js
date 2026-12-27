@@ -38,6 +38,8 @@ function bindSetupControls() {
   });
   $("selLlmModel").addEventListener("change", () => { state.settings.llmModel = $("selLlmModel").value; persistSettingsDebounced(); });
   $("selVad").addEventListener("change", () => { state.settings.vadSilenceMs = Number($("selVad").value) || 350; persistSettingsDebounced(); });
+  $("selTtsMode")?.addEventListener("change", () => { state.settings.ttsMode = $("selTtsMode").value === "stream" ? "stream" : "whole"; persistSettingsDebounced(); });
+  $("selBarge")?.addEventListener("change", () => { state.settings.bargeIn = $("selBarge").value === "auto" ? "auto" : "off"; persistSettingsDebounced(); });
   $("btnTestTts").addEventListener("click", () => {
     const lang = state.settings?.targetLang || "es";
     const sample = lang === "fr"

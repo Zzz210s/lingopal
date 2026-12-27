@@ -48,6 +48,7 @@ async function fetchBody(
   init: RequestInit,
   timeoutMs: number,
   maxBytes: number,
+  signal?: AbortSignal,
 ): Promise<{ status: number; ok: boolean; body: Buffer }> {
   const ctrl = new AbortController();
   let timedOut = false;
@@ -55,6 +56,11 @@ async function fetchBody(
     timedOut = true;
     ctrl.abort();
   }, timeoutMs);
+  const onExtAbort = () => ctrl.abort();
+  if (signal) {
+    if (signal.aborted) ctrl.abort();
+    else signal.addEventListener("abort", onExtAbort, { once: true });
+  }
   try {
     const res = await fetch(url, { ...init, signal: ctrl.signal });
     if (!res.body) {
@@ -84,6 +90,7 @@ async function fetchBody(
     throw err;
   } finally {
     clearTimeout(timer);
+    if (signal) signal.removeEventListener("abort", onExtAbort);
   }
 }
 
@@ -110,7 +117,7 @@ export interface SidecarTtsRequest {
 }
 
 /** Returns raw PCM s16le 24 kHz mono audio. */
-export async function sidecarTts(url: string, req: SidecarTtsRequest): Promise<Buffer> {
+export async function sidecarTts(url: string, req: SidecarTtsRequest, signal?: AbortSignal): Promise<Buffer> {
   const r = await fetchBody(
     `${base(url)}/tts`,
     {
@@ -128,6 +135,7 @@ export async function sidecarTts(url: string, req: SidecarTtsRequest): Promise<B
     },
     SIDECAR_TTS_TIMEOUT_MS,
     MAX_AUDIO_BYTES,
+    signal,
   );
   if (!r.ok) {
     throw new Error(`sidecar tts HTTP ${r.status}: ${r.body.toString("utf-8").slice(0, 200)}`);

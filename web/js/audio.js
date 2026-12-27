@@ -31,6 +31,10 @@ export function ensurePlaybackCtx() {
     playing: false,
     pending: [],
     pendingTimer: null,
+    queue: [], // 起播前的小块合并队列（抖动缓冲）
+    queueSamples: 0,
+    startTimer: null,
+    underruns: 0,
   };
   state.audioReady = true;
   ctx.resume().catch(() => {});
@@ -92,6 +96,9 @@ export function teardownAudio() {
   if (!a) { refreshMic(); return; }
   try {
     if (a.pendingTimer) clearTimeout(a.pendingTimer);
+    if (a.startTimer) clearTimeout(a.startTimer);
+    a.queue = [];
+    a.queueSamples = 0;
     a.pending = [];
     a.chunks = [];
     if (a.node) { try { a.node.port.onmessage = null; } catch { /* ignore */ } }
@@ -129,10 +136,14 @@ export function onMicBuffer(ab) {
     // A+B: audio goes upstream as raw binary PCM16 LE frames (no base64/set JSON overhead)
     state.ws.send(new Uint8Array(i16.buffer, i16.byteOffset, i16.byteLength));
   }
-  // 本地打断兜底：AI 还在播报时，检测到持续人声 → 主动取消并截断
-  if (!state.micMuted && rms > 0.055 && (state.audio?.playing || (state.assistantPlaying && state.textVoice))) {
+  // 本地打断兜底（默认关闭，仅当设置“严格自动打断” bargeIn=auto 时生效）：
+  // AI 播报中持续大声说话约 300ms 才触发，避免扬声器回声/噪声把语音误打断。
+  const bargeOn = state.settings?.bargeIn === "auto";
+  const thr = state.textVoice ? 0.085 : 0.12;
+  const need = state.textVoice ? 12 : 15;
+  if (bargeOn && rms > thr && (state.audio?.playing || (state.assistantPlaying && state.textVoice))) {
     state.bargeChunks += 1;
-    if (state.bargeChunks >= 9 && Date.now() - state.bargeGuardAt > 600) triggerLocalInterrupt();
+    if (state.bargeChunks >= need && Date.now() - state.bargeGuardAt > 800) triggerLocalInterrupt();
   } else {
     state.bargeChunks = 0;
   }
@@ -153,6 +164,77 @@ export function playPcmBytes(bytes, rid) {
   if (!u8.length) return;
   const copy = u8.slice();
   playSamples(new Int16Array(copy.buffer, 0, Math.floor(copy.length / 2)), rid);
+}
+
+/* —— 播放调度（P+Q）：首包预缓冲 + 小碎块合并 + 晚到重锚，避免欠载/卡顿 —— */
+const PREBUFFER_SEC = 0.12; // 首包不足 120ms 时先攒一小会儿再起播（大首包立即起播，不增延迟）
+const MAX_PREBUFFER_WAIT_MS = 90;
+const START_LEAD_SEC = 0.03; // 起播提前量
+const MIN_LEAD_SEC = 0.015; // 相邻块至少要有 15ms 提前量，否则视为晚到
+const GAP_CUSHION_SEC = 0.045; // 晚到块重锚时的缓冲垫
+
+function mergeI16(list) {
+  let total = 0;
+  for (const x of list) total += x.length;
+  const out = new Int16Array(total);
+  let off = 0;
+  for (const x of list) { out.set(x, off); off += x.length; }
+  return out;
+}
+
+function stopSources(a) {
+  for (const s of a.sources) {
+    s.onended = null;
+    try { s.stop(); } catch { /* ignore */ }
+  }
+  a.sources.clear();
+  a.chunks = [];
+}
+
+function scheduleChunk(a, i16, fresh) {
+  const buf = a.ctx.createBuffer(1, i16.length, 24000);
+  const ch = buf.getChannelData(0);
+  for (let i = 0; i < i16.length; i++) ch[i] = i16[i] / 32768;
+  const src = a.ctx.createBufferSource();
+  src.buffer = buf;
+  src.connect(a.ctx.destination);
+  const now = a.ctx.currentTime;
+  let at;
+  if (fresh || !a.nextTime) {
+    at = now + START_LEAD_SEC;
+  } else if (a.nextTime >= now + MIN_LEAD_SEC) {
+    at = a.nextTime;
+  } else {
+    // 晚到：立即从当前时刻+缓冲垫起播，而不是无缝撞在 now 上造成断裂/爆音
+    a.underruns += 1;
+    at = now + GAP_CUSHION_SEC;
+  }
+  const dur = buf.duration;
+  a.nextTime = at + dur;
+  a.playing = true;
+  a.chunks.push({ start: at, end: at + dur });
+  a.sources.add(src);
+  src.onended = () => {
+    a.sources.delete(src);
+    if (a.sources.size === 0 && a.playing) {
+      a.playing = false;
+      a.nextTime = 0;
+      state.assistantPlaying = false;
+      refreshMic();
+    }
+  };
+  src.start(at);
+  state.assistantPlaying = true;
+  refreshMic();
+}
+
+function startQueued(a) {
+  if (a.startTimer) { clearTimeout(a.startTimer); a.startTimer = null; }
+  if (!a.queue.length) return;
+  const merged = mergeI16(a.queue);
+  a.queue = [];
+  a.queueSamples = 0;
+  scheduleChunk(a, merged, true);
 }
 
 function playSamples(i16, rid) {
@@ -177,50 +259,48 @@ function playSamples(i16, rid) {
     return;
   }
   if (!i16.length) return;
-  if (rid && rid !== a.respId) { a.respId = rid; a.chunks = []; }
-  const buf = a.ctx.createBuffer(1, i16.length, 24000);
-  const ch = buf.getChannelData(0);
-  for (let i = 0; i < i16.length; i++) ch[i] = i16[i] / 32768;
-  const src = a.ctx.createBufferSource();
-  src.buffer = buf;
-  src.connect(a.ctx.destination);
-  const now = a.ctx.currentTime;
-  const at = Math.max(now + 0.02, a.nextTime || 0);
-  a.playing = true;
-  src.start(at);
-  const dur = buf.duration;
-  a.nextTime = at + dur;
-  a.chunks.push({ start: at, end: at + dur });
-  a.sources.add(src);
-  src.onended = () => {
-    a.sources.delete(src);
-    if (a.sources.size === 0 && a.playing) {
-      a.playing = false;
-      a.nextTime = 0;
-      state.assistantPlaying = false;
-      refreshMic();
-    }
-  };
-  state.assistantPlaying = true;
-  refreshMic();
+  if (rid && rid !== a.respId) {
+    // 新的回复：停掉上一段尚在排程的残留音频，避免两段语音叠在一起
+    if (a.playing || a.sources.size) stopSources(a);
+    if (a.startTimer) { clearTimeout(a.startTimer); a.startTimer = null; }
+    a.respId = rid;
+    a.queue = [];
+    a.queueSamples = 0;
+    a.nextTime = 0;
+    a.playing = false;
+  }
+  if (a.playing) {
+    scheduleChunk(a, i16, false);
+    return;
+  }
+  // 尚未起播：先攒到足够首缓冲或超时再起播
+  a.queue.push(i16);
+  a.queueSamples += i16.length;
+  if (a.queueSamples / 24000 >= PREBUFFER_SEC) {
+    startQueued(a);
+    return;
+  }
+  if (!a.startTimer) {
+    a.startTimer = setTimeout(() => { a.startTimer = null; startQueued(a); }, MAX_PREBUFFER_WAIT_MS);
+  }
 }
 
 /** 停止所有已排程的播报，返回已播放的毫秒数（用于 conversation.item.truncate） */
 export function flushPlayback() {
   const a = state.audio;
   let playedMs = 0;
+  if (a) {
+    if (a.startTimer) { clearTimeout(a.startTimer); a.startTimer = null; }
+    a.queue = [];
+    a.queueSamples = 0;
+  }
   if (a && a.playing) {
     const T = a.ctx.currentTime;
     for (const c of a.chunks) {
       const s = Math.max(0, Math.min(T, c.end) - c.start);
       if (s > 0) playedMs += s * 1000;
     }
-    for (const s of a.sources) {
-      s.onended = null;
-      try { s.stop(); } catch { /* ignore */ }
-    }
-    a.sources.clear();
-    a.chunks = [];
+    stopSources(a);
     a.playing = false;
     a.nextTime = 0;
   }

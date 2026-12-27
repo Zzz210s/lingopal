@@ -99,6 +99,10 @@ export function renderSetup() {
     if (![...vad.options].some((o) => o.value === v)) vad.add(new Option(`${v} 毫秒`, v));
     vad.value = v;
   }
+  const tm = $("selTtsMode");
+  if (tm) tm.value = s.ttsMode === "stream" ? "stream" : "whole";
+  const bg = $("selBarge");
+  if (bg) bg.value = s.bargeIn === "auto" ? "auto" : "off";
   renderVoiceControls();
   renderDocsPicker();
   updateScenarioHint();

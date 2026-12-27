@@ -807,6 +807,8 @@ export function handleVoiceConnection(ws: WebSocket, sessionId: string, cfg: App
           langCode: lang,
           variant: session.variant,
           vadSilenceMs: Number(settings.vadSilenceMs) || 350,
+          ttsMode: settings.ttsMode === "stream" ? "stream" : "whole",
+          bargeIn: settings.bargeIn === "auto",
           refWav,
           modelDir,
         });

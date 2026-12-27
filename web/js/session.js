@@ -66,7 +66,10 @@ export function handleServerMessage(msg) {
       const aid = playedMs > 0
         ? state.currentAudioItemId || state.drafts.find((x) => x.assistantItemId)?.assistantItemId
         : undefined;
-      sendInterrupt(aid, playedMs);
+      // 本地语音默认半双工（bargeIn=off）：不向前端发送会取消当前回复的打断；
+      // 仅当开启严格自动打断（bargeIn=auto）或非本地模式（realtime / 浏览器朗读）才主动 cancel。
+      const allowBarge = state.provider !== "local" || state.settings?.bargeIn === "auto";
+      if (allowBarge) sendInterrupt(aid, playedMs);
       const d = findDraftByUserItem(msg.itemId) || newDraft({ userItemId: msg.itemId });
       appendUserBubble(d, "");
       updateLiveCaption("正在听你说…");
