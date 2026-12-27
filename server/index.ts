@@ -124,7 +124,7 @@ async function maybeSpawnSidecar(): Promise<void> {
     log("warn", "sidecar", "本地语音 sidecar 启动失败", { error: err instanceof Error ? err.message : String(err) });
     return;
   }
-  for (let attempt = 0; attempt < 10; attempt++) {
+  for (let attempt = 0; attempt < 25; attempt++) {
     await sleep(2000);
     try {
       const health = await getSidecarHealth(true);
@@ -136,7 +136,7 @@ async function maybeSpawnSidecar(): Promise<void> {
       logError("sidecar", err, { stage: "health_poll", attempt });
     }
   }
-  log("warn", "sidecar", "本地语音 sidecar 启动超时（20s），仍不可用", { url: cfg.voiceSidecarUrl });
+  log("warn", "sidecar", "本地语音 sidecar 启动超时（50s），仍不可用", { url: cfg.voiceSidecarUrl });
 }
 
 const VOICES = [

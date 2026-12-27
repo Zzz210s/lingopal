@@ -36,7 +36,7 @@ voice\start_voice.cmd       # 可选：手动启动本地语音服务 http://127
 npm start                   # 启动 LingoPal 后端（也可直接双击项目根目录 LingoPal.cmd，一键启动语音 + 后端 + 浏览器）
 ```
 
-- **自动拉起 sidecar**：`VOICE_AUTOSTART` 默认开启（`1`）；当 `VOICE_PROVIDER=local` 且 sidecar `/health` 失败时，后端自动启动 `voice/start_voice.cmd`（Windows）或 `python3 voice/voice_server.py`，并轮询 health 最多 20 秒。设 `VOICE_AUTOSTART=0` 可关闭。手动自检：`voice\.venv\Scripts\python.exe voice\selftest_voice.py`，成功输出 `SELFTEST OK`。
+- **自动拉起 sidecar**：`VOICE_AUTOSTART` 默认开启（`1`）；当 `VOICE_PROVIDER=local` 且 sidecar `/health` 失败时，后端自动启动 `voice/start_voice.cmd`（Windows）或 `python3 voice/voice_server.py`，并轮询 health 最多 50 秒。设 `VOICE_AUTOSTART=0` 可关闭。手动自检：`voice\.venv\Scripts\python.exe voice\selftest_voice.py`，成功输出 `SELFTEST OK`。
 - 本地语音 sidecar 未启动且自动拉起失败时，后端会自动回退为「文字模式」（浏览器语音识别 + 浏览器朗读），不会报错。
 - sidecar 日志写入 `data/logs/voice-YYYY-MM-DD.log`（设 `VOICE_LOG_TO_FILE=0` 关闭），敏感信息自动脱敏。
 - 语音引擎 / 本地音色 / 对话模型在设置页选择；「音色库」里可上传参考音频做 **XTTS 零样本克隆**，或登记语料目录做 **XTTS 微调训练**（实验性，需 GPU）。
@@ -107,7 +107,7 @@ EXTRACT_MODEL=gpt-5.6-luna
 - **sidecar 接口**（`http://127.0.0.1:8178`，仅本机）：`GET /health`、`GET /voices`、`POST /asr?lang=es`、`POST /asr_file`（任意常见音频格式，≤25MB，自动解码识别）、`POST /tts`、`POST /train`、`GET /train/status`。
 - **health 字段**：`ok`、`port`、`pid`、`asr_ready`、`tts_ready`、`models_loaded`，以及 `asr{model,present,loaded,loading,error,device}`、`tts{kokoro,edge,xtts}`；可用的 TTS 引擎与语言列表见 `GET /api/meta` 的 `localVoice.engines` / `localVoice.langs`。
 - **自检与日志**：`voice\.venv\Scripts\python.exe voice\selftest_voice.py` 输出 `SELFTEST OK`；sidecar 日志写入 `data/logs/voice-YYYY-MM-DD.log`（`VOICE_LOG_TO_FILE=0` 关闭），敏感信息自动脱敏。
-- **自动拉起**：`VOICE_AUTOSTART=1`（默认）时，后端起服务后若 provider=`local` 且 health 失败，会自动启动 sidecar 并轮询 health 20 秒；`voice/start_voice.cmd` 支持 `--quiet`。
+- **自动拉起**：`VOICE_AUTOSTART=1`（默认）时，后端起服务后若 provider=`local` 且 health 失败，会自动启动 sidecar 并轮询 health 50 秒；`voice/start_voice.cmd` 支持 `--quiet`。
 - **模型位置**：`voice/models/Qwen3-ASR-0.6B`、`voice/models/kokoro`、`voice/models/xtts_v2`；克隆参考音频保存在 `data/voices/`。
 - **本机实测**（RTX 3060 Laptop 6GB）：Qwen3-ASR-0.6B 首句约 7 秒（含预热），之后 2.7 秒西语语音约 0.6 秒识别完成；Kokoro 西语一句约 1–3 秒合成；Edge TTS 约 3 秒。完整链路（识别 → gpt-5.6-luna 回复 → TTS 播放 → 教练 → 评估）已用真实 Go Key 跑通。
 - **v0.8.0 实测（warm sidecar + deepseek-v4.1-flash-fast）**：WS 文字输入 → 本地语音，第 1 轮 `ttftMs 763 / firstChunkMs 764 / firstAudioMs 1350`，第 2 轮 `704 / 705 / 1272`（首响约 1.3s，较之前 3.5–6.5s 明显缩短）；`/tts stream:true` 首块：Kokoro ~1.4s（整句 4.2s 音频），Furina 克隆 warm 首块 **442ms** / 整句 2.4s，Furina 微调 warm 首块 2.4s / 整句 8.9s。
@@ -445,7 +445,7 @@ D:\_APP\_program-LingoPal\
 - **数据备份/恢复**：`GET /api/export`（`export_version: 2`、`schema_version: 2`）；`POST /api/import` 先校验、用 `VACUUM INTO` 生成一致性快照到 `data/backups/app-<时间戳>.db`，再事务合并导入，响应 `{ok, imported, backup}`；失败回滚且保留备份；导入后会清理失效的 `activeDocId`。
 - **重启恢复**：启动时 `recoverStaleExtractions` 自动重新排队因服务重启中断的 `extracting/queued/pending` 文档（无分块者直接标记失败并提示重新上传）。
 - **SQLite 版本化迁移**：`PRAGMA user_version` + `SCHEMA_VERSION = 2`，新表 `kp_embeddings`（向量缓存），旧库自动升级且幂等。
-- **sidecar 自动拉起与自检**：`VOICE_AUTOSTART`（默认 1）在 `provider=local` 且 health 失败时启动并轮询 health 20 秒；`voice/start_voice.cmd --quiet`；`voice/selftest_voice.py` 自检；sidecar 日志写 `data/logs/voice-YYYY-MM-DD.log`（`VOICE_LOG_TO_FILE=0` 关闭）并脱敏。
+- **sidecar 自动拉起与自检**：`VOICE_AUTOSTART`（默认 1）在 `provider=local` 且 health 失败时启动并轮询 health 50 秒；`voice/start_voice.cmd --quiet`；`voice/selftest_voice.py` 自检；sidecar 日志写 `data/logs/voice-YYYY-MM-DD.log`（`VOICE_LOG_TO_FILE=0` 关闭）并脱敏。
 - **静音与前端**：静音真实切换 `track.enabled`；前端拆分为 `web/app.js` 入口 + `web/js/*` 10 个 ES Modules；历史搜索（防抖 250ms）+ 加载更多 + 备份导入导出。
 
 **v0.6.1 已有**
@@ -486,7 +486,7 @@ D:\_APP\_program-LingoPal\
 - **预算硬限制**：`POST /api/sessions` 超预算返回 HTTP 402 `{error, code:"budget_exceeded"}`；WS 收到 `{type:"budget_exceeded", dailyBudgetUsd, todayCostUsd}` 自动结束（`session_ended` reason="budget"）；`dailyBudgetUsd<=0` 不限；前端 `#usagePill.warn`、结束面板提示。
 - **文档处理**：支持 PDF/DOCX/EPUB/PPTX/TXT/MD/SRT/VTT 与音频 WAV/MP3/M4A/OGG/FLAC（音频需本地 sidecar，走 `POST /asr_file`，≤25MB）；`GET /api/docs` 返回 `{docs, queue}`，`GET /api/meta` 返回 `docsQueue`；知识点抽取改为全局串行队列（并发=1），排队状态 `queued`（界面"等待中"）；每份文档最终合并上限 80 个知识点。
 - **静音**：真正切换 `track.enabled` 断麦；文档状态标签含"等待中"。
-- **本地语音 sidecar**：`VOICE_AUTOSTART`（默认 1，设 0 关闭）在 provider=local 且 health 失败时启动 `voice/start_voice.cmd`（Windows）或 `python3 voice/voice_server.py`，轮询 health 20s；`start_voice.cmd --quiet`；`/health` 新增 `pid/asr_ready/tts_ready/models_loaded`；`voice/selftest_voice.py`（输出 `SELFTEST OK`）；fr/ja TTS 与 `/asr_file` 任意常见音频格式；sidecar 日志写 `data/logs/voice-YYYY-MM-DD.log`（`VOICE_LOG_TO_FILE=0` 关闭）并脱敏。
+- **本地语音 sidecar**：`VOICE_AUTOSTART`（默认 1，设 0 关闭）在 provider=local 且 health 失败时启动 `voice/start_voice.cmd`（Windows）或 `python3 voice/voice_server.py`，轮询 health 50s；`start_voice.cmd --quiet`；`/health` 新增 `pid/asr_ready/tts_ready/models_loaded`；`voice/selftest_voice.py`（输出 `SELFTEST OK`）；fr/ja TTS 与 `/asr_file` 任意常见音频格式；sidecar 日志写 `data/logs/voice-YYYY-MM-DD.log`（`VOICE_LOG_TO_FILE=0` 关闭）并脱敏。
 - **优雅退出**：SIGINT/SIGTERM 异步关闭，等待活跃会话落库与 pending 评估（10s 保底）；`uncaughtException`/`unhandledRejection` 记日志。
 - **Playwright 冒烟**：`npm run test:browser`（`tests/browser.smoke.mjs`，`playwright-core` + 系统 Edge `channel:"msedge"`，无需下载浏览器；mock 模式跑通页面端到端）。
 - **数据备份/恢复**：`GET /api/export`（`export_version: 2`、`schema_version: 2`）；`POST /api/import`（JSON body ≤50MB）校验并自动备份当前 DB 到 `data/backups/app-<时间戳>.db` 后事务合并，响应 `{ok, imported, backup}`；前端历史对话框底部搜索 `#histSearch`、导出 `#btnExport`、导入 `#btnImport`/`#fileImport`。
