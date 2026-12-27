@@ -145,25 +145,17 @@ export function updateUsagePill(minutes, costUsd, budgetExceeded) {
 
 /* ============================ 设置收集 / 保存 ============================ */
 export function collectSettings() {
+  const engine = $("selTtsEngine")?.value || state.settings.ttsEngine || "kokoro";
+  const picked = $("selTtsVoice")?.value || "";
   return {
     targetLang: state.settings.targetLang,
-    variant: $("selVariant").value,
-    evalSystem: $("selSystem").value,
-    level: $("selLevel").value,
-    scenario: $("selScenario").value,
-    mode: $("selMode").value,
-    voice: $("selVoice").value,
-    speed: Number($("rngSpeed").value),
-    sessionMinutes: Number($("selMinutes").value),
+    voice: $("selVoice")?.value || state.settings.voice || "marin",
+    activeDocId: state.settings.activeDocId || "",
+    ttsEngine: engine,
+    ttsVoice: engine === "xtts" ? state.settings.ttsVoice || "" : picked || state.settings.ttsVoice || "",
+    voiceProfileId: engine === "xtts" ? picked : state.settings.voiceProfileId || "",
     dailyMinutes: state.settings.dailyMinutes,
     dailyBudgetUsd: state.settings.dailyBudgetUsd,
-    activeDocId: state.settings.activeDocId || "",
-    ttsEngine: $("selTtsEngine")?.value || state.settings.ttsEngine || "kokoro",
-    ttsVoice: $("selTtsVoice")?.value || state.settings.ttsVoice || "",
-    llmModel: $("selLlmModel")?.value || state.settings.llmModel || "",
-    voiceProfileId: state.settings.voiceProfileId || "",
-    ttsMode: $("selTtsMode")?.value || state.settings.ttsMode || "whole",
-    bargeIn: $("selBarge")?.value || state.settings.bargeIn || "off",
   };
 }
 export function persistSettingsDebounced() {

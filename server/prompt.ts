@@ -1,4 +1,4 @@
-export type LangCode = "en" | "es" | "fr" | "ja";
+export type LangCode = "en" | "es";
 
 export interface LangInfo {
   code: LangCode;
@@ -42,32 +42,6 @@ export const LANGS: Record<string, LangInfo> = {
       },
     ],
   },
-  fr: {
-    code: "fr",
-    name: "French",
-    native: "Français",
-    defaultVariant: "fr-FR",
-    variants: [
-      {
-        code: "fr-FR",
-        label: "法国标准法语",
-        hint: "Use standard Metropolitan French spelling, grammar and everyday vocabulary; tutoiement is fine in casual conversation.",
-      },
-    ],
-  },
-  ja: {
-    code: "ja",
-    name: "Japanese",
-    native: "日本語",
-    defaultVariant: "ja-JP",
-    variants: [
-      {
-        code: "ja-JP",
-        label: "标准东京日语",
-        hint: "Use standard Tokyo Japanese (polite です／ます form by default) and natural kana/kanji usage.",
-      },
-    ],
-  },
 };
 
 export interface ScenarioInfo {
@@ -93,7 +67,7 @@ export const SCENARIOS: ScenarioInfo[] = [
 /** Legacy CEFR list (kept for compatibility; levels are now exam-system codes). */
 export const LEVELS = ["A1", "A2", "B1", "B2", "C1", "C2"];
 
-export type EvalSystem = "ielts" | "cambridge" | "toefl" | "dele" | "siele" | "delf" | "jlpt";
+export type EvalSystem = "ielts" | "cambridge" | "toefl" | "dele" | "siele";
 export type Cefr = "A1" | "A2" | "B1" | "B2" | "C1" | "C2";
 
 export interface RubricCriterion {
@@ -315,103 +289,6 @@ function sieleRubric(cefr: Cefr): RubricCriterion[] {
   return deleRubric(cefr);
 }
 
-const DELF_DESC: Record<Cefr, Record<string, string>> = {
-  A1: {
-    coherence: "能用简单词句表达基本意思，前后基本可懂。",
-    lexical_range: "掌握少量基础词汇，能满足最基本的生存交流。",
-    grammar_accuracy: "能使用最简单句型，错误较多但不影响理解。",
-    pronunciation: "发音基本可懂，但受母语影响明显，需放慢语速。",
-  },
-  A2: {
-    coherence: "能用简单连接词组织短句，表达基本连贯。",
-    lexical_range: "能使用日常词汇谈论熟悉话题，词汇有限。",
-    grammar_accuracy: "能正确使用基础时态和句型，错误常见但不妨碍交流。",
-    pronunciation: "发音基本清晰，个别音素和语调需改进，不影响理解。",
-  },
-  B1: {
-    coherence: "能连贯地叙述经历和观点，使用常见连接词。",
-    lexical_range: "能应对日常与部分工作话题，词汇量约 1500–2500。",
-    grammar_accuracy: "能使用常见时态与结构，错误明显但不妨碍交流。",
-    pronunciation: "发音较清晰自然，语调基本合理，偶有影响理解的发音。",
-  },
-  B2: {
-    coherence: "能清晰连贯地组织内容，使用多种连接手段和话语标记。",
-    lexical_range: "能谈论广泛社会话题，词汇较丰富并尝试同义改写。",
-    grammar_accuracy: "语法掌握较好，能使用复杂结构，错误较少。",
-    pronunciation: "发音清晰自然，重音与语调较准确，偶有母语影响。",
-  },
-  C1: {
-    coherence: "话语连贯流畅，结构清晰，能自然展开论证。",
-    lexical_range: "词汇丰富，能灵活使用习语、搭配与语域变化。",
-    grammar_accuracy: "语法准确度高，复杂结构使用自如，偶有口误。",
-    pronunciation: "发音自然流畅，重音与语调接近母语者，几乎不影响理解。",
-  },
-  C2: {
-    coherence: "话语组织自然精确，逻辑严密，衔接无痕。",
-    lexical_range: "词汇与表达极其丰富，能精确表达细微含义。",
-    grammar_accuracy: "语法高度准确，复杂结构灵活自然，错误极少。",
-    pronunciation: "发音接近母语者，音段与超音段特征自然准确。",
-  },
-};
-
-function delfRubric(cefr: Cefr): RubricCriterion[] {
-  const d = DELF_DESC[cefr] || DELF_DESC.B1;
-  return [
-    { key: "coherence", labelZh: "连贯", descriptorZh: d.coherence },
-    { key: "lexical_range", labelZh: "词汇广度", descriptorZh: d.lexical_range },
-    { key: "grammar_accuracy", labelZh: "语法准确", descriptorZh: d.grammar_accuracy },
-    { key: "pronunciation", labelZh: "发音", descriptorZh: d.pronunciation },
-  ];
-}
-
-const JLPT_DESC: Record<Cefr, Record<string, string>> = {
-  A1: {
-    fluency_coherence: "能用极短句回应，围绕熟悉话题进行最基本的问答。",
-    vocabulary: "掌握 N5 基础词汇，能表达问候、数字、时间与日常物品。",
-    grammar: "能使用です／ます基本句型和基础助词。",
-    pronunciation: "发音基本可懂，节奏与音调需放慢，个别假名音不清。",
-  },
-  A2: {
-    fluency_coherence: "能用简单句描述日常事物，回答基本连贯但停顿较多。",
-    vocabulary: "掌握 N4 日常词汇，能谈论生活、学校与旅行。",
-    grammar: "能使用て形、た形及基础条件表达，错误常见但不影响理解。",
-    pronunciation: "发音较清晰，促音、长音和声调仍有明显偏差。",
-  },
-  B1: {
-    fluency_coherence: "能连贯地描述经历与观点，能维持熟悉话题的交流。",
-    vocabulary: "掌握 N3 词汇，能应对日常生活和社会话题。",
-    grammar: "能使用条件形、受身形与引用结构，错误明显但不妨碍交流。",
-    pronunciation: "发音较自然，节奏和声调基本合理，偶有影响理解的发音。",
-  },
-  B2: {
-    fluency_coherence: "能较流利地展开观点，逻辑清楚，能使用连接表达。",
-    vocabulary: "掌握 N2 词汇，能讨论社会、工作与抽象话题。",
-    grammar: "能使用敬语、使役受身及复杂从句，错误较少。",
-    pronunciation: "发音清晰自然，声调与节奏较准确，接近自然交流。",
-  },
-  C1: {
-    fluency_coherence: "能流利自如地表达抽象观点，论证连贯，互动自然。",
-    vocabulary: "掌握 N1 高级词汇，能精确使用近义表达和语域变化。",
-    grammar: "能灵活使用高级敬语、书面语结构与委婉表达，准确度高。",
-    pronunciation: "发音自然流畅，声调、停顿与重音接近母语者。",
-  },
-  C2: {
-    fluency_coherence: "能自如地就广泛话题进行接近母语者的连贯表达。",
-    vocabulary: "词汇与表达极其丰富，能精确使用低级频与习惯表达。",
-    grammar: "能自然灵活使用各种高级结构与语域变化，准确度极高。",
-    pronunciation: "发音接近母语者，声调、节奏与重音自然准确。",
-  },
-};
-
-function jlptRubric(cefr: Cefr): RubricCriterion[] {
-  const d = JLPT_DESC[cefr] || JLPT_DESC.B1;
-  return [
-    { key: "fluency_coherence", labelZh: "流利与连贯", descriptorZh: d.fluency_coherence },
-    { key: "vocabulary", labelZh: "词汇", descriptorZh: d.vocabulary },
-    { key: "grammar", labelZh: "语法", descriptorZh: d.grammar },
-    { key: "pronunciation", labelZh: "发音", descriptorZh: d.pronunciation },
-  ];
-}
 
 /* ------------------------------------------------------------------ */
 /* System catalogue + level profiles                                   */
@@ -502,50 +379,12 @@ export const EVAL_SYSTEMS: Record<EvalSystem, EvalSystemInfo> = {
     ],
     levels: ["siele-a1", "siele-a2", "siele-b1", "siele-b2", "siele-c1"],
   },
-  delf: {
-    id: "delf",
-    lang: "fr",
-    name: "DELF/DALF",
-    nameZh: "法语 DELF/DALF",
-    scaleMax: 25,
-    scaleStep: 0.5,
-    passThreshold: 12.5,
-    noteZh: "按 DELF/DALF 口语四项（连贯 / 词汇广度 / 语法准确 / 发音）模拟评分，满分 25 分、0.5 步长；12.5 分为 50% 通过线（DELF 与 DALF 使用同一量表）。",
-    criteria: [
-      { key: "coherence", labelZh: "连贯" },
-      { key: "lexical_range", labelZh: "词汇广度" },
-      { key: "grammar_accuracy", labelZh: "语法准确" },
-      { key: "pronunciation", labelZh: "发音" },
-    ],
-    levels: ["delf-a1", "delf-a2", "delf-b1", "delf-b2", "dalf-c1", "dalf-c2"],
-  },
-  jlpt: {
-    id: "jlpt",
-    lang: "ja",
-    name: "JLPT Speaking Readiness",
-    nameZh: "日语 JLPT 口语准备度",
-    scaleMax: 5,
-    scaleStep: 0.5,
-    passThreshold: 3,
-    noteZh: "JLPT 官方没有口语考试；本体系是按 JLPT 各等级（N5–N1）词汇/语法范围模拟的口语准备度评估，0–5 分、0.5 步长，3 分 = 达到该等级口语准备度（示意）。",
-    criteria: [
-      { key: "fluency_coherence", labelZh: "流利与连贯" },
-      { key: "vocabulary", labelZh: "词汇" },
-      { key: "grammar", labelZh: "语法" },
-      { key: "pronunciation", labelZh: "发音" },
-    ],
-    levels: ["jlpt-n5", "jlpt-n4", "jlpt-n3", "jlpt-n2", "jlpt-n1"],
-  },
 };
 
 export function systemsForLang(lang: LangCode): EvalSystem[] {
   switch (lang) {
     case "es":
       return ["dele", "siele"];
-    case "fr":
-      return ["delf"];
-    case "ja":
-      return ["jlpt"];
     case "en":
     default:
       return ["ielts", "cambridge", "toefl"];
@@ -928,141 +767,6 @@ const SEEDS: ProfileSeed[] = [
     nextUp: "siele-c1",
   },
 
-  /* ---------------- DELF / DALF ---------------- */
-  {
-    code: "delf-a1", system: "delf", cefr: "A1", label: "DELF A1", labelZh: "DELF A1（A1）",
-    targetZh: "能在 DELF A1 个人陈述与简单互动中，用基础词句完成最基本的日常交流。",
-    contract: {
-      sentenceWords: S(4, 8),
-      grammarCeiling: ["présent de l'indicatif (être, avoir, aller, faire + verbes en -er)", "articles définis / indéfinis", "genre et nombre", "questions simples"],
-      grammarTargets: ["présent de l'indicatif", "être / avoir", "questions simples"],
-      vocabBand: "top 400 words (salutations, famille, nombres, nourriture)", pace: "very slow, clear",
-      questionStyle: "yes/no and simple wh- questions", idiomUse: "none",
-    },
-    nextUp: "delf-a2",
-  },
-  {
-    code: "delf-a2", system: "delf", cefr: "A2", label: "DELF A2", labelZh: "DELF A2（A2）",
-    targetZh: "能在 DELF A2 个人陈述与互动中，简短描述熟悉的事物和经历。",
-    contract: {
-      sentenceWords: S(5, 10),
-      grammarCeiling: ["présent", "passé composé (básico)", "futur proche (aller + infinitif)", "verbes modaux (vouloir, pouvoir, devoir)", "connecteurs básicos (et, mais, parce que)"],
-      grammarTargets: ["passé composé", "futur proche", "parce que / mais"],
-      vocabBand: "top 800 words (routine, ville, achats, voyages)", pace: "slow, clear",
-      questionStyle: "simple wh- questions about daily life", idiomUse: "none",
-    },
-    nextUp: "delf-b1",
-  },
-  {
-    code: "delf-b1", system: "delf", cefr: "B1", label: "DELF B1", labelZh: "DELF B1（B1）",
-    targetZh: "能在 DELF B1 个人陈述与互动中，连贯描述经历并表达简单观点。",
-    contract: {
-      sentenceWords: S(6, 14),
-      grammarCeiling: ["passé composé / imparfait", "futur simple", "conditionnel présent (introduction)", "subjonctif présent (introduction)", "pronoms compléments"],
-      grammarTargets: ["imparfait", "conditionnel présent", "subjonctif présent (je veux que…)"],
-      vocabBand: "1500–2500 words incl. daily & work topics", pace: "calm, natural rhythm",
-      questionStyle: "open questions about experiences and opinions", idiomUse: "very common expressions only",
-    },
-    nextUp: "delf-b2",
-  },
-  {
-    code: "delf-b2", system: "delf", cefr: "B2", label: "DELF B2", labelZh: "DELF B2（B2）",
-    targetZh: "能在 DELF B2 个人陈述与互动中，清晰、详细地展开观点并回应对方。",
-    contract: {
-      sentenceWords: S(8, 18),
-      grammarCeiling: ["subjonctif présent / imparfait (básico)", "conditionnel présent / passé", "discours indirect", "phrases relatives", "voix passive"],
-      grammarTargets: ["subjonctif présent", "conditionnel", "connecteurs (cependant, bien que, donc)"],
-      vocabBand: "3000–4000 words incl. social and abstract topics", pace: "natural pace",
-      questionStyle: "opinion + why, compare/contrast, hypotheticals", idiomUse: "some common idioms and expressions",
-    },
-    nextUp: "dalf-c1",
-  },
-  {
-    code: "dalf-c1", system: "delf", cefr: "C1", label: "DALF C1", labelZh: "DALF C1（C1）",
-    targetZh: "能在 DALF C1 个人陈述与互动中，流利、灵活地就抽象话题展开论证。",
-    contract: {
-      sentenceWords: S(10, 21),
-      grammarCeiling: ["subjonctif imparfait / plus-que-parfait", "conditionnel passé", "inversion", "phrases participiales", "modalisateurs"],
-      grammarTargets: ["subjonctif", "inversion", "modalisateurs et connecteurs avancés"],
-      vocabBand: "5000 words incl. idiomatic expressions", pace: "full natural pace",
-      questionStyle: "abstract, evaluative and hypothetical questions", idiomUse: "natural idiomatic expressions",
-    },
-    nextUp: "dalf-c2",
-  },
-  {
-    code: "dalf-c2", system: "delf", cefr: "C2", label: "DALF C2", labelZh: "DALF C2（C2）",
-    targetZh: "能在 DALF C2 个人陈述与辩论中，精确、自如地表达细微含义与语域变化。",
-    contract: {
-      sentenceWords: S(10, 22),
-      grammarCeiling: ["full native-like range: subjonctif, inversion, phrases participiales, ellipse, marqueurs discursifs"],
-      grammarTargets: ["register shifts", "precision and nuance", "idiomatic naturalness"],
-      vocabBand: "8000+ words incl. idiomatic and low-frequency lexis", pace: "native pace",
-      questionStyle: "nuanced, abstract, persuasive questions", idiomUse: "idiomatic and culturally natural",
-    },
-    nextUp: "dalf-c2",
-  },
-
-  /* ---------------- JLPT speaking readiness ---------------- */
-  {
-    code: "jlpt-n5", system: "jlpt", cefr: "A1", label: "JLPT N5", labelZh: "JLPT N5（A1）· 口语准备度",
-    targetZh: "（JLPT N5 口语准备度）能在基本日常场景中用简短表达回应和提问。",
-    contract: {
-      sentenceWords: S(3, 8),
-      grammarCeiling: ["です／ます基本句型", "名词句（AはBです）", "基本助词（は・が・を・に・で）", "动词ます形", "形容词基本形"],
-      grammarTargets: ["です／ます", "基本助词", "动词ます形"],
-      vocabBand: "N5 约 800 词（问候、数字、时间、日常物品）", pace: "very slow, clear, short pauses",
-      questionStyle: "yes/no 和简单疑问词问题（何・どこ・いつ）", idiomUse: "none",
-    },
-    nextUp: "jlpt-n4",
-  },
-  {
-    code: "jlpt-n4", system: "jlpt", cefr: "A2", label: "JLPT N4", labelZh: "JLPT N4（A2）· 口语准备度",
-    targetZh: "（JLPT N4 口语准备度）能用简单句描述日常生活，并进行基本问答。",
-    contract: {
-      sentenceWords: S(4, 10),
-      grammarCeiling: ["普通形（简体）", "て形・た形", "可能形・意向形（基础）", "条件形（ば・たら 基础）", "基本接续（けど・から・ので）"],
-      grammarTargets: ["て形", "た形", "から／ので"],
-      vocabBand: "N4 约 1500 词（日常、学校、旅行）", pace: "slow, clear",
-      questionStyle: "simple wh- questions about daily life", idiomUse: "none",
-    },
-    nextUp: "jlpt-n3",
-  },
-  {
-    code: "jlpt-n3", system: "jlpt", cefr: "B1", label: "JLPT N3", labelZh: "JLPT N3（B1）· 口语准备度",
-    targetZh: "（JLPT N3 口语准备度）能围绕熟悉话题连贯描述经历并表达简单观点。",
-    contract: {
-      sentenceWords: S(5, 13),
-      grammarCeiling: ["受身形・使役形", "条件形（ば・たら・なら）", "敬语基础（尊敬语・谦让语）", "复合句与引用（と言う・と思う）", "常见接续（ながら・し・ても）"],
-      grammarTargets: ["条件形", "受身形", "引用（〜と言いました）"],
-      vocabBand: "N3 约 3000–4000 词（日常生活与社会话题）", pace: "calm, natural rhythm",
-      questionStyle: "open questions about experiences and opinions", idiomUse: "very common expressions only",
-    },
-    nextUp: "jlpt-n2",
-  },
-  {
-    code: "jlpt-n2", system: "jlpt", cefr: "B2", label: "JLPT N2", labelZh: "JLPT N2（B2）· 口语准备度",
-    targetZh: "（JLPT N2 口语准备度）能较流利地就社会与工作话题展开观点并参与讨论。",
-    contract: {
-      sentenceWords: S(6, 16),
-      grammarCeiling: ["使役受身形", "高级条件与假设表达", "敬语（尊敬语・谦让语・丁宁语）", "复杂从句与名词化（こと・の）", "书面语与口语衔接（一方で・したがって）"],
-      grammarTargets: ["使役受身形", "敬语", "连接词（ただし・一方で・そのため）"],
-      vocabBand: "N2 约 6000 词（社会、工作、抽象话题）", pace: "natural pace",
-      questionStyle: "opinion + why, compare/contrast, hypotheticals", idiomUse: "some common idioms and set phrases",
-    },
-    nextUp: "jlpt-n1",
-  },
-  {
-    code: "jlpt-n1", system: "jlpt", cefr: "C1", label: "JLPT N1", labelZh: "JLPT N1（C1）· 口语准备度",
-    targetZh: "（JLPT N1 口语准备度）能流利、自如地就抽象话题进行有逻辑的论述与互动。",
-    contract: {
-      sentenceWords: S(7, 18),
-      grammarCeiling: ["高级敬语与商务日语", "复杂书面语语法（〜ざるを得ない・〜にほかならない）", "逻辑衔接与委婉表达", "抽象话题的论述结构", "近义表达与语域切换"],
-      grammarTargets: ["高级敬语", "书面语连接表达", "委婉与推测表达"],
-      vocabBand: "N1 约 10000+ 词（抽象、学术与商务）", pace: "full natural pace",
-      questionStyle: "abstract, evaluative and persuasive questions", idiomUse: "natural idioms and culturally appropriate set phrases",
-    },
-    nextUp: "jlpt-n1",
-  },
 ];
 
 function rubricForSeed(s: ProfileSeed): RubricCriterion[] {
@@ -1075,10 +779,6 @@ function rubricForSeed(s: ProfileSeed): RubricCriterion[] {
       return toeflRubric(s.cefr);
     case "siele":
       return sieleRubric(s.cefr);
-    case "delf":
-      return delfRubric(s.cefr);
-    case "jlpt":
-      return jlptRubric(s.cefr);
     case "dele":
     default:
       return deleRubric(s.cefr);
@@ -1150,8 +850,6 @@ export function normalizeLevelCode(lang: LangCode, code: unknown, system?: unkno
     return EVAL_SYSTEMS[requested].levels[0];
   }
   if (lang === "es") return "dele-a2";
-  if (lang === "fr") return EVAL_SYSTEMS.delf.levels[0];
-  if (lang === "ja") return EVAL_SYSTEMS.jlpt.levels[0];
   return "ielts-5.0";
 }
 
@@ -1178,18 +876,6 @@ export function mapCefrLike(lang: LangCode, cefrLower: string, system?: unknown)
       return `dele-${cefr}`;
     case "siele":
       return cefr === "c2" ? "siele-c1" : `siele-${cefr}`;
-    case "delf": {
-      const map: Record<string, string> = {
-        a1: "delf-a1", a2: "delf-a2", b1: "delf-b1", b2: "delf-b2", c1: "dalf-c1", c2: "dalf-c2",
-      };
-      return map[cefr] || "delf-b1";
-    }
-    case "jlpt": {
-      const map: Record<string, string> = {
-        a1: "jlpt-n5", a2: "jlpt-n4", b1: "jlpt-n3", b2: "jlpt-n2", c1: "jlpt-n1", c2: "jlpt-n1",
-      };
-      return map[cefr] || "jlpt-n3";
-    }
   }
   return "ielts-5.0";
 }
@@ -1253,20 +939,14 @@ export function buildInstructions(p: PromptInput): string {
   const reactions: Record<LangCode, string> = {
     en: '"Oh nice!"',
     es: '"¡Ah, qué bien!"',
-    fr: '"Ah super !"',
-    ja: '"へえ、いいですね！"',
   };
   const recastExamples: Record<LangCode, string> = {
     en: '"Oh, you went to the market yesterday..."',
     es: '"Ah, fuiste al mercado ayer..."',
-    fr: '"Ah, tu es allé au marché hier..."',
-    ja: '"ああ、昨日市場に行ったんですね…"',
   };
   const repeatExamples: Record<LangCode, string> = {
     en: '"Sorry, could you say that again? Yes, of course."',
     es: '"¿Perdón? ¿Un café con leche? Sí, claro."',
-    fr: '"Pardon ? Vous pouvez répéter ? Oui, bien sûr."',
-    ja: '"すみません、もう一度お願いします。はい、わかりました。"',
   };
 
   const lines: string[] = [];

@@ -420,12 +420,19 @@ function getDb(): DatabaseSync {
   return db!;
 }
 
+/** 每个语言唯一的默认评价体系 / 水平 / 变体（v0.9 起用户不再配置这些选项）。 */
+export const LANG_DEFAULTS: Record<string, { variant: string; evalSystem: EvalSystem; level: string }> = {
+  en: { variant: "en-US", evalSystem: "ielts", level: "ielts-6.0" },
+  es: { variant: "es-ES", evalSystem: "dele", level: "dele-a2" },
+};
+
 export function defaultSettings(cfgVoice: string, cfgSpeed: number): Settings {
+  const ld = LANG_DEFAULTS.es;
   return {
     targetLang: "es",
-    variant: "es-ES",
-    evalSystem: "dele",
-    level: "dele-a2",
+    variant: ld.variant,
+    evalSystem: ld.evalSystem,
+    level: ld.level,
     scenario: "free_talk",
     mode: "immersion",
     voice: cfgVoice,
@@ -457,20 +464,8 @@ function firstLevelOf(system: string): string | null {
 /** Make sure evalSystem/level/variant are coherent with targetLang (also migrates legacy CEFR values). */
 export function coerceSettings(s: Settings): Settings {
   const out: Settings = { ...s };
-  const langKeys = Object.keys(LANGS);
-  if (!LANGS[out.targetLang]) out.targetLang = LANGS.es ? "es" : langKeys[0];
-  const systems = systemsOf(out.targetLang);
-  if (!systems.includes(out.evalSystem)) out.evalSystem = systems[0] as EvalSystem;
-  const prof = LEVEL_PROFILES[out.level];
-  if (!prof || prof.system !== out.evalSystem || !systems.includes(prof.system as EvalSystem)) {
-    out.level = normalizeLevelCode(out.targetLang as any, out.level, out.evalSystem);
-    const p2 = LEVEL_PROFILES[out.level];
-    if (p2 && systems.includes(p2.system as EvalSystem)) out.evalSystem = p2.system as EvalSystem;
-    else {
-      const first = firstLevelOf(out.evalSystem);
-      if (first) out.level = first;
-    }
-  }
+  if (!LANGS[out.targetLang]) out.targetLang = "es";
+  const ld = LANG_DEFAULTS[out.targetLang] || LANG_DEFAULTS.es;
   const langDef = LANGS[out.targetLang];
   if (!langDef.variants.some((v) => v.code === out.variant)) out.variant = langDef.defaultVariant;
   if (typeof out.activeDocId !== "string") out.activeDocId = "";
@@ -478,11 +473,19 @@ export function coerceSettings(s: Settings): Settings {
   if (typeof out.ttsVoice !== "string") out.ttsVoice = "";
   if (typeof out.llmModel !== "string") out.llmModel = "";
   if (typeof out.voiceProfileId !== "string") out.voiceProfileId = "";
-  out.vadSilenceMs = Number.isFinite(Number(out.vadSilenceMs))
-    ? Math.min(1500, Math.max(150, Math.round(Number(out.vadSilenceMs))))
-    : 350;
-  out.ttsMode = out.ttsMode === "stream" ? "stream" : "whole";
-  out.bargeIn = out.bargeIn === "auto" ? "auto" : "off";
+  // v0.9：除「练习语言 + 音色」外，其余选项不再对外配置，统一使用固定默认值。
+  out.variant = ld.variant;
+  out.evalSystem = ld.evalSystem;
+  out.level = ld.level;
+  out.scenario = "free_talk";
+  out.mode = "immersion";
+  out.speed = 1;
+  out.sessionMinutes = 15;
+  out.voice = "marin";
+  out.llmModel = "";
+  out.vadSilenceMs = 350;
+  out.ttsMode = "whole";
+  out.bargeIn = "off";
   return out;
 }
 
@@ -509,8 +512,15 @@ export function validateSettingsPatch(patch: Record<string, unknown>, base: Sett
     return Number.isFinite(n) && n >= min && n <= max ? n : null;
   };
   if (typeof patch.targetLang === "string" && LANGS[patch.targetLang]) {
+    if (patch.targetLang !== out.targetLang) {
+      const ld = LANG_DEFAULTS[patch.targetLang] || LANG_DEFAULTS.es;
+      out.evalSystem = ld.evalSystem;
+      out.level = ld.level;
+      out.variant = ld.variant;
+    }
     out.targetLang = patch.targetLang;
   }
+  const ld = LANG_DEFAULTS[out.targetLang] || LANG_DEFAULTS.es;
   const systems = systemsOf(out.targetLang);
   if (typeof patch.evalSystem === "string" && systems.includes(patch.evalSystem as EvalSystem)) {
     out.evalSystem = patch.evalSystem as EvalSystem;
@@ -519,7 +529,8 @@ export function validateSettingsPatch(patch: Record<string, unknown>, base: Sett
       out.level = normalizeLevelCode(out.targetLang as any, prof?.cefr ?? out.level, out.evalSystem);
     }
   } else if (!systems.includes(out.evalSystem)) {
-    out.evalSystem = systems[0] as EvalSystem;
+    out.evalSystem = ld.evalSystem;
+    if (!LEVEL_PROFILES[out.level] || LEVEL_PROFILES[out.level].system !== out.evalSystem) out.level = ld.level;
   }
   if (typeof patch.level === "string") {
     const raw = patch.level.trim();

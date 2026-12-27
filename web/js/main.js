@@ -7,7 +7,7 @@ import {
 } from "./tts.js";
 import { startRecog, stopRecog } from "./recognition.js";
 import {
-  renderSetup, renderLangSeg, updateScenarioHint, onLangChange, onSystemChange, onLevelChange,
+  renderSetup, renderLangSeg, onLangChange,
   startSidecarPolling, stopSidecarPolling,
 } from "./setup.js";
 import { openDocs, uploadDocFile, setActiveDoc, startDocsPolling } from "./docs.js";
@@ -23,12 +23,7 @@ function bindSetupControls() {
     if (!b) return;
     onLangChange(b.dataset.lang);
   });
-  $("selVariant").addEventListener("change", persistSettingsDebounced);
-  $("selSystem").addEventListener("change", () => onSystemChange($("selSystem").value));
-  $("selLevel").addEventListener("change", () => onLevelChange($("selLevel").value));
-  $("selScenario").addEventListener("change", () => { updateScenarioHint(); persistSettingsDebounced(); });
-  $("selMode").addEventListener("change", persistSettingsDebounced);
-  $("selVoice").addEventListener("change", persistSettingsDebounced);
+  $("selVoice")?.addEventListener("change", persistSettingsDebounced);
   $("selTtsEngine").addEventListener("change", () => { state.settings.ttsEngine = $("selTtsEngine").value; renderVoiceControls(); persistSettingsDebounced(); });
   $("selTtsVoice").addEventListener("change", () => {
     const engine = $("selTtsEngine").value;
@@ -36,19 +31,11 @@ function bindSetupControls() {
     else state.settings.ttsVoice = $("selTtsVoice").value;
     persistSettingsDebounced();
   });
-  $("selLlmModel").addEventListener("change", () => { state.settings.llmModel = $("selLlmModel").value; persistSettingsDebounced(); });
-  $("selVad").addEventListener("change", () => { state.settings.vadSilenceMs = Number($("selVad").value) || 350; persistSettingsDebounced(); });
-  $("selTtsMode")?.addEventListener("change", () => { state.settings.ttsMode = $("selTtsMode").value === "stream" ? "stream" : "whole"; persistSettingsDebounced(); });
-  $("selBarge")?.addEventListener("change", () => { state.settings.bargeIn = $("selBarge").value === "auto" ? "auto" : "off"; persistSettingsDebounced(); });
   $("btnTestTts").addEventListener("click", () => {
     const lang = state.settings?.targetLang || "es";
-    const sample = lang === "fr"
-      ? "Bonjour, comment allez-vous aujourd'hui ? Pratiquons le français."
-      : lang === "ja"
-        ? "こんにちは。今日は一緒に日本語を練習しましょう。"
-        : lang === "es"
-          ? "Hola, ¿cómo estás hoy? Vamos a practicar español."
-          : "Hello! How are you today? Let's practice English.";
+    const sample = lang === "es"
+      ? "Hola, ¿cómo estás hoy? Vamos a practicar español."
+      : "Hello! How are you today? Let's practice English.";
     speakViaServer(sample, { lang: ttsLang() });
   });
   $("btnVoices").addEventListener("click", openVoices);
@@ -90,12 +77,7 @@ function bindSetupControls() {
       showToast("已选中该音色（XTTS）");
     }
   });
-  $("selMinutes").addEventListener("change", persistSettingsDebounced);
   $("selDoc").addEventListener("change", () => setActiveDoc($("selDoc").value));
-  $("rngSpeed").addEventListener("input", () => {
-    $("speedVal").textContent = `${Number($("rngSpeed").value).toFixed(2).replace(/0$/, "")}×`;
-    persistSettingsDebounced();
-  });
   $("btnUploadDoc").addEventListener("click", () => $("fileDoc").click());
   $("btnUploadDoc2").addEventListener("click", () => $("fileDoc").click());
   $("btnManageDocs").addEventListener("click", openDocs);

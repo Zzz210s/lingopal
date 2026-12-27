@@ -43,44 +43,13 @@
             <button type="button" data-lang="en">English</button>
             <button type="button" data-lang="es">Español</button>
           </div>
-          <div class="row">
-            <div class="field">
-              <label class="lbl" for="selVariant">口音 / 变体</label>
-              <select id="selVariant"></select>
-            </div>
-            <div class="field">
-              <label class="lbl" for="selSystem">评价体系</label>
-              <select id="selSystem"></select>
-            </div>
-            <div class="field">
-              <label class="lbl" for="selLevel">我的水平</label>
-              <select id="selLevel"></select>
-            </div>
-            <div class="field">
-              <label class="lbl" for="selMode">教学模式</label>
-              <select id="selMode">
-                <option value="immersion">沉浸（全目标语）</option>
-                <option value="scaffold">支架（少量中文提示）</option>
-              </select>
-            </div>
-          </div>
-          <div id="levelCard" class="level-card"></div>
         </div>
 
         <div class="card span2">
-          <label class="lbl" for="selScenario">场景</label>
-          <select id="selScenario"></select>
-          <p id="scenarioHint" class="hint"></p>
-        </div>
-
-        <div class="card span2">
+          <label class="lbl">音色</label>
           <div class="row">
-            <div class="field" id="fieldVoiceOpenai">
-              <label class="lbl" for="selVoice">OpenAI 音色（实时语音）</label>
-              <select id="selVoice"></select>
-            </div>
             <div class="field">
-              <label class="lbl" for="selTtsEngine">语音合成引擎（本地/文字模型朗读）</label>
+              <label class="lbl" for="selTtsEngine">语音合成引擎</label>
               <select id="selTtsEngine">
                 <option value="kokoro">Kokoro（本地神经网络 TTS）</option>
                 <option value="edge">Edge TTS（在线，音质自然）</option>
@@ -88,51 +57,12 @@
               </select>
             </div>
             <div class="field">
-              <label class="lbl" for="selTtsVoice">本地音色</label>
+              <label class="lbl" for="selTtsVoice">音色</label>
               <select id="selTtsVoice"></select>
             </div>
-            <div class="field">
-              <label class="lbl" for="selLlmModel">对话模型（任一 OpenCode Go 模型）</label>
-              <select id="selLlmModel"></select>
-            </div>
-            <div class="field">
-              <label class="lbl" for="selVad">静音判定（说完后多久算你说完）</label>
-              <select id="selVad">
-                <option value="300">0.30 秒 · 极快（环境安静时推荐）</option>
-                <option value="350">0.35 秒 · 推荐（低延迟）</option>
-                <option value="500">0.50 秒 · 均衡</option>
-                <option value="640">0.64 秒 · 稳妥（旧版）</option>
-              </select>
-            </div>
-            <div class="field">
-              <label class="lbl" for="selTtsMode">语音输出模式（本地/文字模型朗读）</label>
-              <select id="selTtsMode">
-                <option value="whole">整段预合成 · 最平滑（推荐）</option>
-                <option value="stream">流式首包 · 延迟略低，可能偶有停顿</option>
-              </select>
-            </div>
-            <div class="field">
-              <label class="lbl" for="selBarge">自动打断 AI（本地语音）</label>
-              <select id="selBarge">
-                <option value="off">关闭 · 半双工（推荐，不被回声误打断）</option>
-                <option value="auto">开启 · 严格自动打断（需大声持续 0.3 秒）</option>
-              </select>
-            </div>
-          </div>
-          <div class="row">
-            <div class="field">
-              <label class="lbl" for="rngSpeed">语速 <span id="speedVal">1.0×</span></label>
-              <input id="rngSpeed" type="range" min="0.7" max="1.3" step="0.05" value="1">
-            </div>
-            <div class="field">
-              <label class="lbl" for="selMinutes">单次时长</label>
-              <select id="selMinutes">
-                <option value="5">5 分钟</option>
-                <option value="10">10 分钟</option>
-                <option value="15">15 分钟</option>
-                <option value="20">20 分钟</option>
-                <option value="30">30 分钟</option>
-              </select>
+            <div class="field" id="fieldVoiceOpenai" style="display:none">
+              <label class="lbl" for="selVoice">OpenAI 音色（实时语音）</label>
+              <select id="selVoice"></select>
             </div>
             <div class="field" style="flex:0 0 auto">
               <label class="lbl">&nbsp;</label>

@@ -52,7 +52,7 @@ import {
 
 initDb(":memory:");
 
-test("settings defaults + validation bounds + eval systems", () => {
+test("settings defaults + 固定默认值（仅语言/音色可配置）", () => {
   const base = defaultSettings("marin", 1);
   const stored = getSettings(base);
   assert.equal(stored.targetLang, "es");
@@ -60,36 +60,26 @@ test("settings defaults + validation bounds + eval systems", () => {
   assert.equal(stored.level, "dele-a2");
 
   const patched = validateSettingsPatch(
-    { level: "B2", speed: 9, sessionMinutes: 0, dailyBudgetUsd: -1, targetLang: "zz", voice: "x y" },
+    { level: "B2", speed: 9, sessionMinutes: 0, dailyBudgetUsd: -1, targetLang: "zz", voice: "x y", scenario: "cafe", llmModel: "gpt-5.6-luna" },
     base,
   );
-  assert.equal(patched.level, "dele-b2", "legacy CEFR maps into the Spanish system");
+  assert.equal(patched.level, "dele-a2", "水平不可配置");
   assert.equal(patched.evalSystem, "dele");
-  assert.equal(patched.speed, base.speed, "out-of-range speed rejected");
-  assert.equal(patched.sessionMinutes, base.sessionMinutes);
-  assert.equal(patched.dailyBudgetUsd, base.dailyBudgetUsd);
+  assert.equal(patched.speed, 1, "语速固定 1.0");
+  assert.equal(patched.sessionMinutes, 15, "单次时长固定 15");
+  assert.equal(patched.scenario, "free_talk");
+  assert.equal(patched.llmModel, "");
   assert.equal(patched.targetLang, "es");
-  assert.equal(patched.voice, base.voice);
+  assert.equal(patched.voice, "marin");
 
-  // switching language remaps the level into the new language's system
-  const en = validateSettingsPatch({ targetLang: "en", level: "ielts-6.5" }, base);
+  const en = validateSettingsPatch({ targetLang: "en", level: "ielts-6.5", evalSystem: "cambridge" }, base);
   assert.equal(en.targetLang, "en");
   assert.equal(en.variant, "en-US");
   assert.equal(en.evalSystem, "ielts");
-  assert.equal(en.level, "ielts-6.5");
-
-  // cambridge level implies cambridge system
-  const camb = validateSettingsPatch({ level: "cambridge-b2" }, en);
-  assert.equal(camb.evalSystem, "cambridge");
-  assert.equal(camb.level, "cambridge-b2");
-
-  // switching system without a level maps by CEFR
-  const ieltsAgain = validateSettingsPatch({ evalSystem: "ielts" }, camb);
-  assert.equal(ieltsAgain.evalSystem, "ielts");
-  assert.equal(ieltsAgain.level, "ielts-6.0", "B2 maps to IELTS 6.0");
+  assert.equal(en.level, "ielts-6.0");
 
   saveSettings(patched);
-  assert.equal(getSettings(base).level, "dele-b2");
+  assert.equal(getSettings(base).level, "dele-a2");
 });
 
 test("documents: chunks, kp extraction storage, focus window, mastery rule, coverage", () => {
@@ -243,7 +233,7 @@ test("v0.6 settings: tts engine / voice / llm model / voice profile + voice_prof
   const v = validateSettingsPatch({ ttsEngine: "xtts", ttsVoice: "ef_dora", llmModel: "gpt-5.6-luna", voiceProfileId: "vp-abc" }, base);
   assert.equal(v.ttsEngine, "xtts");
   assert.equal(v.ttsVoice, "ef_dora");
-  assert.equal(v.llmModel, "gpt-5.6-luna");
+  assert.equal(v.llmModel, "", "对话模型不再可配置");
   assert.equal(v.voiceProfileId, "vp-abc");
   const bad = validateSettingsPatch({ ttsEngine: "nope" }, base);
   assert.equal(bad.ttsEngine, "kokoro");
@@ -251,7 +241,7 @@ test("v0.6 settings: tts engine / voice / llm model / voice profile + voice_prof
   const s2 = getSettings(base);
   assert.equal(s2.ttsEngine, "xtts");
   assert.equal(s2.ttsVoice, "ef_dora");
-  assert.equal(s2.llmModel, "gpt-5.6-luna");
+  assert.equal(s2.llmModel, "");
   assert.equal(s2.voiceProfileId, "vp-abc");
 
   const p1 = db.createVoiceProfile({ id: "vp-clone", name: "我的克隆", kind: "clone", ref_wav: "x.wav", status: "ready" });
@@ -500,53 +490,27 @@ test("kp_embeddings Float32 roundtrip and upsert", () => {
   closeDb();
 });
 
-test("settings validation supports language systems (fr/ja when prompt merged)", () => {
+test("settings validation: 语言切换自动套用该语言固定体系与水平", () => {
   const base = defaultSettings("marin", 1);
   const badLang = validateSettingsPatch({ targetLang: "zz" }, base);
   assert.equal(badLang.targetLang, "es");
 
-  const enBad = validateSettingsPatch({ targetLang: "en", variant: "not-real", evalSystem: "not-real" }, base);
+  const enBad = validateSettingsPatch({ targetLang: "en", variant: "not-real", evalSystem: "not-real", level: "nope" }, base);
   assert.equal(enBad.targetLang, "en");
   assert.equal(enBad.variant, LANGS.en.defaultVariant);
-  assert.ok(systemsForLang("en").includes(enBad.evalSystem));
-  assert.ok(LEVEL_PROFILES[enBad.level]);
+  assert.equal(enBad.evalSystem, "ielts");
+  assert.equal(enBad.level, "ielts-6.0");
   assert.equal(LEVEL_PROFILES[enBad.level].system, enBad.evalSystem);
 
   const coerced = coerceSettings({ ...base, targetLang: "en", variant: "xx", evalSystem: "bogus", level: "dele-a2" });
   assert.equal(coerced.variant, LANGS.en.defaultVariant);
-  assert.ok(systemsForLang("en").includes(coerced.evalSystem));
+  assert.equal(coerced.evalSystem, "ielts");
+  assert.equal(coerced.level, "ielts-6.0");
   assert.equal(LEVEL_PROFILES[coerced.level].system, coerced.evalSystem);
 
-  const hasFr = Object.prototype.hasOwnProperty.call(LANGS, "fr");
-  if (hasFr) {
-    const fr = validateSettingsPatch({ targetLang: "fr" }, base);
-    assert.equal(fr.targetLang, "fr");
-    const frSystems = systemsForLang("fr");
-    assert.ok(frSystems.length > 0);
-    assert.equal(fr.evalSystem, frSystems[0]);
-    assert.ok(LANGS.fr.variants.some((v) => v.code === fr.variant));
-    assert.ok(LEVEL_PROFILES[fr.level]);
-    assert.equal(LEVEL_PROFILES[fr.level].system, fr.evalSystem);
-    const targetSystem = frSystems.includes("delf") ? "delf" : frSystems[0];
-    const frPatched = validateSettingsPatch({ evalSystem: targetSystem, level: "B1" }, fr);
-    assert.equal(frPatched.evalSystem, targetSystem);
-    assert.ok(LEVEL_PROFILES[frPatched.level]);
-    assert.equal(LEVEL_PROFILES[frPatched.level].system, targetSystem);
-    if (Object.prototype.hasOwnProperty.call(LANGS, "ja")) {
-      const ja = validateSettingsPatch({ targetLang: "ja" }, base);
-      assert.equal(ja.targetLang, "ja");
-      assert.ok(systemsForLang("ja").includes(ja.evalSystem));
-      assert.ok(LANGS.ja.variants.some((v) => v.code === ja.variant));
-      assert.ok(LEVEL_PROFILES[ja.level]);
-      assert.equal(LEVEL_PROFILES[ja.level].system, ja.evalSystem);
-    }
-  } else {
-    // prompt.ts has not merged fr/ja yet: exercise the en systems instead.
-    const camb = validateSettingsPatch({ targetLang: "en", level: "cambridge-b2" }, base);
-    assert.equal(camb.evalSystem, "cambridge");
-    assert.equal(camb.level, "cambridge-b2");
-    const ielts = validateSettingsPatch({ evalSystem: "ielts" }, camb);
-    assert.equal(ielts.evalSystem, "ielts");
-    assert.equal(ielts.level, "ielts-6.0");
-  }
+  const esAgain = validateSettingsPatch({ targetLang: "es", evalSystem: "siele", level: "siele-b2" }, enBad);
+  assert.equal(esAgain.evalSystem, "dele");
+  assert.equal(esAgain.level, "dele-a2");
+  assert.equal(LANGS.fr, undefined, "法语已移除");
+  assert.equal(LANGS.ja, undefined, "日语已移除");
 });

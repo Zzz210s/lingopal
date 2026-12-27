@@ -47,8 +47,8 @@ test("level normalization: CEFR legacy codes map into the language's evaluation 
 test("evaluation systems: levels, rubrics, pass rules, language availability", () => {
   assert.deepEqual(systemsForLang("en"), ["ielts", "cambridge", "toefl"]);
   assert.deepEqual(systemsForLang("es"), ["dele", "siele"]);
-  assert.deepEqual(systemsForLang("fr"), ["delf"]);
-  assert.deepEqual(systemsForLang("ja"), ["jlpt"]);
+  assert.equal(LANGS.fr, undefined);
+  assert.equal(LANGS.ja, undefined);
 
   for (const [id, sys] of Object.entries(EVAL_SYSTEMS)) {
     assert.ok(sys.levels.length >= 5, `${id} has levels`);

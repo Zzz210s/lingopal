@@ -44,7 +44,7 @@ test("prompt: English scaffold mode mentions Chinese hints", () => {
 });
 
 test("prompt: catalogue integrity", () => {
-  assert.deepEqual(Object.keys(LANGS).sort(), ["en", "es", "fr", "ja"]);
+  assert.deepEqual(Object.keys(LANGS).sort(), ["en", "es"]);
   assert.equal(LANGS.es.defaultVariant, "es-ES");
   assert.ok(LANGS.es.variants.some((v) => v.code === "es-ES"));
   assert.ok(LANGS.en.variants.some((v) => v.code === "en-US"));
@@ -189,22 +189,25 @@ test("config: realtime cost honours cached_tokens_details.audio_tokens", () => {
   assert.ok(Math.abs(cost - 0.08252) < 1e-9, `expected 0.08252, got ${cost}`);
 });
 
-test("db: settings patch coerces variant on language switch and rejects unknown scenario", async () => {
+test("db: settings patch 仅保留语言/音色，其余选项固定为默认", async () => {
   const { defaultSettings, validateSettingsPatch } = await import("../server/db.ts");
   const base = defaultSettings("marin", 1);
 
-  const switched = validateSettingsPatch({ targetLang: "en", variant: "es-MX", scenario: "nope" }, base);
+  const switched = validateSettingsPatch({ targetLang: "en", variant: "es-MX", scenario: "nope", level: "ielts-8.0", sessionMinutes: 30 }, base);
   assert.equal(switched.targetLang, "en");
-  assert.equal(switched.variant, "en-US", "variant from another language falls back to default");
+  assert.equal(switched.variant, "en-US", "变体按语言固定");
+  assert.equal(switched.evalSystem, "ielts", "英语默认 IELTS");
+  assert.equal(switched.level, "ielts-6.0", "水平按语言固定");
   assert.equal(switched.scenario, "free_talk");
+  assert.equal(switched.sessionMinutes, 15);
 
-  const valid = validateSettingsPatch({ targetLang: "es", variant: "es-419", scenario: "hotel" }, base);
-  assert.equal(valid.variant, "es-419");
-  assert.equal(valid.scenario, "hotel");
-
-  const enGb = validateSettingsPatch({ targetLang: "en", variant: "en-GB" }, valid);
-  assert.equal(enGb.variant, "en-GB");
-  assert.equal(enGb.scenario, "hotel", "untouched fields persist");
+  const back = validateSettingsPatch({ targetLang: "es", ttsEngine: "edge", ttsVoice: "es-ES-ElviraNeural" }, switched);
+  assert.equal(back.targetLang, "es");
+  assert.equal(back.variant, "es-ES");
+  assert.equal(back.evalSystem, "dele", "西语默认 DELE");
+  assert.equal(back.level, "dele-a2");
+  assert.equal(back.ttsEngine, "edge");
+  assert.equal(back.ttsVoice, "es-ES-ElviraNeural");
 });
 
 test("latency: takeFirstChunk splits early at sentence / clause / word boundary", async () => {
@@ -224,29 +227,21 @@ test("latency: takeFirstChunk splits early at sentence / clause / word boundary"
   assert.equal(c, null);
 });
 
-test("db: vadSilenceMs setting validated (150–1500 ms)", async () => {
+test("db: vadSilenceMs 固定为 350（不再暴露为配置）", async () => {
   const { defaultSettings, validateSettingsPatch } = await import("../server/db.ts");
   const base = defaultSettings("marin", 1);
   assert.equal(base.vadSilenceMs, 350);
-  const ok = validateSettingsPatch({ vadSilenceMs: 200 }, base);
-  assert.equal(ok.vadSilenceMs, 200);
-  const bad = validateSettingsPatch({ vadSilenceMs: 50 }, base);
-  assert.equal(bad.vadSilenceMs, 350, "out-of-range values are rejected and keep the default");
-  const bad2 = validateSettingsPatch({ vadSilenceMs: 9999 }, base);
-  assert.equal(bad2.vadSilenceMs, 350);
+  assert.equal(validateSettingsPatch({ vadSilenceMs: 200 }, base).vadSilenceMs, 350);
+  assert.equal(validateSettingsPatch({ vadSilenceMs: 9999 }, base).vadSilenceMs, 350);
 });
 
-test("db: ttsMode / bargeIn settings validated (P+Q defaults)", async () => {
+test("db: ttsMode / bargeIn 固定默认 whole / off", async () => {
   const { defaultSettings, validateSettingsPatch, coerceSettings } = await import("../server/db.ts");
   const base = defaultSettings("marin", 1);
-  assert.equal(base.ttsMode, "whole", "default is whole-reply synthesis (smoothest)");
-  assert.equal(base.bargeIn, "off", "default is half-duplex (no echo-triggered barge-in)");
-  const ok = validateSettingsPatch({ ttsMode: "stream", bargeIn: "auto" }, base);
-  assert.equal(ok.ttsMode, "stream");
-  assert.equal(ok.bargeIn, "auto");
-  const bad = validateSettingsPatch({ ttsMode: "nope", bargeIn: "always" }, base);
-  assert.equal(bad.ttsMode, "whole");
-  assert.equal(bad.bargeIn, "off");
+  assert.equal(base.ttsMode, "whole");
+  assert.equal(base.bargeIn, "off");
+  assert.equal(validateSettingsPatch({ ttsMode: "stream", bargeIn: "auto" }, base).ttsMode, "whole");
+  assert.equal(validateSettingsPatch({ ttsMode: "stream", bargeIn: "auto" }, base).bargeIn, "off");
   const c = coerceSettings({ ...base, ttsMode: "weird", bargeIn: "yes" });
   assert.equal(c.ttsMode, "whole");
   assert.equal(c.bargeIn, "off");

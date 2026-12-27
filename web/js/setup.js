@@ -1,6 +1,12 @@
-// LingoPal · 设置页渲染 / 评分体系与等级 / 语言切换 / 文档选择 / sidecar 就绪轮询（ES module）
-import { state, $, esc, fillSelect, showBanner, updateUsagePill, persistSettingsDebounced, profileOf, systemInfo, systemLabel, profileLabel } from "./core.js";
+// LingoPal · 设置页渲染：语言切换 / 音色 / 文档选择 / sidecar 就绪轮询（ES module）
+import { state, $, esc, fillSelect, showBanner, updateUsagePill, persistSettingsDebounced } from "./core.js";
 import { renderVoiceControls, refreshVoiceProfiles } from "./tts.js";
+
+/** 与后端 LANG_DEFAULTS 保持一致：每个语言固定的默认评价体系与水平（不再对外配置）。 */
+const LANG_DEFAULTS = {
+  en: { variant: "en-US", evalSystem: "ielts", level: "ielts-6.0" },
+  es: { variant: "es-ES", evalSystem: "dele", level: "dele-a2" },
+};
 
 export function renderProviderInfo() {
   const el = $("providerInfo");
@@ -18,51 +24,7 @@ export function renderProviderInfo() {
     el.innerHTML = `引擎：<b>OpenAI Realtime</b> · 模型 ${esc(m.model)} · 转写 ${esc(m.transcribeModel)} · 教练 ${esc(m.coachModel)} · 评估 ${esc(m.assessModel)} · <span style="color:var(--accent)">轮到才说，不打断</span>`;
   }
 }
-export function renderSystems(lang, current) {
-  const ids = state.meta.langs.find((x) => x.code === lang)?.systems || [];
-  const items = ids.map((id) => {
-    const s = systemInfo(id);
-    return { value: id, label: s ? systemLabel(s) : id };
-  });
-  fillSelect($("selSystem"), items, current);
-}
-export function renderLevels(systemId, current) {
-  const sys = systemInfo(systemId);
-  const items = (sys?.levels || []).map((code) => ({ value: code, label: profileLabel(code) }));
-  const val = items.some((i) => i.value === current) ? current : items[0]?.value || current;
-  fillSelect($("selLevel"), items, val);
-}
-export function renderLevelCard() {
-  const el = $("levelCard");
-  const s = state.settings;
-  const prof = profileOf(s.level);
-  const sys = systemInfo(s.evalSystem);
-  if (!prof || !sys) { el.innerHTML = ""; return; }
-  const c = prof.contract || {};
-  const contractItems = [];
-  if (Array.isArray(c.sentenceWords) && c.sentenceWords.length >= 2) contractItems.push(`句长：每句约 ${esc(String(c.sentenceWords[0]))}–${esc(String(c.sentenceWords[1]))} 个词`);
-  if (Array.isArray(c.grammarCeiling) && c.grammarCeiling.length) contractItems.push(`语法上限：${c.grammarCeiling.map((x) => esc(String(x))).join("；")}`);
-  if (Array.isArray(c.grammarTargets) && c.grammarTargets.length) contractItems.push(`重点语法：${c.grammarTargets.map((x) => esc(String(x))).join("；")}`);
-  if (c.vocabBand) contractItems.push(`词汇范围：${esc(String(c.vocabBand))}`);
-  if (c.pace) contractItems.push(`语速节奏：${esc(String(c.pace))}`);
-  if (c.questionStyle) contractItems.push(`提问方式：${esc(String(c.questionStyle))}`);
-  if (c.idiomUse) contractItems.push(`习语使用：${esc(String(c.idiomUse))}`);
-  if (!contractItems.length) contractItems.push(esc(JSON.stringify(c)));
-  const rubricSrc = prof.rubric && prof.rubric.length ? prof.rubric : (sys.criteria || []).map((x) => ({ labelZh: x.labelZh }));
-  const rubric = rubricSrc.map((r) => {
-    if (typeof r === "string") return `<li>${esc(r)}</li>`;
-    const head = r.labelZh ? `<b>${esc(r.labelZh)}</b>` : esc(String(r.key || ""));
-    return `<li>${head}${r.descriptorZh ? `：${esc(r.descriptorZh)}` : ""}</li>`;
-  }).join("");
-  const pr = prof.passRule || {};
-  const passText = `达标线：${pr.threshold ?? sys.passThreshold} 分（满分 ${pr.scaleMax ?? sys.scaleMax}${pr.step ? `，步长 ${pr.step}` : ""}）${sys.noteZh ? ` · ${sys.noteZh}` : ""}`;
-  el.innerHTML = `
-    <div class="lv-head"><b>${esc(prof.labelZh)}</b><span class="tag">${esc(sys.name)}</span><span class="tag">${esc(prof.cefr)}</span></div>
-    <div class="lv-grid">
-      <div><div class="lv-title">AI 陪练必须遵守的${esc(prof.cefr)}水平契约</div><ul>${contractItems.map((x) => `<li>${x}</li>`).join("")}</ul></div>
-      <div><div class="lv-title">评估标准（${esc(systemLabel(sys))} 口试）</div><ul>${rubric}</ul><div class="lv-pass">${esc(passText)}</div></div>
-    </div>`;
-}
+
 export function renderLangSeg() {
   const seg = $("segLang");
   if (!seg) return;
@@ -77,49 +39,23 @@ export function renderLangSeg() {
     b.classList.toggle("active", b.dataset.lang === cur);
   }
 }
+
 export function renderSetup() {
   const m = state.meta;
   const s = state.settings;
   if (!m || !s) return;
   renderProviderInfo();
   renderLangSeg();
-  renderVariants(s.targetLang, s.variant);
-  renderSystems(s.targetLang, s.evalSystem);
-  renderLevels(s.evalSystem, s.level);
-  renderLevelCard();
-  fillSelect($("selScenario"), m.scenarios.map((x) => ({ value: x.id, label: x.labelZh })), s.scenario);
-  fillSelect($("selMode"), [{ value: "immersion", label: "沉浸（全目标语）" }, { value: "scaffold", label: "支架（少量中文提示）" }], s.mode);
-  fillSelect($("selVoice"), m.voices.map((v) => ({ value: v.id, label: v.label })), s.voice);
-  fillSelect($("selMinutes"), [5, 10, 15, 20, 30].map((n) => ({ value: String(n), label: `${n} 分钟` })), String(s.sessionMinutes));
-  $("rngSpeed").value = String(s.speed);
-  $("speedVal").textContent = `${Number(s.speed).toFixed(2).replace(/0$/, "")}×`;
-  const vad = $("selVad");
-  if (vad) {
-    const v = String(s.vadSilenceMs || 350);
-    if (![...vad.options].some((o) => o.value === v)) vad.add(new Option(`${v} 毫秒`, v));
-    vad.value = v;
-  }
-  const tm = $("selTtsMode");
-  if (tm) tm.value = s.ttsMode === "stream" ? "stream" : "whole";
-  const bg = $("selBarge");
-  if (bg) bg.value = s.bargeIn === "auto" ? "auto" : "off";
+  const voiceSel = $("selVoice");
+  if (voiceSel) fillSelect(voiceSel, (m.voices || []).map((v) => ({ value: v.id, label: v.label })), s.voice);
   renderVoiceControls();
   renderDocsPicker();
-  updateScenarioHint();
 }
-export function renderVariants(lang, preferred) {
-  const l = state.meta.langs.find((x) => x.code === lang);
-  const items = (l?.variants || []).map((v) => ({ value: v.code, label: v.label }));
-  const val = items.some((i) => i.value === preferred) ? preferred : l?.defaultVariant;
-  fillSelect($("selVariant"), items, val);
-}
-export function updateScenarioHint() {
-  const sc = state.meta?.scenarios?.find((x) => x.id === $("selScenario").value);
-  $("scenarioHint").textContent = sc ? `${sc.openerZh}（${sc.hintEn}）` : "";
-}
+
 export function renderDocsPicker() {
   const sel = $("selDoc");
   const hint = $("docHint");
+  if (!sel) return;
   const docs = state.meta?.docs || [];
   const items = [{ value: "", label: "不使用文档（自由对话）" }];
   for (const d of docs) {
@@ -140,36 +76,14 @@ export function renderDocsPicker() {
     else hint.textContent = "未选择文档：将进行自由对话。可在上方选择或上传文档。";
   }
 }
+
 export function onLangChange(lang) {
   state.settings.targetLang = lang;
-  const ids = state.meta.langs.find((x) => x.code === lang)?.systems || [];
-  if (!ids.includes(state.settings.evalSystem) && ids.length) {
-    state.settings.evalSystem = ids[0];
-    const cur = profileOf(state.settings.level);
-    const sys = systemInfo(ids[0]);
-    const match = sys?.levels?.find((code) => profileOf(code)?.cefr === cur?.cefr);
-    state.settings.level = match || sys?.levels?.[0] || state.settings.level;
-  }
-  const def = state.meta.langs.find((x) => x.code === lang)?.defaultVariant;
-  renderVariants(lang, def);
-  renderSetup();
-  persistSettingsDebounced();
-}
-export function onSystemChange(systemId) {
-  state.settings.evalSystem = systemId;
-  const sys = systemInfo(systemId);
-  if (sys && !sys.levels.includes(state.settings.level)) {
-    const cur = profileOf(state.settings.level);
-    const match = sys.levels.find((code) => profileOf(code)?.cefr === cur?.cefr);
-    state.settings.level = match || sys.levels[0];
-  }
-  renderSetup();
-  persistSettingsDebounced();
-}
-export function onLevelChange(code) {
-  state.settings.level = code;
-  const prof = profileOf(code);
-  if (prof?.system && prof.system !== state.settings.evalSystem) state.settings.evalSystem = prof.system;
+  const d = LANG_DEFAULTS[lang] || LANG_DEFAULTS.es;
+  const m = state.meta?.langs?.find((x) => x.code === lang);
+  state.settings.variant = m?.defaultVariant || d.variant;
+  state.settings.evalSystem = d.evalSystem;
+  state.settings.level = d.level;
   renderSetup();
   persistSettingsDebounced();
 }

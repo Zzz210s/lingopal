@@ -114,51 +114,46 @@ try {
     });
   });
 
-  await step("2. 设置页：语言按钮 4 个，法语 DELF 联动，切回英语 IELTS 并选等级", async () => {
+  await step("2. 设置页：仅保留练习语言与音色（其余配置已移除）", async () => {
     await page.goto(`${base}/`, { waitUntil: "domcontentloaded" });
     await page.waitForSelector("#viewSetup", { state: "visible" });
-    await page.waitForFunction(() => document.querySelectorAll("#segLang button[data-lang]").length === 4);
+    await page.waitForFunction(() => document.querySelectorAll("#segLang button[data-lang]").length === 2);
     const langs = await page.$$eval("#segLang button", (els) => els.map((e) => e.dataset.lang));
-    assert.deepEqual([...langs].sort(), ["en", "es", "fr", "ja"]);
+    assert.deepEqual([...langs].sort(), ["en", "es"]);
 
-    await page.locator('#segLang button[data-lang="fr"]').click();
-    await page.waitForFunction(() => {
-      const sel = document.getElementById("selSystem");
-      return sel && [...sel.options].some((o) => o.value === "delf");
-    });
-    const frSystems = await page.$$eval("#selSystem option", (els) =>
-      els.map((e) => ({ value: e.value, text: e.textContent || "" })),
-    );
-    assert.ok(
-      frSystems.some((s) => s.value === "delf" && /DELF/i.test(s.text)),
-      `法语评价体系应含 DELF，实际：${JSON.stringify(frSystems)}`,
-    );
-    const frLevels = await page.$$eval("#selLevel option", (els) => els.map((e) => e.value));
-    assert.ok(frLevels.length > 0, "法语等级选项应非空");
-    assert.ok(frLevels.some((v) => v.startsWith("delf-")), `法语等级应含 delf-*，实际：${frLevels.join(",")}`);
-    assert.ok(
-      frLevels.every((v) => v.startsWith("delf-") || v.startsWith("dalf-")),
-      `法语等级应全部为 DELF/DALF 等级，实际：${frLevels.join(",")}`,
-    );
-
-    await page.locator('#segLang button[data-lang="en"]').click();
-    await page.waitForFunction(() => {
-      const sel = document.getElementById("selSystem");
-      if (!sel) return false;
-      const vals = [...sel.options].map((o) => o.value);
-      return ["ielts", "cambridge", "toefl"].every((v) => vals.includes(v));
-    });
-    const enSystems = await page.$$eval("#selSystem option", (els) => els.map((e) => e.value));
-    for (const id of ["ielts", "cambridge", "toefl"]) {
-      assert.ok(enSystems.includes(id), `英语评价体系应含 ${id}，实际：${enSystems.join(",")}`);
+    for (const id of [
+      "selVariant", "selSystem", "selLevel", "selMode", "selScenario",
+      "selMinutes", "rngSpeed", "selLlmModel", "selVad", "selTtsMode", "selBarge", "levelCard",
+    ]) {
+      assert.equal(await page.locator("#" + id).count(), 0, `#${id} 应已移除`);
     }
-    await page.selectOption("#selSystem", "ielts");
-    await page.waitForFunction(() =>
-      [...document.querySelectorAll("#selLevel option")].some((o) => o.value.startsWith("ielts-")),
-    );
-    await page.selectOption("#selLevel", "ielts-6.0");
-    await page.waitForFunction(() => document.getElementById("selLevel").value === "ielts-6.0");
-    await page.waitForTimeout(400); // 等 settings debounce 落库
+    assert.equal(await page.locator("#selTtsEngine").count(), 1, "应保留语音合成引擎");
+    assert.equal(await page.locator("#selTtsVoice").count(), 1, "应保留音色选择");
+    assert.equal(await page.locator("#segLang").count(), 1, "应保留练习语言");
+
+    // 切到西班牙语：设置自动套用 DELE A2
+    await page.locator('#segLang button[data-lang="es"]').click();
+    await page.waitForFunction(() => document.querySelector('#segLang button[data-lang="es"]')?.classList.contains("active"));
+    let st = null;
+    await waitUntil(async () => {
+      st = await (await fetch(`${base}/api/settings`)).json();
+      return st.targetLang === "es";
+    }, 6000, "settings es");
+    assert.equal(st.variant, "es-ES");
+    assert.equal(st.evalSystem, "dele");
+    assert.equal(st.level, "dele-a2");
+
+    // 切到英语：设置自动套用 IELTS 6.0
+    await page.locator('#segLang button[data-lang="en"]').click();
+    await page.waitForFunction(() => document.querySelector('#segLang button[data-lang="en"]')?.classList.contains("active"));
+    await waitUntil(async () => {
+      st = await (await fetch(`${base}/api/settings`)).json();
+      return st.targetLang === "en";
+    }, 6000, "settings en");
+    assert.equal(st.variant, "en-US");
+    assert.equal(st.evalSystem, "ielts");
+    assert.equal(st.level, "ielts-6.0");
+    await page.waitForTimeout(500);
   });
 
   const userSentence = "Hello, I would like to practice English today.";

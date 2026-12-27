@@ -1,12 +1,14 @@
-# LingoPal · 本地 AI 口语陪练（英语 / 西班牙语 / 法语 / 日语，v0.8.1）
+# LingoPal · 本地 AI 口语陪练（英语 / 西班牙语，v0.9.0）
 
 一个**本地运行**的实时语音口语陪练 Web 应用：浏览器开麦 → 你的电脑后端 → AI 实时语音对话。
-AI 以你选择的**评价体系与等级**（英语：IELTS / Cambridge / TOEFL iBT；西班牙语：DELE / SIELE；法语：DELF/DALF；日语：JLPT 口语准备度）为准扮演陪练，
-**保证对话质量与等级真实匹配**；每轮结束在侧栏给出 ≤2 条纠错 + 1 条口头自然重述（不打断），
+AI 以固定默认的**评价基准与水平**（英语：IELTS 6.0；西班牙语：DELE A2）扮演陪练，
+**保证对话质量与水平真实匹配**；每轮结束在侧栏给出 ≤2 条纠错 + 1 条口头自然重述（不打断），
 对话中若上传了学习文档（PDF / DOCX / EPUB / PPTX / TXT / MD / SRT / VTT / 音频），AI 会自动覆盖文档内知识点并在结束时给出评估与覆盖度。
 
 > 设计评审文档：`PROPOSAL.md`（v0.2 基础方案）、`PROPOSAL-v0.3.md`（v0.4 评价体系 + 文档巩固方案）、`PROPOSAL-voice.md`（v0.6 本地语音方案）。
-> 评测体系中的 TOEFL iBT / SIELE / DELF/DALF / JLPT 口语准备度均为**本地模拟评估，非官方成绩**；JLPT 官方无口语考试，本项目以 0–5 模拟口语准备度。
+> 评价体系中的 TOEFL iBT / SIELE 为模型内部可选基准，与 IELTS / DELE 一样均为**本地模拟评估，非官方成绩**。
+
+> **v0.9.0 重点（配置极简）**：界面只保留**练习语言**（English / Español）与**音色**（TTS 引擎 / 音色 / 音色库）两项配置；移除口音变体、评价体系、我的水平、教学模式、场景、单次时长、语速、对话模型、静音判定、流式模式、自动打断等选项，后端按语言强制默认（英语 → IELTS 6.0 · en-US；西班牙语 → DELE A2 · es-ES；场景自由对话、沉浸模式、单次 15 分钟、每日 30 分钟 / $3 预算）；同时移除法语/日语的界面、TTS 与文档解析支持。
 
 > **v0.8.0 重点（低延迟 A+B）**：回复默认改用快模型 `deepseek-v4.1-flash-fast`（支持 `/responses` 流式，可设置页切换）、端点静音判定 640→**350ms**（可在设置页调 300–640ms）、首句短句约束、**TTS 流式合成边收边播**（sidecar `/tts stream:true` + 子句级首块切分）、WS **二进制音频帧**双向传输、sidecar 启动后台预热 Kokoro/XTTS/ASR、新增「说完了」强制提交按钮与首响延迟胶囊 `⏱ 首响 x.xs`（`timing` 事件含 `asrMs/ttftMs/firstChunkMs/firstAudioMs/totalMs`）。
 
@@ -39,7 +41,7 @@ npm start                   # 启动 LingoPal 后端（也可直接双击项目�
 - **自动拉起 sidecar**：`VOICE_AUTOSTART` 默认开启（`1`）；当 `VOICE_PROVIDER=local` 且 sidecar `/health` 失败时，后端自动启动 `voice/start_voice.cmd`（Windows）或 `python3 voice/voice_server.py`，并轮询 health 最多 50 秒。设 `VOICE_AUTOSTART=0` 可关闭。手动自检：`voice\.venv\Scripts\python.exe voice\selftest_voice.py`，成功输出 `SELFTEST OK`。
 - 本地语音 sidecar 未启动且自动拉起失败时，后端会自动回退为「文字模式」（浏览器语音识别 + 浏览器朗读），不会报错。
 - sidecar 日志写入 `data/logs/voice-YYYY-MM-DD.log`（设 `VOICE_LOG_TO_FILE=0` 关闭），敏感信息自动脱敏。
-- 语音引擎 / 本地音色 / 对话模型在设置页选择；「音色库」里可上传参考音频做 **XTTS 零样本克隆**，或登记语料目录做 **XTTS 微调训练**（实验性，需 GPU）。
+- 语音合成引擎与音色在设置页选择（`kokoro` / `edge` / `xtts`）；「音色库」里可上传参考音频做 **XTTS 零样本克隆**，或登记语料目录做 **XTTS 微调训练**（实验性，需 GPU）；对话模型固定由 `.env` 的 `LLM_MODEL` 决定。
 
 ### 环境变量（`.env`，可选）
 
@@ -60,7 +62,7 @@ npm start                   # 启动 LingoPal 后端（也可直接双击项目�
 | `COACH_MODEL` | `gpt-4o-mini` | 文字教练模型（纠错 + 重述） |
 | `ASSESS_MODEL` | `gpt-5.4-mini` | 水平评估 / 定级模型（评估质量的关键） |
 | `EXTRACT_MODEL` | `gpt-5.4-mini` | 文档/音频知识点抽取模型 |
-| `LLM_MODEL` | `deepseek-v4.1-flash-fast` | 本地语音模式「对话」默认模型（可用设置页 `对话模型` 覆盖） |
+| `LLM_MODEL` | `deepseek-v4.1-flash-fast` | 本地语音模式「对话」模型（界面不再提供切换） |
 | `VOICE` | `marin` | 音色：`alloy ash ballad coral echo sage shimmer verse marin cedar`（推荐 `marin` / `cedar`） |
 | `VOICE_SPEED` | `1.0` | 0.25–1.5 |
 | `PORT` | `8787` | 只监听 `127.0.0.1`（或 `::1`），不对外暴露 |
@@ -90,7 +92,7 @@ EXTRACT_MODEL=gpt-5.6-luna
 
 - Go 网关要求每个请求带 `x-opencode-session` 与自定义 User-Agent，程序检测到 `opencode.ai/inference/go` 会自动附带。
 - 模型需选 Go 列表里声明支持 `responses` 的模型（如 `gpt-5.6-luna` / `gpt-6-luna` / `grok-4.7`）；`deepseek-v4.1-flash-fast` 实测 `/responses` 可用且为本地语音对话默认模型（最快），但 `glm-*` 等仅支持 `chat/completions`，不能用于教练/评估。
-- 没有实时语音 Key 时自动进入 **本地语音模式（`local`）**：你的语音由本机 **Qwen3-ASR**（`voice/voice_server.py`）识别，AI 回复由所选 Go 模型（设置页「对话模型」可任选 Go 列表中的模型）流式生成，再经 **Kokoro / Edge TTS / XTTS** 合成 24kHz PCM 回传浏览器播放——任一 Go 模型的输出都能直接语音给你。
+- 没有实时语音 Key 时自动进入 **本地语音模式（`local`）**：你的语音由本机 **Qwen3-ASR**（`voice/voice_server.py`）识别，AI 回复由 Go 网关模型（`.env` 的 `LLM_MODEL`，默认 `deepseek-v4.1-flash-fast`）流式生成，再经 **Kokoro / Edge TTS / XTTS** 合成 24kHz PCM 回传浏览器播放——任一 Go 模型的输出都能直接语音给你。
 - 若 sidecar 未启动（且 `VOICE_AUTOSTART=0` 关闭自动拉起或启动失败），自动回退为 **文字模型语音模式（`text`）**：浏览器 `speechSynthesis` 朗读 + Web Speech API 识别（推荐 Chrome / Edge）。
 - 对话、教练纠错、水平评估、定级、文档知识点抽取均为真实模型结果；语音识别/合成语言跟随当前语言变体（如 `es-ES` / `en-US`）。
 - 想要全双工实时语音：在 `platform.openai.com` 申请 Key 填入 `REALTIME_API_KEY`（约 $0.009/分钟，最省）；或给 OpenCode Zen 充值余额后用 `gpt-live-1`（约 $0.05/分钟音频输入，需另接 GPT-Live 协议适配器，尚未实现）。
@@ -99,10 +101,10 @@ EXTRACT_MODEL=gpt-5.6-luna
 
 - **语音识别**：Qwen3-ASR-0.6B（本机 GPU/CPU，支持 30 种语言，含中/英/西/法/日）。
 - **语音合成**（设置页「语音合成引擎」切换）：
-  - `kokoro`：Kokoro-82M ONNX 本地推理，零费用、低延迟，内置多语言音色（es / en / zh / fr / ja）。
-  - `edge`：Microsoft Edge 神经网络音色（在线、免费、音质最自然，需联网；支持 es / en / zh / fr / ja）。
+  - `kokoro`：Kokoro-82M ONNX 本地推理，零费用、低延迟，内置多语言音色（es / en / zh）。
+  - `edge`：Microsoft Edge 神经网络音色（在线、免费、音质最自然，需联网；支持 es / en / zh）。
   - `xtts`：XTTS-v2 零样本克隆（上传 6–15 秒参考音频即可模仿音色）或语料微调（登记 `metadata.csv + wavs/` 目录，在 GPU 上训练专属音色，实验性，见 `voice/train_xtts.py`）。
-- **对话模型**：设置页「对话模型」下拉列出 OpenCode Go 全部可用模型（也可填任意 OpenAI 兼容 `/responses` 模型），每轮都走流式生成；默认 `deepseek-v4.1-flash-fast`（快）；`gpt-5.6-luna` 等支持 responses 的模型可选，`gpt-5.*`/`gpt-6.*` 对话请求自动带 `reasoning: {effort:"none"}` 降首字延迟。
+- **对话模型**：由 `.env` 的 `LLM_MODEL` 决定（默认 `deepseek-v4.1-flash-fast`，走 OpenCode Go `/responses` 流式；`gpt-5.*`/`gpt-6.*` 自动带 `reasoning: {effort:"none"}` 降首字延迟）。
 - **朗读按钮**：教练纠错、生词、历史记录、生词本里的任意句子都可点 🔊 用当前引擎朗读。
 - **sidecar 接口**（`http://127.0.0.1:8178`，仅本机）：`GET /health`、`GET /voices`、`POST /asr?lang=es`、`POST /asr_file`（任意常见音频格式，≤25MB，自动解码识别）、`POST /tts`、`POST /train`、`GET /train/status`。
 - **health 字段**：`ok`、`port`、`pid`、`asr_ready`、`tts_ready`、`models_loaded`，以及 `asr{model,present,loaded,loading,error,device}`、`tts{kokoro,edge,xtts}`；可用的 TTS 引擎与语言列表见 `GET /api/meta` 的 `localVoice.engines` / `localVoice.langs`。
@@ -135,20 +137,19 @@ EXTRACT_MODEL=gpt-5.6-luna
 
 ## 2. 怎么用
 
-1. 点「设置」选择：
-   - **学习语言**：英语（English）、西班牙语（Español）、法语（Français，`fr-FR`）、日语（日本語，`ja-JP`）
-   - **评价体系**：英语 → `IELTS` / `Cambridge` / `TOEFL iBT`；西班牙语 → `DELE` / `SIELE`；法语 → `DELF/DALF`；日语 → `JLPT 口语准备度`
-   - **等级**：如 `IELTS 6.5`、`Cambridge B2`、`TOEFL 24`、`DELE A2`、`SIELE B1`、`DELF B2`、`JLPT N3`（点"定级自测"可让 AI 根据你的口头自我介绍推荐等级；跨语言/体系切换时按 CEFR 映射）
-   - 变体（en-US / en-GB、es-ES / es-419 / es-MX、fr-FR、ja-JP）、场景、模式（沉浸 / 脚手架）、单次时长、每日时长/每日预算（`dailyBudgetUsd` 超限会拦截新会话并自动结束当前会话）
-   - 可选：从「学习文档」下拉选择已就绪的文档作为本次练习的知识点范围
+1. 在首页选择（配置极简，只有两项 + 可选文档）：
+   - **练习语言**：English / Español（切换后自动套用固定默认：英语 → IELTS 6.0 · en-US；西班牙语 → DELE A2 · es-ES）
+   - **音色**：语音合成引擎（`kokoro` / `edge` / `xtts`）+ 本地音色；「音色库」可克隆/训练音色并试听
+   - 可选：从「巩固文档」选择已就绪的文档作为本次练习的知识点范围（或上传新文档）
+   - 其余配置（口音变体、评价体系、我的水平、教学模式、场景、单次时长、语速、对话模型、静音判定、流式模式、自动打断）已移除，后端按语言强制默认：场景自由对话、沉浸模式、单次 15 分钟、语速 1.0。
 2. 点「开始练习」：允许麦克风后 AI 先开口打招呼，然后自由对话；**直接开口说话**即可，AI 检测到你说话会自动停止并回应。静音按钮会真正切换音轨 `track.enabled`（断麦）。
 3. 每轮结束右侧出现「教练反馈」卡片（≤2 条纠错 + 中文翻译 + 新词 + 下一句提示）；口语里 AI 会把你的错误**自然重述**进它的回答，不打断你。
 4. 随时可打字：底部输入框输入目标语言或中文/任意文字后回车（作为"你的一句话"参与对话）。
-5. 点「结束」（或时长/预算耗尽自动结束）：显示本次**水平评估**（按所选体系的评分维度 + 是否达到所选等级 + 优势/下一步）与**文档知识点覆盖度**，并写入历史；预算耗尽结束时面板会提示预算原因。
+5. 点「结束」（或时长/预算耗尽自动结束）：显示本次**水平评估**（按该语言默认体系/水平的评分维度 + 是否达到 + 优势/下一步）与**文档知识点覆盖度**，并写入历史；预算耗尽结束时面板会提示预算原因。
 
 ### 评价体系与水平契约
 
-共 **7 套体系、40 个级别**（代码如 `ielts-6.5`、`delf-b2`、`jlpt-n3`）。以下均为本地**模拟评估，非官方成绩**：
+> v0.9.0 起界面不再选择体系/等级：英语固定 **IELTS 6.0**，西班牙语固定 **DELE A2**，其余约定由后端内部映射；下表为模型内部保留的评价基准目录（共 **5 套体系、29 个级别**），均为本地**模拟评估，非官方成绩**：
 
 | 语言 | 体系 | 级别代码 / 范围 | 评分维度与通过参考 |
 |---|---|---|---|
@@ -157,8 +158,6 @@ EXTRACT_MODEL=gpt-5.6-luna
 | 英语 | TOEFL iBT | `toefl-14` / `17` / `20` / `24` / `27`（5 级） | 0–30（1 分步进），20 分为常见目标参考线（示意）；话题展开、表达/流利、语言运用 |
 | 西班牙语 | DELE | `dele-a1` ~ `dele-c2`（6 级） | 0–3（0.25 步进，2 分为本级达标；整体 40% + 分析 60%）：连贯、流利、正确性、语言广度 |
 | 西班牙语 | SIELE | `siele-a1` ~ `siele-c1`（5 级） | 0–250（1 分步进），125 分仅为教学参考线（官方无及格线）；连贯、流利、正确性、语言广度 |
-| 法语 | DELF/DALF | `delf-a1` / `a2` / `b1` / `b2` / `dalf-c1` / `dalf-c2`（6 级） | 0–25（0.5 步进，12.5 分为 50% 通过线）：连贯、词汇广度、语法准确、发音 |
-| 日语 | JLPT 口语准备度 | `jlpt-n5` ~ `jlpt-n1`（5 级） | 0–5（0.5 步进，3 分为教学参考）；流利与连贯、词汇、语法、发音。**模拟口语准备度，官方 JLPT 无口语考试** |
 
 **水平质量如何保证（六层）**：
 
@@ -192,7 +191,7 @@ EXTRACT_MODEL=gpt-5.6-luna
 │ AudioContext 24k 播放  │        │ coach.ts / assess.ts  教练与评估（Responses API）│
 └───────────────────────┘        │ docs.ts   文档解析（多格式）/ 队列 / 知识点抽取 │
                                  │ retrieval.ts 知识点 BM25 + 可选 embedding     │
-                                 │ prompt.ts 语言/体系/级别/场景目录 + 指令构建    │
+                                 │ prompt.ts 语言/体系/级别目录（en/es）+ 指令构建 │
                                  │ budget.ts / logger.ts 预算硬限制与脱敏日志     │
                                  │ config.ts 配置、价格表、费用估算               │
                                  └───────────────────┬──────────────────────────┘
@@ -254,8 +253,8 @@ EXTRACT_MODEL=gpt-5.6-luna
 | 方法 & 路径 | 说明 |
 |---|---|
 | `GET /api/health` | `{ok, version, provider, hasKey}` |
-| `GET /api/meta` | 前端启动数据：版本、引擎、模型、音色、语言/变体、体系与等级（含官方描述、维度与级别配置）、场景、设置、今日用量（含预算是否超限）、文档列表、文档队列 `docsQueue`、本地语音引擎/语言、已抽取知识点 |
-| `GET /api/settings` · `PUT /api/settings` | 读取 / 校验并保存设置（评价体系感知的等级校验与 CEFR 映射） |
+| `GET /api/meta` | 前端启动数据：版本、引擎、模型、音色、语言（仅 en/es，含变体、体系与等级目录供内部/测试使用）、设置、今日用量（含预算是否超限）、文档列表、文档队列 `docsQueue`、本地语音引擎/语言、已抽取知识点 |
+| `GET /api/settings` · `PUT /api/settings` | 读取 / 校验并保存设置（仅接受语言、音色与文档；其余隐藏项强制为默认值） |
 | `POST /api/sessions` | 保存设置并创建会话（body: settings 字段 + `voice`；若 `docId` 就绪则绑定）→ `{session, provider, mock}`；今日预算已达上限返回 **HTTP 402** `{error, code:"budget_exceeded"}` |
 | `POST /api/sessions/:id/end` | 结束指定活跃会话（触发评估落库）→ `{ok:true}` |
 | `GET /api/sessions?limit=30&offset=0&q=` | 历史分页/搜索（`limit` 1..200，默认 30；`q` 匹配语言/等级/场景/模型/首句）→ `{sessions, total, limit, offset, hasMore}`；每条含轮数、平均分、评估概要 |
@@ -311,12 +310,12 @@ npm run test:browser      # Playwright 冒烟（mock 模式端到端跑通页面
 npm run eval-levels       # 真实 API 的评估质量自检（需 Key，约几分钱；验证不同级别区分度）
 ```
 
-- `npm test`（node:test，全部通过）：当前 52 个用例（以实际运行输出为准，后续可能增加），测试文件：
+- `npm test`（node:test，全部通过）：当前 53 个用例（以实际运行输出为准，后续可能增加），测试文件：
   - `tests/unit.test.js`：提示构建（水平契约、西语/英语变体、脚手架）、目录完整性、费用估算（含缓存音频 token）、provider 解析（含 OpenCode Go → 本地语音）、Go 请求头、教练价格/报告解析、设置校验。
   - `tests/db.test.js`：设置校验与跨体系等级映射、文档/知识点/掌握度规则/覆盖度、会话/评估/定级/导出/清空、SQLite 版本化迁移（user_version=2、旧库幂等升级）、导入导出/回滚、历史分页搜索、`kp_embeddings` 读写、v0.6 语音设置与音色档案。
   - `tests/docs.test.js`：等级归一化、评价体系元数据（含 IELTS 各级别通过线）、指令含水平契约与知识点、教练载荷与解析、评估解析与模拟评估（全体系）、文档类型识别（PDF/DOCX/EPUB/PPTX/TXT/MD/SRT/VTT/音频）、EPUB/PPTX 解析、切块、知识点抽取合并、全局串行抽取队列与 `queued` 状态、音频 `/asr_file` 转写。
   - `tests/retrieval.test.js`：分词（拉丁字母/重音/CJK）、BM25 词法排序 + 掌握度优先 + 去重/限制、未配置 embedding 时的词法回退。
-  - `tests/eval.test.js`：语言（en/es/fr/ja）与变体完整性、7 套评价体系目录/量表/级别、`LEVEL_PROFILES` 一致性、法语/日语指令构建、`normalizeLevelCode`/`mapCefrLike` 跨语言 CEFR 映射。
+  - `tests/eval.test.js`：语言（仅 en/es）与变体完整性、5 套评价体系目录/量表/级别、`LEVEL_PROFILES` 一致性、`normalizeLevelCode`/`mapCefrLike` 跨语言 CEFR 映射。
   - `tests/ops.test.js`：敏感信息脱敏、日志文件写入/级别过滤/脱敏且不抛错、`loadConfig` 新字段（`logLevel` / `embedModel` / `sidecarAutostart`）。
   - `tests/recovery.test.js`：WAL 下 `backupTo` 生成含刚提交数据的快照；`recoverStaleExtractions` 重跑中断文档并让无分块文档明确失败。
   - `tests/e2e.test.js`：预算判定纯函数、起真实 HTTP 服务（mock 引擎）跑完设置 → 上传文档 → 建会话 → WS 对话（问候、两轮文字对话、教练、ping）→ 结束（评估 + session_ended + 连接关闭）→ 详情/列表/导出 → 定级 400 → 清空；另有每日预算硬限制（402 + `dailyBudgetUsd=0` 不限）端到端用例。
@@ -331,7 +330,7 @@ npm run eval-levels       # 真实 API 的评估质量自检（需 Key，约几�
 |---|---|
 | 实时语音引擎（OpenAI Realtime） | 已实现（`gpt-realtime-2.1-mini`，可切 `gpt-realtime-2.1`）；未实现 Gemini/Qwen/豆包/本地模型（`VoiceAdapter` 接口已预留） |
 | 文字教练层（轮末 ≤2 条纠错 + 口头 recast） | 已实现；`level_signal` / `kp_used` 扩展已实现 |
-| 评价体系 + 水平契约 + 评估 + 定级 + 评测脚本 | 已实现 7 套体系（IELTS / Cambridge / TOEFL iBT / DELE / SIELE / DELF-DALF / JLPT 口语准备度）、40 个级别；跨语言 CEFR 映射 |
+| 评价体系 + 水平契约 + 评估 + 定级 + 评测脚本 | 已实现 5 套体系（IELTS / Cambridge / TOEFL iBT / DELE / SIELE）、29 个级别；跨语言 CEFR 映射；v0.9.0 起界面仅保留 en/es 与默认体系（IELTS 6.0 / DELE A2） |
 | 文档上传与知识点巩固 | 已实现（PDF/DOCX/EPUB/PPTX/TXT/MD/SRT/VTT/音频，≤10MB，全局串行抽取队列，最终最多 80 知识点；知识点窗口 + BM25/可选 embedding 检索 + 掌握度 + 覆盖度） |
 | 前端 | 零构建原生 HTML/CSS/ES Modules，`web/app.js` 单行入口 + `web/js/*` 10 个模块（方案曾写 Vite+React，为降低本地运行门槛改为零构建） |
 | 多用户 / 登录 / 云同步 | 未实现（本地方案，单用户） |
@@ -404,7 +403,7 @@ D:\_APP\_program-LingoPal\
 │     ├─ docs.js       学习文档、上传、进度与队列状态
 │     ├─ history.js    历史列表、搜索/分页、备份导出导入
 │     ├─ session.js    会话生命周期、WS 消息、结束面板
-│     ├─ setup.js      设置、评价体系与等级校验/映射
+│     ├─ setup.js      语言切换、音色/文档渲染
 │     └─ main.js       初始化与事件绑定
 ├─ voice/              本地语音 sidecar（Python）
 │  ├─ msvcrt/          新版 MSVC 运行库（修复旧系统 torch/onnxruntime 加载失败）
@@ -432,7 +431,7 @@ D:\_APP\_program-LingoPal\
 
 - 接入其他实时语音引擎（Gemini Live / Qwen-Omni / 豆包 / 本地 Whisper+LLM）：实现 `VoiceAdapter` 即可。
 - 语音：本地更强的 TTS（CosyVoice / Fish Speech）、音素级发音评分、真流式 ASR（边说边识别）、XTTS 微调的稳定性与质量优化。
-- 长期学习报告（周/月趋势、知识点复习提醒）、更多评价体系（目前已 7 套）、口音/发音专项评分（需额外 ASR 音素级能力）。
+- 长期学习报告（周/月趋势、知识点复习提醒）、更多语言/评价体系扩展接口、口音/发音专项评分（需额外 ASR 音素级能力）。
 - 语义检索：支持本地 embedding 模型与向量索引；导出 Anki 词卡、文档上传后自动生成练习题、多设备同步。
 
 ## 10. 健壮性与安全加固（v0.7.0）
@@ -470,6 +469,13 @@ D:\_APP\_program-LingoPal\
 - 全部关键路径有 `node --check` + `python -m py_compile` + `npm test`（node:test，当前 53 个用例）+ `npm run test:browser`（Playwright + 系统 Edge）覆盖。
 
 ## 11. 更新日志
+
+### v0.9.0（配置极简）
+- **界面只保留两项配置**：练习语言（English / Español）与音色（语音合成引擎 + 本地音色 + 音色库 + 试听 + 巩固文档选择）。移除：口音/变体、评价体系、我的水平、教学模式、场景、单次时长、语速、对话模型、静音判定、语音输出模式、自动打断。
+- **后端强制默认**：`en → en-US / ielts / ielts-6.0`，`es → es-ES / dele / dele-a2`；`variant/evalSystem/level` 由语言固定；`scenario=free_talk`、`mode=immersion`、`sessionMinutes=15`、`speed=1`、`voice=marin`、`llmModel=""`（用 `.env` `LLM_MODEL`）、`vadSilenceMs=350`、`ttsMode=whole`、`bargeIn=off`。
+- **语言精简**：`LANGS` 仅 en / es；删除法语、日语 prompt/TTS/测试支持；`EVAL_SYSTEMS` 删除 DELF/DALF 与 JLPT（保留内部 5 套）；`LEVEL_PROFILES` 29 个。
+- **文档**：功能保持（PDF/DOCX/EPUB/PPTX/TXT/MD/SRT/VTT 与音频转写）；上传入口保留。
+- **测试**：`npm test` 53 个用例全部通过；`tests/browser.smoke.mjs` 更新为验证「仅剩余语言按钮 2 个 + 引擎/音色选择，旧控件全部消失」。
 
 ### v0.8.1（稳定性修复 P+Q：防卡顿 / 防假打断 / sidecar 单实例）
 - **sidecar 单实例**：`VoiceHTTPServer` 关闭 `allow_reuse_address`，Windows 下 `SO_EXCLUSIVEADDRUSE` 独占绑定 8178；重复启动直接退出（码 0）并提示 `another sidecar instance is already running`。修复此前双实例同时加载模型（显存 5.9/6.1GB）导致的语音卡顿/失败。

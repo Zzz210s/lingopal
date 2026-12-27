@@ -120,10 +120,10 @@ test("e2e: mock voice session, settings, history, export, docs", async () => {
 
     const meta = await (await fetch(`${base}/api/meta`)).json();
     assert.equal(meta.provider, "mock");
-    assert.equal(meta.version, "0.8.0");
+    assert.equal(meta.version, "0.9.0");
     assert.deepEqual(
       meta.systems.map((s) => s.id).sort(),
-      ["cambridge", "dele", "delf", "ielts", "jlpt", "siele", "toefl"],
+      ["cambridge", "dele", "ielts", "siele", "toefl"],
     );
     assert.equal(typeof meta.today.budgetExceeded, "boolean");
     assert.equal(meta.today.dailyBudgetUsd, meta.settings.dailyBudgetUsd);
@@ -156,6 +156,9 @@ test("e2e: mock voice session, settings, history, export, docs", async () => {
     const settings = await put.json();
     assert.equal(settings.evalSystem, "dele");
     assert.equal(settings.level, "dele-a2");
+    assert.equal(settings.scenario, "free_talk", "场景不再可配置");
+    assert.equal(settings.mode, "immersion");
+    assert.equal(settings.sessionMinutes, 15);
 
     // Document upload: mock provider → fails cleanly without an API key
     const docRes = await fetch(`${base}/api/docs?name=unit1.txt&title=Unit%201`, {

@@ -16,14 +16,12 @@ import {
 const LANGS_BY_KEY = {
   en: ["ielts", "cambridge", "toefl"],
   es: ["dele", "siele"],
-  fr: ["delf"],
-  ja: ["jlpt"],
 };
 
-test("langs: en/es/fr/ja are all present with coherent variants", () => {
-  assert.deepEqual(Object.keys(LANGS).sort(), ["en", "es", "fr", "ja"]);
+test("langs: only en/es are present with coherent variants", () => {
+  assert.deepEqual(Object.keys(LANGS).sort(), ["en", "es"]);
 
-  for (const code of ["en", "es", "fr", "ja"]) {
+  for (const code of ["en", "es"]) {
     const lang = LANGS[code];
     assert.ok(lang, `${code} exists`);
     assert.equal(lang.code, code);
@@ -35,23 +33,9 @@ test("langs: en/es/fr/ja are all present with coherent variants", () => {
     }
   }
 
-  assert.equal(LANGS.fr.name, "French");
-  assert.equal(LANGS.fr.native, "Français");
-  assert.equal(LANGS.fr.defaultVariant, "fr-FR");
-  assert.deepEqual(LANGS.fr.variants.map((v) => v.code), ["fr-FR"]);
-  assert.equal(LANGS.fr.variants[0].label, "法国标准法语");
-
-  assert.equal(LANGS.ja.name, "Japanese");
-  assert.equal(LANGS.ja.native, "日本語");
-  assert.equal(LANGS.ja.defaultVariant, "ja-JP");
-  assert.deepEqual(LANGS.ja.variants.map((v) => v.code), ["ja-JP"]);
-  assert.equal(LANGS.ja.variants[0].label, "标准东京日语");
-
-  // Legacy constants and en/es data stay intact.
-  assert.deepEqual(LEVELS, ["A1", "A2", "B1", "B2", "C1", "C2"]);
   assert.equal(LANGS.es.defaultVariant, "es-ES");
-  assert.ok(LANGS.es.variants.some((v) => v.code === "es-MX"));
   assert.equal(LANGS.en.defaultVariant, "en-US");
+  assert.deepEqual(LEVELS, ["A1", "A2", "B1", "B2", "C1", "C2"]);
 });
 
 test("systemsForLang maps every language to its evaluation systems", () => {
@@ -67,8 +51,6 @@ test("evaluation systems: catalogue fields, scales and levels", () => {
     toefl: { scaleMax: 30, scaleStep: 1, passThreshold: 20 },
     dele: { scaleMax: 3, scaleStep: 0.25, passThreshold: 2 },
     siele: { scaleMax: 250, scaleStep: 1, passThreshold: 125 },
-    delf: { scaleMax: 25, scaleStep: 0.5, passThreshold: 12.5 },
-    jlpt: { scaleMax: 5, scaleStep: 0.5, passThreshold: 3 },
   };
 
   assert.deepEqual(Object.keys(EVAL_SYSTEMS).sort(), Object.keys(expectedScales).sort());
@@ -90,12 +72,9 @@ test("evaluation systems: catalogue fields, scales and levels", () => {
     );
   }
 
-  assert.match(EVAL_SYSTEMS.jlpt.noteZh, /没有口语/);
   assert.match(EVAL_SYSTEMS.siele.noteZh, /没有官方及格线/);
   assert.equal(EVAL_SYSTEMS.toefl.criteria.map((c) => c.key).join(","), "topic_development,delivery,language_use");
   assert.equal(EVAL_SYSTEMS.siele.criteria.map((c) => c.key).join(","), "coherencia,fluidez,correccion,alcance");
-  assert.equal(EVAL_SYSTEMS.delf.criteria.map((c) => c.key).join(","), "coherence,lexical_range,grammar_accuracy,pronunciation");
-  assert.equal(EVAL_SYSTEMS.jlpt.criteria.map((c) => c.key).join(","), "fluency_coherence,vocabulary,grammar,pronunciation");
 });
 
 test("level profiles: complete, consistent with systems, and no orphan codes", () => {
@@ -152,36 +131,21 @@ test("level profiles: complete, consistent with systems, and no orphan codes", (
   // Representative level thresholds.
   assert.equal(LEVEL_PROFILES["toefl-20"].passRule.threshold, 20);
   assert.equal(LEVEL_PROFILES["siele-b1"].passRule.threshold, 125);
-  assert.equal(LEVEL_PROFILES["delf-b1"].passRule.threshold, 12.5);
-  assert.equal(LEVEL_PROFILES["jlpt-n3"].passRule.threshold, 3);
+  assert.equal(LEVEL_PROFILES["dele-b1"].passRule.threshold, 2);
 });
 
-test("buildInstructions handles French and Japanese levels without hardcoded en/es wording", () => {
-  const fr = buildInstructions({
-    targetLang: "fr",
-    variant: "fr-FR",
-    level: "delf-b1",
+test("buildInstructions covers English and Spanish levels/variants", () => {
+  const es = buildInstructions({
+    targetLang: "es",
+    variant: "es-ES",
+    level: "dele-b1",
     scenario: "cafe",
     mode: "immersion",
   });
-  assert.match(fr, /delf-b1/);
-  assert.match(fr, /DELF B1/);
-  assert.match(fr, /French/);
-  assert.match(fr, /Level contract/);
-  assert.doesNotMatch(fr, /target language is Spanish/);
-
-  const ja = buildInstructions({
-    targetLang: "ja",
-    variant: "ja-JP",
-    level: "jlpt-n3",
-    scenario: "job_interview",
-    mode: "scaffold",
-  });
-  assert.match(ja, /jlpt-n3/);
-  assert.match(ja, /JLPT N3/);
-  assert.match(ja, /Japanese/);
-  assert.match(ja, /Level contract/);
-  assert.doesNotMatch(ja, /target language is Spanish/);
+  assert.match(es, /dele-b1/);
+  assert.match(es, /DELE B1/);
+  assert.match(es, /Spanish/);
+  assert.match(es, /Level contract/);
 
   const toefl = buildInstructions({
     targetLang: "en",
@@ -194,49 +158,29 @@ test("buildInstructions handles French and Japanese levels without hardcoded en/
   assert.match(toefl, /TOEFL iBT 24/);
 });
 
-test("normalizeLevelCode / mapCefrLike cross-language CEFR mapping and fallbacks", () => {
+test("normalizeLevelCode / mapCefrLike CEFR mapping and fallbacks (en/es)", () => {
   // Native level codes stay valid.
-  assert.equal(normalizeLevelCode("fr", "delf-b1"), "delf-b1");
-  assert.equal(normalizeLevelCode("ja", "jlpt-n3"), "jlpt-n3");
   assert.equal(normalizeLevelCode("en", "toefl-20"), "toefl-20");
   assert.equal(normalizeLevelCode("es", "siele-b1"), "siele-b1");
   assert.equal(evalSystemForLevel("toefl-24"), "toefl");
   assert.equal(evalSystemForLevel("siele-c1"), "siele");
-  assert.equal(evalSystemForLevel("delf-b2"), "delf");
-  assert.equal(evalSystemForLevel("dalf-c1"), "delf");
-  assert.equal(evalSystemForLevel("jlpt-n2"), "jlpt");
   assert.equal(evalSystemForLevel("not-a-level"), null);
 
-  // Legacy CEFR codes map into the target language's default system.
-  assert.equal(normalizeLevelCode("fr", "B1"), "delf-b1");
-  assert.equal(normalizeLevelCode("fr", "C1"), "dalf-c1");
-  assert.equal(normalizeLevelCode("ja", "B1"), "jlpt-n3");
-  assert.equal(normalizeLevelCode("ja", "C1"), "jlpt-n1");
+  // Legacy CEFR codes map into the target language's system.
   assert.equal(normalizeLevelCode("en", "B2", "toefl"), "toefl-20");
   assert.equal(normalizeLevelCode("es", "B1", "siele"), "siele-b1");
 
   // Cross-language / cross-system mapping through CEFR.
   assert.equal(normalizeLevelCode("en", "ielts-6.0"), "ielts-6.0");
-  assert.equal(normalizeLevelCode("fr", "ielts-6.0"), "delf-b2");
-  assert.equal(normalizeLevelCode("ja", "ielts-6.0"), "jlpt-n2");
-  assert.equal(normalizeLevelCode("fr", "jlpt-n3"), "delf-b1");
-  assert.equal(normalizeLevelCode("ja", "delf-b1"), "jlpt-n3");
   assert.equal(normalizeLevelCode("en", "dele-b1"), "ielts-5.0");
-  assert.equal(normalizeLevelCode("en", "jlpt-n3"), "ielts-5.0");
   assert.equal(normalizeLevelCode("es", "ielts-7.0"), "dele-c1");
-  assert.equal(normalizeLevelCode("fr", "delf-b1", "jlpt"), "delf-b1", "invalid system for language is ignored");
-  assert.equal(resolveLevelProfile("fr", "ielts-6.0").code, "delf-b2");
-  assert.equal(resolveLevelProfile("ja", "jlpt-n3").code, "jlpt-n3");
 
   // Invalid codes fall back to the first level of the requested system.
-  assert.equal(normalizeLevelCode("fr", "garbage"), "delf-a1");
-  assert.equal(normalizeLevelCode("ja", "garbage"), "jlpt-n5");
   assert.equal(normalizeLevelCode("en", "garbage", "toefl"), "toefl-14");
   assert.equal(normalizeLevelCode("en", "garbage", "ielts"), "ielts-4.5");
   assert.equal(normalizeLevelCode("es", "garbage", "siele"), "siele-a1");
   assert.equal(normalizeLevelCode("es", "garbage", "dele"), "dele-a1");
 
-  // Legacy en/es behavior remains when no explicit system is supplied.
   assert.equal(normalizeLevelCode("es", "A2"), "dele-a2");
   assert.equal(normalizeLevelCode("es", "garbage"), "dele-a2");
   assert.equal(normalizeLevelCode("en", "B2"), "ielts-6.0");

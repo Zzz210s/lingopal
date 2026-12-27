@@ -42,7 +42,7 @@ import { textHeaders } from "./config.ts";
 const cfg = loadConfig();
 const provider = resolveProvider(cfg);
 const webDir = path.join(ROOT, "web");
-const VERSION = "0.8.1";
+const VERSION = "0.9.0";
 const DATA_DIR = path.join(ROOT, "data");
 const VOICES_DIR = path.join(DATA_DIR, "voices");
 const BACKUPS_DIR = path.join(DATA_DIR, "backups");

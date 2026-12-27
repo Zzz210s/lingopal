@@ -1,6 +1,6 @@
 {
   "name": "lingopal",
-  "version": "0.8.1",
+  "version": "0.9.0",
   "private": true,
   "type": "module",
   "description": "Local AI voice tutor for practicing English & Spanish (OpenAI Realtime).",
