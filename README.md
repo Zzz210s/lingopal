@@ -264,16 +264,12 @@ EXTRACT_MODEL=gpt-5.6-luna
 | `GET /api/docs/:id` | 文档详情（含 `coverage`, `chunk_count`, `kps`） |
 | `DELETE /api/docs/:id` | 删除文档及其知识点 |
 | `POST /api/docs/:id/retry` | 重试抽取 |
-| `GET /api/voices` | 本地 sidecar 健康与音色列表 |
-| `GET /api/models` | 文字层可用模型列表（`?refresh=1` 强制刷新） |
 | `POST /api/tts` | 文本转语音（返回 `audio/pcm`，使用当前引擎/音色） |
 | `GET /api/voice-profiles` · `POST /api/voice-profiles` · `DELETE /api/voice-profiles/:id` · `POST /api/voice-profiles/:id/train` | XTTS 克隆/训练音色档案管理与训练任务 |
-| `POST /api/placement` | 定级自测（body: `{targetLang, evalSystem, transcript}` 或 `{sessionId}`；需真实 Key）→ `{placement, costUsd}` |
 | `GET /api/vocab` | 词汇本 |
 | `GET /api/export` | 导出全部数据 JSON（`export_version: 2`、`schema_version: 2`，含 settings、sessions、turns、coaches、vocab、docs、doc_chunks、kp、kp_state、assessments、placements、voice_profiles 等；向量缓存 `kp_embeddings` 不导出） |
 | `POST /api/import` | 导入备份（JSON body ≤50MB）：校验后先用 SQLite `VACUUM INTO` 把当前 DB 备份为一致性快照 `data/backups/app-<时间戳>.db`（含 WAL 中刚提交的数据），再在事务中合并导入 → `{ok, imported, backup}`；导入后若 `activeDocId` 指向不存在的文档会清空；有活跃会话/文档任务时 409 |
 | `POST /api/data/clear` | `{scope:"sessions"}` 清会话与评估（保留词汇/文档）；`{scope:"all"}` 清空全部（含文档与知识点） |
-| `GET /api/coach-prompts` | 返回当前教练/转写/评估/抽取模型信息 |
 | `GET /ws/voice?sessionId=` | WebSocket 升级（`Sec-WebSocket-Protocol: lingopal` 可选） |
 
 ### 数据表（SQLite，`data/app.db`）

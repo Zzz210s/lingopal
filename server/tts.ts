@@ -29,7 +29,6 @@ export interface SidecarHealth {
   };
 }
 
-export const SIDECAR_TIMEOUT_MS = 8000;
 export const SIDECAR_TTS_TIMEOUT_MS = 60000;
 export const SIDECAR_ASR_TIMEOUT_MS = 90000;
 const MAX_JSON_BYTES = 2 * 1024 * 1024;

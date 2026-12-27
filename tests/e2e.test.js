@@ -131,10 +131,8 @@ test("e2e: mock voice session, settings, history, export, docs", async () => {
     assert.ok(meta.docsQueue && Array.isArray(meta.docsQueue.queued));
     assert.ok(meta.systems.every((s) => Array.isArray(s.levels) && s.levels.length >= 5));
     assert.ok(Array.isArray(meta.langs));
-    assert.ok(meta.langs.every((l) => Array.isArray(l.systems)));
     assert.ok(Array.isArray(meta.voices));
     assert.ok(Array.isArray(meta.scenarios));
-    assert.ok(Array.isArray(meta.levels));
 
     // Settings: eval system + level validation (unknown/foreign levels are mapped, never trusted raw)
     const mapped = await fetch(`${base}/api/settings`, {
@@ -319,15 +317,6 @@ test("e2e: mock voice session, settings, history, export, docs", async () => {
         fs.rmSync(path.join(ROOT, imported.backup), { force: true });
       } catch {}
     }
-
-    // Placement without a key → clean 400
-    const pl = await fetch(`${base}/api/placement`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ targetLang: "en", evalSystem: "ielts", transcript: [{ role: "user", text: "I like coffee." }] }),
-    });
-    assert.equal(pl.status, 400);
-    assert.match((await pl.json()).error, /OPENAI_API_KEY/);
 
     // Document fails cleanly in mock mode → retry + delete
     const docs = await (await fetch(`${base}/api/docs`)).json();

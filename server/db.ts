@@ -3,15 +3,7 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { ROOT } from "./config.ts";
-import {
-  LANGS,
-  SCENARIOS,
-  LEVEL_PROFILES,
-  EVAL_SYSTEMS,
-  systemsForLang,
-  normalizeLevelCode,
-  type EvalSystem,
-} from "./prompt.ts";
+import { LANGS, LEVEL_PROFILES, type EvalSystem } from "./prompt.ts";
 
 export interface Settings {
   targetLang: string;
@@ -124,19 +116,6 @@ export interface KpRow {
   level_hint: string;
   source_chunk_idx: number | null;
   source_quote: string;
-}
-
-export interface KpStateRow {
-  kp_id: number;
-  doc_id: string;
-  status: number;
-  exposures: number;
-  attempts: number;
-  productions: number;
-  last_seen: string | null;
-  last_ok: number | null;
-  sessions_seen: string;
-  next_review: string | null;
 }
 
 export interface KpWithState extends KpRow {
@@ -451,28 +430,18 @@ export function defaultSettings(cfgVoice: string, cfgSpeed: number): Settings {
   };
 }
 
-function systemsOf(lang: string): EvalSystem[] {
-  return systemsForLang(lang as any) as EvalSystem[];
-}
-
-function firstLevelOf(system: string): string | null {
-  const info = (EVAL_SYSTEMS as Record<string, { levels?: string[] } | undefined>)[system];
-  const first = info?.levels?.[0];
-  return typeof first === "string" && first ? first : null;
-}
-
-/** Make sure evalSystem/level/variant are coherent with targetLang (also migrates legacy CEFR values). */
+/** 以「练习语言 + 音色」为准规范化设置；其余隐藏项统一使用固定默认值。 */
 export function coerceSettings(s: Settings): Settings {
   const out: Settings = { ...s };
   if (!LANGS[out.targetLang]) out.targetLang = "es";
   const ld = LANG_DEFAULTS[out.targetLang] || LANG_DEFAULTS.es;
-  const langDef = LANGS[out.targetLang];
-  if (!langDef.variants.some((v) => v.code === out.variant)) out.variant = langDef.defaultVariant;
   if (typeof out.activeDocId !== "string") out.activeDocId = "";
   if (!["kokoro", "edge", "xtts"].includes(out.ttsEngine)) out.ttsEngine = "kokoro";
   if (typeof out.ttsVoice !== "string") out.ttsVoice = "";
-  if (typeof out.llmModel !== "string") out.llmModel = "";
   if (typeof out.voiceProfileId !== "string") out.voiceProfileId = "";
+  if (typeof out.voice !== "string" || !/^[a-zA-Z0-9_-]{2,30}$/.test(out.voice)) out.voice = "marin";
+  if (typeof out.dailyMinutes !== "number" || !Number.isFinite(out.dailyMinutes)) out.dailyMinutes = 30;
+  if (typeof out.dailyBudgetUsd !== "number" || !Number.isFinite(out.dailyBudgetUsd)) out.dailyBudgetUsd = 3;
   // v0.9：除「练习语言 + 音色」外，其余选项不再对外配置，统一使用固定默认值。
   out.variant = ld.variant;
   out.evalSystem = ld.evalSystem;
@@ -481,7 +450,6 @@ export function coerceSettings(s: Settings): Settings {
   out.mode = "immersion";
   out.speed = 1;
   out.sessionMinutes = 15;
-  out.voice = "marin";
   out.llmModel = "";
   out.vadSilenceMs = 350;
   out.ttsMode = "whole";
@@ -503,90 +471,31 @@ export function getSettings(defaults: Settings): Settings {
   return coerceSettings(out);
 }
 
-const ALLOWED_MODES = ["immersion", "scaffold"];
-
+/** 只接受「练习语言 + 音色」与文档/每日限额（API 兼容）；其余字段一律忽略并回落到固定默认值。 */
 export function validateSettingsPatch(patch: Record<string, unknown>, base: Settings): Settings {
   const out: Settings = { ...base };
   const num = (v: unknown, min: number, max: number): number | null => {
     const n = Number(v);
     return Number.isFinite(n) && n >= min && n <= max ? n : null;
   };
-  if (typeof patch.targetLang === "string" && LANGS[patch.targetLang]) {
-    if (patch.targetLang !== out.targetLang) {
-      const ld = LANG_DEFAULTS[patch.targetLang] || LANG_DEFAULTS.es;
-      out.evalSystem = ld.evalSystem;
-      out.level = ld.level;
-      out.variant = ld.variant;
-    }
-    out.targetLang = patch.targetLang;
-  }
-  const ld = LANG_DEFAULTS[out.targetLang] || LANG_DEFAULTS.es;
-  const systems = systemsOf(out.targetLang);
-  if (typeof patch.evalSystem === "string" && systems.includes(patch.evalSystem as EvalSystem)) {
-    out.evalSystem = patch.evalSystem as EvalSystem;
-    const prof = LEVEL_PROFILES[out.level];
-    if (!prof || prof.system !== out.evalSystem) {
-      out.level = normalizeLevelCode(out.targetLang as any, prof?.cefr ?? out.level, out.evalSystem);
-    }
-  } else if (!systems.includes(out.evalSystem)) {
-    out.evalSystem = ld.evalSystem;
-    if (!LEVEL_PROFILES[out.level] || LEVEL_PROFILES[out.level].system !== out.evalSystem) out.level = ld.level;
-  }
-  if (typeof patch.level === "string") {
-    const raw = patch.level.trim();
-    const prof = LEVEL_PROFILES[raw];
-    if (prof && systems.includes(prof.system as EvalSystem)) {
-      out.level = prof.code;
-      out.evalSystem = prof.system as EvalSystem;
-    } else {
-      // Legacy CEFR value or unknown: map to the current system.
-      let mapped = normalizeLevelCode(out.targetLang as any, raw, out.evalSystem);
-      const p2 = LEVEL_PROFILES[mapped];
-      if (p2 && systems.includes(p2.system as EvalSystem)) {
-        out.level = mapped;
-        out.evalSystem = p2.system as EvalSystem;
-      } else {
-        const first = firstLevelOf(out.evalSystem);
-        if (first) out.level = first;
-      }
-    }
-  }
-  const langDef = LANGS[out.targetLang];
-  if (typeof patch.variant === "string" && langDef.variants.some((v) => v.code === patch.variant)) {
-    out.variant = patch.variant;
-  }
-  // Keep the variant valid for the (possibly switched) language.
-  if (!langDef.variants.some((v) => v.code === out.variant)) out.variant = langDef.defaultVariant;
-  if (typeof patch.scenario === "string" && SCENARIOS.some((s) => s.id === patch.scenario)) out.scenario = patch.scenario;
-  if (typeof patch.mode === "string" && ALLOWED_MODES.includes(patch.mode)) out.mode = patch.mode as Settings["mode"];
+  if (typeof patch.targetLang === "string" && LANGS[patch.targetLang]) out.targetLang = patch.targetLang;
   if (typeof patch.voice === "string" && /^[a-zA-Z0-9_-]{2,30}$/.test(patch.voice)) out.voice = patch.voice;
-  const sp = num(patch.speed, 0.25, 1.5);
-  if (sp !== null) out.speed = sp;
-  const sm = num(patch.sessionMinutes, 1, 50);
-  if (sm !== null) out.sessionMinutes = Math.round(sm);
-  const dm = num(patch.dailyMinutes, 1, 600);
-  if (dm !== null) out.dailyMinutes = Math.round(dm);
-  const budget = num(patch.dailyBudgetUsd, 0, 1000);
-  if (budget !== null) out.dailyBudgetUsd = budget;
-  if (typeof patch.activeDocId === "string") {
-    const id = patch.activeDocId.trim();
-    if (id === "" || /^[A-Za-z0-9-]{1,64}$/.test(id)) out.activeDocId = id;
-  }
   if (typeof patch.ttsEngine === "string" && ["kokoro", "edge", "xtts"].includes(patch.ttsEngine)) {
     out.ttsEngine = patch.ttsEngine;
   }
   if (typeof patch.ttsVoice === "string" && patch.ttsVoice.length <= 80) out.ttsVoice = patch.ttsVoice.trim();
-  if (typeof patch.llmModel === "string" && /^[a-zA-Z0-9._:-]{0,80}$/.test(patch.llmModel.trim())) {
-    out.llmModel = patch.llmModel.trim();
-  }
   if (typeof patch.voiceProfileId === "string") {
     const id = patch.voiceProfileId.trim();
     if (id === "" || /^[A-Za-z0-9-]{1,64}$/.test(id)) out.voiceProfileId = id;
   }
-  const vad = num(patch.vadSilenceMs, 150, 1500);
-  if (vad !== null) out.vadSilenceMs = Math.round(vad);
-  if (patch.ttsMode === "whole" || patch.ttsMode === "stream") out.ttsMode = patch.ttsMode;
-  if (patch.bargeIn === "off" || patch.bargeIn === "auto") out.bargeIn = patch.bargeIn;
+  if (typeof patch.activeDocId === "string") {
+    const id = patch.activeDocId.trim();
+    if (id === "" || /^[A-Za-z0-9-]{1,64}$/.test(id)) out.activeDocId = id;
+  }
+  const dm = num(patch.dailyMinutes, 1, 600);
+  if (dm !== null) out.dailyMinutes = Math.round(dm);
+  const budget = num(patch.dailyBudgetUsd, 0, 1000);
+  if (budget !== null) out.dailyBudgetUsd = budget;
   return coerceSettings(out);
 }
 

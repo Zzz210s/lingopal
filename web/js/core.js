@@ -67,8 +67,8 @@ export function esc(s) {
     .replaceAll(">", "&gt;")
     .replaceAll('"', "&quot;");
 }
-const LANG_FLAG_FALLBACK = { en: "EN", es: "ES", fr: "FR", ja: "JA" };
-const LANG_NAME_FALLBACK = { en: "English", es: "Español", fr: "Français", ja: "日本語" };
+const LANG_FLAG_FALLBACK = { en: "EN", es: "ES" };
+const LANG_NAME_FALLBACK = { en: "English", es: "Español" };
 export function flagOf(lang) {
   const l = state.meta?.langs?.find((x) => x.code === lang);
   return l?.flag || LANG_FLAG_FALLBACK[lang] || (l?.code ? String(l.code).toUpperCase() : String(lang || "").toUpperCase());

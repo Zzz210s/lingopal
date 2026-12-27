@@ -8,14 +8,9 @@ import * as db from "./db.ts";
 import {
   LANGS,
   SCENARIOS,
-  LEVELS,
   EVAL_SYSTEMS,
   LEVEL_PROFILES,
-  systemsForLang,
   resolveLevelProfile,
-  evalSystemForLevel,
-  type EvalSystem,
-  type LangCode,
 } from "./prompt.ts";
 import {
   handleVoiceConnection,
@@ -26,7 +21,6 @@ import {
   activeVoiceCount,
 } from "./hub.ts";
 import { chunkText, detectKind, parseDocument, startExtraction, getQueueState, recoverStaleExtractions } from "./docs.ts";
-import { runPlacement } from "./assess.ts";
 import { isBudgetExceeded, budgetMessage } from "./budget.ts";
 import { log, logError } from "./logger.ts";
 import {
@@ -61,37 +55,6 @@ async function getSidecarVoices(force = false): Promise<unknown> {
   const value = await sidecarVoices(cfg.voiceSidecarUrl);
   if (value) voicesCache = { at: Date.now(), value };
   return value;
-}
-let modelsCache: { at: number; value: string[] } = { at: 0, value: [] };
-let modelsRefreshAt = 0;
-async function getLlmModels(force = false): Promise<string[]> {
-  if (!cfg.openaiApiKey) return [];
-  const fresh = modelsCache.value.length > 0 && Date.now() - modelsCache.at < 120000;
-  if (!force && fresh) return modelsCache.value;
-  if (force && fresh && Date.now() - modelsRefreshAt < 5000) return modelsCache.value;
-  modelsRefreshAt = Date.now();
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 4000);
-  try {
-    const res = await fetch(`${cfg.openaiBaseUrl}/models`, {
-      headers: textHeaders(cfg),
-      signal: ctrl.signal,
-    });
-    if (!res.ok) return modelsCache.value;
-    const data: any = await res.json();
-    const list: any[] = Array.isArray(data?.data) ? data.data : [];
-    const names = list
-      .filter((m) => !m?.type || m.type === "chat")
-      .map((m) => String(m?.id || ""))
-      .filter(Boolean)
-      .sort();
-    if (names.length) modelsCache = { at: Date.now(), value: names };
-    return names.length ? names : modelsCache.value;
-  } catch {
-    return modelsCache.value;
-  } finally {
-    clearTimeout(timer);
-  }
 }
 let sidecarSpawnAttempted = false;
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
@@ -286,7 +249,6 @@ async function meta() {
   const health = await getSidecarHealth();
   const settings = db.getSettings(defaults);
   const voices = await getSidecarVoices();
-  const llmModels = await getLlmModels();
   return {
     version: VERSION,
     provider,
@@ -315,7 +277,6 @@ async function meta() {
       ttsVoice: settings.ttsVoice || cfg.ttsVoice,
       voices: voices || null,
       engines: ["kokoro", "edge", "xtts"],
-      llmModels,
       llmModelDefault: cfg.llmModel,
     },
     voices: VOICES,
@@ -325,12 +286,10 @@ async function meta() {
       native: l.native,
       defaultVariant: l.defaultVariant,
       variants: l.variants.map((v) => ({ code: v.code, label: v.label })),
-      systems: systemsForLang(l.code),
     })),
     systems: Object.values(EVAL_SYSTEMS),
     levelProfiles: LEVEL_PROFILES,
     scenarios: SCENARIOS,
-    levels: LEVELS,
     settings,
     docs: db.listDocs(),
     docsQueue: getQueueState(),
@@ -362,15 +321,6 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 200, await meta());
       }
       /* ---------------- local voice (sidecar) ---------------- */
-      if (method === "GET" && pathname === "/api/voices") {
-        const health = await getSidecarHealth(true);
-        const voices = await getSidecarVoices(true);
-        return sendJson(res, 200, { available: Boolean(health?.ok), voices: voices || null, health });
-      }
-      if (method === "GET" && pathname === "/api/models") {
-        const force = u.searchParams.get("refresh") === "1";
-        return sendJson(res, 200, { models: await getLlmModels(force), defaultModel: cfg.coachModel });
-      }
       if (method === "POST" && pathname === "/api/tts") {
         const body = await readJson(req, 200_000);
         const text = String(body.text || "").trim().slice(0, 2000);
@@ -701,38 +651,6 @@ const server = http.createServer(async (req, res) => {
         startExtraction(doc.id, cfg);
         return sendJson(res, 200, { ok: true, doc: db.getDocRow(doc.id) });
       }
-      /* ---------------- placement ---------------- */
-      if (method === "POST" && pathname === "/api/placement") {
-        if (!cfg.openaiApiKey) return sendJson(res, 400, { error: "未配置 OPENAI_API_KEY：无法进行定级评估" });
-        const body = await readJson(req);
-        let transcript: { role: string; text: string }[] = [];
-        let lang: LangCode = "en";
-        let system: EvalSystem = "ielts";
-        if (typeof body.sessionId === "string") {
-          const detail = db.getSessionDetail(body.sessionId);
-          if (!detail) return sendJson(res, 404, { error: "session not found" });
-          transcript = detail.turns.map((t) => ({ role: t.role, text: t.text }));
-          lang = (detail.target_lang in LANGS ? detail.target_lang : "en") as LangCode;
-          system = (detail.eval_system as EvalSystem) || (evalSystemForLevel(detail.level) as EvalSystem) || systemsForLang(lang)[0];
-        } else {
-          lang = (typeof body.targetLang === "string" && body.targetLang in LANGS ? body.targetLang : "en") as LangCode;
-          const sys = String(body.evalSystem || "");
-          if (systemsForLang(lang).includes(sys as EvalSystem)) system = sys as EvalSystem;
-          else system = systemsForLang(lang)[0];
-          const raw = Array.isArray(body.transcript) ? body.transcript : [];
-          transcript = raw
-            .filter((t: any) => t && typeof t.text === "string")
-            .map((t: any) => ({ role: t.role === "assistant" ? "assistant" : "user", text: t.text.slice(0, 1000) }));
-        }
-        try {
-          const result = await runPlacement(transcript, lang, system, cfg, typeof body.sessionId === "string" ? body.sessionId : null);
-          if (result.costUsd > 0 && typeof body.sessionId === "string") db.addCost(body.sessionId, result.costUsd);
-          return sendJson(res, 200, { placement: result.payload, costUsd: result.costUsd });
-        } catch (err) {
-          logError("http", err, { stage: "placement" });
-          return sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) });
-        }
-      }
       if (method === "GET" && pathname === "/api/vocab") {
         return sendJson(res, 200, { vocab: db.listVocab(500) });
       }
@@ -795,14 +713,6 @@ const server = http.createServer(async (req, res) => {
         if (body.scope === "all") db.clearAll();
         else db.clearSessionsOnly();
         return sendJson(res, 200, { ok: true });
-      }
-      if (method === "GET" && pathname === "/api/coach-prompts") {
-        return sendJson(res, 200, {
-          coachModel: cfg.coachModel,
-          transcribeModel: cfg.transcribeModel,
-          assessModel: cfg.assessModel,
-          extractModel: cfg.extractModel,
-        });
       }
       return sendJson(res, 404, { error: "not found" });
     }

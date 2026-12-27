@@ -113,13 +113,6 @@ LANG_NAMES = {
     "es": "Spanish",
     "en": "English",
     "zh": "Chinese",
-    "fr": "French",
-    "de": "German",
-    "ja": "Japanese",
-    "ko": "Korean",
-    "pt": "Portuguese",
-    "it": "Italian",
-    "ru": "Russian",
 }
 
 # Curated Edge neural voices (Microsoft, free, online).
@@ -127,12 +120,10 @@ EDGE_VOICES = {
     "es": ["es-ES-ElviraNeural", "es-ES-AlvaroNeural", "es-MX-DaliaNeural", "es-MX-JorgeNeural", "es-AR-ElenaNeural"],
     "en": ["en-US-AriaNeural", "en-US-GuyNeural", "en-GB-SoniaNeural", "en-GB-RyanNeural", "en-US-JennyNeural"],
     "zh": ["zh-CN-XiaoxiaoNeural", "zh-CN-YunxiNeural", "zh-CN-XiaoyiNeural", "zh-CN-YunyangNeural"],
-    "fr": ["fr-FR-DeniseNeural", "fr-FR-HenriNeural", "fr-FR-EloiseNeural", "fr-CA-SylvieNeural", "fr-CA-AntoineNeural"],
-    "ja": ["ja-JP-NanamiNeural", "ja-JP-KeitaNeural", "ja-JP-MayuNeural", "ja-JP-DaichiNeural", "ja-JP-AoiNeural"],
 }
 
 # kokoro-onnx v1.0 lang codes (espeak-ng): en-us, es, fr-fr, ja, zh-cn ...
-KOKORO_LANG = {"es": "es", "en": "en-us", "zh": "zh-cn", "fr": "fr-fr", "ja": "ja"}
+KOKORO_LANG = {"es": "es", "en": "en-us", "zh": "zh-cn"}
 
 _state_lock = threading.Lock()
 _asr_lock = threading.Lock()
@@ -424,7 +415,7 @@ def kokoro_tts(text: str, voice: str, lang: str, speed: float) -> np.ndarray:
     voices = set(kokoro_voices())
     if voice not in voices:
         # default voice per language prefix
-        prefix = {"es": "ef_", "en": "af_", "zh": "zf_", "fr": "ff_", "ja": "jf_"}.get((lang or "en").split("-")[0].lower(), "af_")
+        prefix = {"es": "ef_", "en": "af_", "zh": "zf_"}.get((lang or "en").split("-")[0].lower(), "af_")
         cand = [v for v in sorted(voices) if v.startswith(prefix)]
         voice = cand[0] if cand else (sorted(voices)[0] if voices else "af_heart")
     samples, sr = _kokoro.create(text, voice=voice, speed=float(speed or 1.0), lang=lang_code)
@@ -515,7 +506,7 @@ def xtts_tts(text: str, ref_wav: str, lang: str, speed: float, model_dir: str = 
     if not rp.is_file():
         raise ValueError("ref_wav not found")
     lang_code = (lang or "en").split("-")[0].lower()
-    if lang_code not in {"en", "es", "fr", "de", "it", "pt", "pl", "tr", "ru", "nl", "cs", "ar", "zh", "ja", "hu", "ko", "hi"}:
+    if lang_code not in {"en", "es", "zh"}:
         lang_code = "en"
     with _tts_lock:
         wav = tts.tts(text=text, speaker_wav=str(rp), language=lang_code, speed=float(speed or 1.0))
@@ -541,7 +532,7 @@ def _pick_kokoro_voice(voice: str, lang: str) -> str:
     voices = set(kokoro_voices())
     if voice in voices:
         return voice
-    prefix = {"es": "ef_", "en": "af_", "zh": "zf_", "fr": "ff_", "ja": "jf_"}.get((lang or "en").split("-")[0].lower(), "af_")
+    prefix = {"es": "ef_", "en": "af_", "zh": "zf_"}.get((lang or "en").split("-")[0].lower(), "af_")
     cand = [v for v in sorted(voices) if v.startswith(prefix)]
     return cand[0] if cand else (sorted(voices)[0] if voices else "af_heart")
 
@@ -600,7 +591,7 @@ def _xtts_stream(text: str, ref_wav: str, lang: str, speed: float, model_dir: st
     if not rp.is_file():
         raise ValueError("ref_wav not found")
     lang_code = (lang or "en").split("-")[0].lower()
-    if lang_code not in {"en", "es", "fr", "de", "it", "pt", "pl", "tr", "ru", "nl", "cs", "ar", "zh", "ja", "hu", "ko", "hi"}:
+    if lang_code not in {"en", "es", "zh"}:
         lang_code = "en"
     model = getattr(getattr(tts, "synthesizer", None), "tts_model", None)
     if model is None or not hasattr(model, "inference_stream"):
@@ -892,8 +883,6 @@ class Handler(BaseHTTPRequestHandler):
                             "es": [v for v in kv if v.startswith("e")],
                             "en": [v for v in kv if v.startswith("a")],
                             "zh": [v for v in kv if v.startswith("z")],
-                            "fr": [v for v in kv if v.startswith("f")],
-                            "ja": [v for v in kv if v.startswith("j")],
                         },
                         "edge": EDGE_VOICES,
                     },

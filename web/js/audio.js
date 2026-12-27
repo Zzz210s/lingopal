@@ -2,15 +2,6 @@
 import { state, $, srSupported } from "./core.js";
 
 /* ============================ 音频：base64 / PCM ============================ */
-export function i16ToB64(i16) {
-  const bytes = new Uint8Array(i16.buffer, i16.byteOffset, i16.byteLength);
-  let bin = "";
-  const chunk = 0x8000;
-  for (let i = 0; i < bytes.length; i += chunk) {
-    bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
-  }
-  return btoa(bin);
-}
 export function b64ToI16(b64) {
   const bin = atob(b64);
   const bytes = new Uint8Array(bin.length);

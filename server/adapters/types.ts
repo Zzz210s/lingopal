@@ -57,10 +57,3 @@ export interface VoiceAdapter {
   forceEndUtterance?(): void;
   close(): void;
 }
-
-export interface AdapterEnv {
-  apiKey: string;
-  baseUrl: string;
-  realtimeUrl: string;
-  coachModel: string;
-}
