@@ -8,7 +8,7 @@ import {
 import { startRecog, stopRecog } from "./recognition.js";
 import {
   renderSetup, renderLangSeg, onLangChange,
-  startSidecarPolling, stopSidecarPolling,
+  startSidecarPolling, stopSidecarPolling, sidecarBanner,
 } from "./setup.js";
 import { openDocs, uploadDocFile, setActiveDoc, startDocsPolling } from "./docs.js";
 import {
@@ -197,11 +197,10 @@ async function init() {
     } else {
       showBanner("未检测到 OPENAI_API_KEY：当前为「模拟模式」，可体验文字对话流程；在项目根目录 .env 填入 OPENAI_API_KEY 并重启后，即可启用真实语音与逐轮纠错。", "", true);
     }
-  } else if (state.meta.provider === "local" && !state.meta.localVoice?.available) {
-    showBanner("本地语音 sidecar 未启动：运行 voice\\start_voice.cmd 后刷新即可启用 Qwen3-ASR + 本地 TTS；当前将回退为文字模式（浏览器朗读）。", "", true);
-    startSidecarPolling();
   } else if (state.meta.provider === "local") {
-    showBanner(`本地语音已就绪：Qwen3-ASR 识别 + ${state.meta.localVoice?.ttsEngine || "kokoro"} 合成，对话模型 ${state.meta.coachModel}。`, "", true);
+    const b = sidecarBanner(state.meta);
+    if (b) showBanner(b.message, b.tone, true);
+    if (!state.meta.localVoice?.ready) startSidecarPolling();
   }
 }
 

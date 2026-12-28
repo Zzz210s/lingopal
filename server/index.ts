@@ -25,6 +25,7 @@ import { isBudgetExceeded, budgetMessage } from "./budget.ts";
 import { log, logError } from "./logger.ts";
 import {
   sidecarHealth,
+  sidecarReady,
   sidecarTts,
   sidecarVoices,
   sidecarTrain,
@@ -56,50 +57,75 @@ async function getSidecarVoices(force = false): Promise<unknown> {
   if (value) voicesCache = { at: Date.now(), value };
   return value;
 }
-let sidecarSpawnAttempted = false;
+let sidecarSpawnInFlight = false;
+let sidecarLastSpawnAt = 0;
+let sidecarSpawnError: string | null = null;
+let sidecarFailStreak = 0;
+const SIDECAR_RETRY_MS = 30000;
+const SIDECAR_FAIL_LIMIT = 3;
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
-async function maybeSpawnSidecar(): Promise<void> {
-  if (sidecarSpawnAttempted) return;
+async function maybeSpawnSidecar(force = false): Promise<void> {
   if (provider !== "local" || !cfg.sidecarAutostart) return;
-  sidecarSpawnAttempted = true;
+  if (sidecarSpawnInFlight) return;
   try {
     const existing = await getSidecarHealth(true);
-    if (existing) {
+    if (existing?.ok) {
+      sidecarSpawnError = null;
+      sidecarFailStreak = 0;
       log("debug", "sidecar", "本地语音 sidecar 已在运行", { url: cfg.voiceSidecarUrl });
       return;
     }
   } catch (err) {
     logError("sidecar", err, { stage: "health_before_spawn" });
   }
+  if (!force && Date.now() - sidecarLastSpawnAt < SIDECAR_RETRY_MS) return;
+  if (!force && sidecarFailStreak >= SIDECAR_FAIL_LIMIT) return;
+  sidecarSpawnInFlight = true;
+  sidecarLastSpawnAt = Date.now();
+  sidecarSpawnError = null;
   try {
     const script = path.join(ROOT, "voice", process.platform === "win32" ? "start_voice.cmd" : "voice_server.py");
     const child =
       process.platform === "win32"
-        ? spawn("cmd.exe", ["/c", script], { detached: true, stdio: "ignore", windowsHide: true })
+        ? spawn("cmd.exe", ["/c", script, "--quiet"], { detached: true, stdio: "ignore", windowsHide: true })
         : spawn("python3", [script], { detached: true, stdio: "ignore" });
     child.on("error", (err) => {
-      log("warn", "sidecar", "本地语音 sidecar 启动失败", { error: err instanceof Error ? err.message : String(err) });
+      sidecarSpawnError = err instanceof Error ? err.message : String(err);
+      sidecarFailStreak += 1;
+      log("warn", "sidecar", "本地语音 sidecar 启动失败", { error: sidecarSpawnError });
     });
     child.unref();
     log("info", "sidecar", "正在启动本地语音 sidecar", { script });
-  } catch (err) {
-    log("warn", "sidecar", "本地语音 sidecar 启动失败", { error: err instanceof Error ? err.message : String(err) });
-    return;
-  }
-  for (let attempt = 0; attempt < 25; attempt++) {
-    await sleep(2000);
-    try {
-      const health = await getSidecarHealth(true);
-      if (health?.ok) {
-        log("info", "sidecar", "本地语音 sidecar 已就绪", { url: cfg.voiceSidecarUrl });
-        return;
+    for (let attempt = 0; attempt < 25; attempt++) {
+      await sleep(2000);
+      if (sidecarSpawnError) break;
+      try {
+        const health = await getSidecarHealth(true);
+        if (health?.ok) {
+          sidecarSpawnError = null;
+          sidecarFailStreak = 0;
+          log("info", "sidecar", "本地语音 sidecar 已启动（模型预热中，前端会自动刷新就绪状态）", { url: cfg.voiceSidecarUrl });
+          return;
+        }
+      } catch (err) {
+        logError("sidecar", err, { stage: "health_poll", attempt });
       }
-    } catch (err) {
-      logError("sidecar", err, { stage: "health_poll", attempt });
     }
+    sidecarFailStreak += 1;
+    if (sidecarFailStreak >= SIDECAR_FAIL_LIMIT) {
+      sidecarSpawnError = "本地语音 sidecar 多次启动失败";
+      log("warn", "sidecar", "本地语音 sidecar 多次启动失败，停止自动拉起", { url: cfg.voiceSidecarUrl });
+    } else if (!sidecarSpawnError) {
+      log("warn", "sidecar", "本地语音 sidecar 尚未监听，稍后自动重试", { url: cfg.voiceSidecarUrl, failStreak: sidecarFailStreak });
+    }
+  } catch (err) {
+    sidecarFailStreak += 1;
+    sidecarSpawnError = err instanceof Error ? err.message : String(err);
+    log("warn", "sidecar", "本地语音 sidecar 启动失败", { error: sidecarSpawnError });
+  } finally {
+    sidecarSpawnInFlight = false;
   }
-  log("warn", "sidecar", "本地语音 sidecar 启动超时（50s），仍不可用", { url: cfg.voiceSidecarUrl });
 }
 
 const VOICES = [
@@ -247,8 +273,12 @@ function serveStatic(req: http.IncomingMessage, res: http.ServerResponse, pathna
 async function meta() {
   const today = db.todayUsage();
   const health = await getSidecarHealth();
+  const sidecarOk = Boolean(health?.ok);
+  const sidecarIsReady = sidecarReady(health);
+  // Self-heal: if the sidecar went away, try to bring it back in the background.
+  if (provider === "local" && cfg.sidecarAutostart && !sidecarOk) void maybeSpawnSidecar();
   const settings = db.getSettings(defaults);
-  const voices = await getSidecarVoices();
+  const voices = sidecarOk ? await getSidecarVoices() : null;
   return {
     version: VERSION,
     provider,
@@ -270,7 +300,12 @@ async function meta() {
     extractModel: cfg.extractModel,
     localVoice: {
       sidecarUrl: cfg.voiceSidecarUrl,
-      available: Boolean(health?.ok),
+      // available: HTTP server reachable · ready: ASR + TTS models loaded · warming: reachable but loading
+      available: sidecarOk,
+      ready: sidecarIsReady,
+      warming: sidecarOk && !sidecarIsReady,
+      starting: !sidecarOk && provider === "local" && cfg.sidecarAutostart && !sidecarSpawnError,
+      spawnError: sidecarSpawnError,
       asr: health?.asr || null,
       tts: health?.tts || null,
       ttsEngine: settings.ttsEngine || cfg.ttsEngine,

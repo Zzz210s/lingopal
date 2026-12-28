@@ -397,14 +397,30 @@ def _load_kokoro():
             log("Kokoro load failed:", _kokoro_error)
 
 
+_KOKORO_VOICE_NAMES: list[str] | None = None
+
+
 def kokoro_voices() -> list[str]:
-    _load_kokoro()
-    if _kokoro is None:
-        return []
+    """List Kokoro voice names WITHOUT loading the ONNX model.
+
+    /voices used to call _load_kokoro(), blocking up to 15s (and triggering model load)
+    on every first page load. The voice names are the npz keys of voices-v1.0.bin, so
+    reading them directly keeps /voices instant while models are still warming.
+    """
+    global _KOKORO_VOICE_NAMES
+    if _kokoro is not None:
+        try:
+            return sorted(_kokoro.get_voices())
+        except Exception:
+            pass
+    if _KOKORO_VOICE_NAMES is not None:
+        return _KOKORO_VOICE_NAMES
     try:
-        return sorted(_kokoro.get_voices())
+        with np.load(str(KOKORO_DIR / "voices-v1.0.bin")) as data:
+            _KOKORO_VOICE_NAMES = sorted(str(k) for k in data.files)
     except Exception:
-        return []
+        _KOKORO_VOICE_NAMES = []
+    return _KOKORO_VOICE_NAMES
 
 
 def kokoro_tts(text: str, voice: str, lang: str, speed: float) -> np.ndarray:
@@ -842,14 +858,18 @@ class Handler(BaseHTTPRequestHandler):
                 if _xtts_models:
                     models_loaded.append("xtts")
                 tts_ready = [m for m in models_loaded if m in ("kokoro", "xtts")]
+                asr_ready = _asr_model is not None
                 return self._send_json(
                     200,
                     {
                         "ok": True,
                         "port": PORT,
                         "pid": os.getpid(),
-                        "asr_ready": _asr_model is not None,
+                        "asr_ready": asr_ready,
                         "tts_ready": tts_ready,
+                        # ready: both ASR and at least one TTS engine are loaded (usable for voice chat)
+                        "ready": bool(asr_ready and tts_ready),
+                        "warming": bool(not asr_ready or not tts_ready),
                         "models_loaded": models_loaded,
                         "asr": {
                             "model": ASR_DIR.name,
@@ -1185,17 +1205,28 @@ def _install_signal_handlers() -> None:
             pass
 
 
-def _warm_tts() -> None:
-    """Warm Kokoro + default XTTS in the background so TTS is ready without waiting for ASR."""
-    try:
-        _load_kokoro()
-    except Exception as e:  # noqa: BLE001
-        log("warm kokoro failed:", e)
-    try:
-        if (XTTS_DIR / "model.pth").is_file() and (XTTS_DIR / "config.json").is_file():
-            _load_xtts("")
-    except Exception as e:  # noqa: BLE001
-        log("warm xtts failed:", e)
+def _warm_xtts() -> None:
+    if (XTTS_DIR / "model.pth").is_file() and (XTTS_DIR / "config.json").is_file():
+        _load_xtts("")
+
+
+def _warm_models() -> None:
+    """Warm-load models SEQUENTIALLY in one background thread.
+
+    Running _load_kokoro / _load_asr / _load_xtts in parallel threads made their heavy
+    imports (torch / transformers / qwen_asr / TTS) contend on Python's import lock on
+    Windows: cold start took up to 3+ minutes instead of ~1 minute.
+    """
+    t0 = time.time()
+    for name, fn in (("kokoro", _load_kokoro), ("asr", _load_asr), ("xtts", _warm_xtts)):
+        if _shutdown_started:
+            return
+        try:
+            fn()
+            log(f"warm {name} done at +{time.time() - t0:.1f}s")
+        except Exception as e:  # noqa: BLE001
+            log(f"warm {name} failed:", e)
+    log(f"all models warmed in {time.time() - t0:.1f}s")
 
 
 def main():
@@ -1215,9 +1246,8 @@ def main():
         sys.exit(1)
     _server = srv
     _install_signal_handlers()
-    # Warm-load ASR and TTS in background so the first utterance is fast.
-    threading.Thread(target=_warm_tts, daemon=True).start()
-    threading.Thread(target=_load_asr, daemon=True).start()
+    # Warm-load TTS + ASR sequentially in one background thread (see _warm_models).
+    threading.Thread(target=_warm_models, name="warm-models", daemon=True).start()
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

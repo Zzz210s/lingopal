@@ -246,3 +246,17 @@ test("db: ttsMode / bargeIn 固定默认 whole / off", async () => {
   assert.equal(c.ttsMode, "whole");
   assert.equal(c.bargeIn, "off");
 });
+
+test("tts: sidecarReady only true when ASR and at least one TTS engine are loaded", async () => {
+  const { sidecarReady } = await import("../server/tts.ts");
+  assert.equal(sidecarReady(null), false);
+  assert.equal(sidecarReady(undefined), false);
+  assert.equal(sidecarReady({ ok: false, ready: true }), false);
+  assert.equal(sidecarReady({ ok: true, ready: true }), true);
+  assert.equal(sidecarReady({ ok: true, ready: false }), false);
+  // Old sidecar without the ready flag: derive from asr_ready + tts_ready.
+  assert.equal(sidecarReady({ ok: true, asr_ready: true, tts_ready: ["kokoro"] }), true);
+  assert.equal(sidecarReady({ ok: true, asr_ready: false, tts_ready: ["kokoro"] }), false);
+  assert.equal(sidecarReady({ ok: true, asr_ready: true, tts_ready: [] }), false);
+  assert.equal(sidecarReady({ ok: true }), false);
+});

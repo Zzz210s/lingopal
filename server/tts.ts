@@ -21,12 +21,29 @@ export interface SidecarTtsEngineHealth {
 export interface SidecarHealth {
   ok: boolean;
   port?: number;
+  pid?: number;
+  asr_ready?: boolean;
+  tts_ready?: string[];
+  ready?: boolean;
+  warming?: boolean;
+  models_loaded?: string[];
   asr: SidecarAsrHealth;
   tts: {
     kokoro: SidecarTtsEngineHealth;
     edge: SidecarTtsEngineHealth;
     xtts: SidecarTtsEngineHealth;
   };
+}
+
+/**
+ * True once the sidecar process is reachable AND the voice-chat models are loaded
+ * (Qwen3-ASR + at least one TTS engine). "ok" alone only means the HTTP server is up,
+ * which happens seconds before the models finish warming.
+ */
+export function sidecarReady(h: SidecarHealth | null | undefined): boolean {
+  if (!h?.ok) return false;
+  if (typeof h.ready === "boolean") return h.ready;
+  return Boolean(h.asr_ready && (h.tts_ready?.length ?? 0) > 0);
 }
 
 export const SIDECAR_TTS_TIMEOUT_MS = 60000;

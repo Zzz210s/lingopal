@@ -16,7 +16,10 @@ import { OpenAIRealtimeAdapter } from "./adapters/openai.ts";
 import { MockAdapter } from "./adapters/mock.ts";
 import { TextChatAdapter } from "./adapters/textchat.ts";
 import { LocalVoiceAdapter } from "./adapters/local.ts";
-import { sidecarHealth } from "./tts.ts";
+import { sidecarHealth, sidecarReady } from "./tts.ts";
+
+const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+const SIDECAR_WAIT_MS = 150000;
 import { runCoach, type CoachResult } from "./coach.ts";
 import { mockAssessment, runAssessment } from "./assess.ts";
 import type { AdapterEvent, VoiceAdapter } from "./adapters/types.ts";
@@ -761,14 +764,26 @@ export function handleVoiceConnection(ws: WebSocket, sessionId: string, cfg: App
         chatModel: llmModel,
       });
     } else if (provider === "local") {
-      const health = await sidecarHealth(cfg.voiceSidecarUrl, 2500);
-      if (closed || finishing) return;
-      if (!health || !health.asr?.present || health.asr?.error) {
-        const reason = !health
+      let health = await sidecarHealth(cfg.voiceSidecarUrl, 2500);
+      // Sidecar is reachable but its models may still be warming up (cold start 1–2 min).
+      // Keep the mic open and wait in the background rather than falling back to text.
+      if (health?.ok && !sidecarReady(health)) {
+        send({ type: "notice", message: "本地语音引擎正在预热（首次启动约 1–2 分钟），就绪后会立即开始对话…" });
+        const deadline = Date.now() + SIDECAR_WAIT_MS;
+        while (!closed && !finishing && health?.ok && !sidecarReady(health) && Date.now() < deadline) {
+          await sleep(1500);
+          health = await sidecarHealth(cfg.voiceSidecarUrl, 2500);
+        }
+        if (closed || finishing) return;
+      }
+      if (!health || !health.ok || !health.asr?.present || health.asr?.error || !sidecarReady(health)) {
+        const reason = !health || !health.ok
           ? `本地语音服务未启动（${cfg.voiceSidecarUrl}）`
           : health.asr?.error
             ? `语音识别模型错误：${health.asr.error}`
-            : `语音识别模型未下载（${health.asr?.model || "Qwen3-ASR"}）`;
+            : !health.asr?.present
+              ? `语音识别模型未下载（${health.asr?.model || "Qwen3-ASR"}）`
+              : "本地语音引擎预热超时";
         send({ type: "notice", message: `${reason}，已回退为文字模式（浏览器朗读）。运行 voice\\start_voice.cmd 可启用本地语音。` });
         adapter = new TextChatAdapter({
           ...opts,

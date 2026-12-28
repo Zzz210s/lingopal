@@ -16,8 +16,13 @@ export function renderProviderInfo() {
   if (m.provider === "mock") {
     el.innerHTML = '引擎：<b>模拟模式</b>（未检测到 API Key；在 <code>.env</code> 填入 OPENAI_API_KEY 或运行 <code>voice\\start_voice.cmd</code> 后重启）';
   } else if (m.provider === "local") {
-    const asr = lv.available ? "Qwen3-ASR 就绪" : "语音 sidecar 未启动（将回退文字模式）";
-    el.innerHTML = `引擎：<b>本地语音</b> · ${esc(asr)} · TTS ${esc(lv.ttsEngine || "kokoro")} · 对话模型 ${esc(m.coachModel)} · 评估 ${esc(m.assessModel)} · <span style="color:var(--accent)">任一 Go 模型 → 语音</span>`;
+    const st = sidecarStateOf(lv);
+    const statusText = st === "ready" ? "Qwen3-ASR + TTS 就绪"
+      : st === "warming" ? "模型预热中…"
+      : st === "starting" ? "正在启动 sidecar…"
+      : st === "error" ? "sidecar 自动启动失败（将回退文字模式）"
+      : "sidecar 未启动（将回退文字模式）";
+    el.innerHTML = `引擎：<b>本地语音</b> · ${esc(statusText)} · TTS ${esc(lv.ttsEngine || "kokoro")} · 对话模型 ${esc(m.coachModel)} · 评估 ${esc(m.assessModel)} · <span style="color:var(--accent)">任一 Go 模型 → 语音</span>`;
   } else if (m.provider === "text") {
     el.innerHTML = `引擎：<b>文字模型语音</b>（浏览器识别 + 浏览器朗读）· 模型 ${esc(m.coachModel)} · 评估 ${esc(m.assessModel)}`;
   } else {
@@ -89,17 +94,49 @@ export function onLangChange(lang) {
 }
 
 /* ============================ 本地语音 sidecar 自动就绪提示 ============================ */
+// 四态：starting（未监听，服务端正在自动拉起）→ warming（已监听，模型预热中）→ ready（可用）｜error/down
+// ready 之前持续轮询（每 3 秒，不受模型预热耗时的限制），状态变化时更新横幅，就绪后自动停止。
+export function sidecarStateOf(lv) {
+  if (!lv) return "down";
+  if (lv.ready) return "ready";
+  if (lv.available) return "warming";
+  if (lv.starting) return "starting";
+  if (lv.spawnError) return "error";
+  return "down";
+}
+
+export function sidecarBanner(meta) {
+  if (!meta || meta.provider !== "local") return null;
+  const lv = meta.localVoice || {};
+  const st = sidecarStateOf(lv);
+  if (st === "ready") {
+    return { state: st, tone: "ok", message: `本地语音已就绪：Qwen3-ASR 识别 + ${lv.ttsEngine || "kokoro"} 合成，对话模型 ${meta.coachModel}。` };
+  }
+  if (st === "warming") {
+    return { state: st, tone: "", message: "本地语音引擎预热中：正在加载 Qwen3-ASR 与 TTS 模型（首次启动约 1–2 分钟）… 就绪后会自动启用语音对话。" };
+  }
+  if (st === "starting") {
+    return { state: st, tone: "", message: "正在启动本地语音服务（Qwen3-ASR + TTS，首次启动约 1–2 分钟）… 就绪后会自动启用语音对话。" };
+  }
+  if (st === "error") {
+    return { state: st, tone: "error", message: `本地语音 sidecar 未能自动启动${lv.spawnError ? "（" + lv.spawnError + "）" : ""}。请运行 voice\\start_voice.cmd 后刷新页面，或直接重启 LingoPal。` };
+  }
+  return { state: st, tone: "", message: "本地语音 sidecar 尚未就绪：正在尝试自动启动，就绪后会自动启用 Qwen3-ASR + 本地 TTS；期间将回退为文字模式（浏览器朗读）。" };
+}
+
 let sidecarPollTimer = null;
-let sidecarPollCount = 0;
+let sidecarPollBusy = false;
+let lastSidecarState = "";
 export function stopSidecarPolling() {
   if (sidecarPollTimer) { clearInterval(sidecarPollTimer); sidecarPollTimer = null; }
-  sidecarPollCount = 0;
+  sidecarPollBusy = false;
 }
 export function startSidecarPolling() {
   stopSidecarPolling();
-  sidecarPollTimer = setInterval(async () => {
-    if (sidecarPollCount >= 24) { stopSidecarPolling(); return; }
-    sidecarPollCount += 1;
+  lastSidecarState = sidecarStateOf(state.meta?.localVoice);
+  const tick = async () => {
+    if (sidecarPollBusy) return;
+    sidecarPollBusy = true;
     try {
       const res = await fetch("/api/meta");
       if (res.ok) {
@@ -108,15 +145,21 @@ export function startSidecarPolling() {
         state.voiceProfiles = meta.voiceProfiles || [];
         updateUsagePill(meta.today.minutes, meta.today.costUsd, !!meta.today.budgetExceeded);
         renderProviderInfo();
-        if (meta.localVoice?.available) {
+        const st = sidecarStateOf(meta.localVoice);
+        if (st !== lastSidecarState) {
+          lastSidecarState = st;
+          const b = sidecarBanner(meta);
+          if (b) showBanner(b.message, b.tone, true);
+        }
+        if (st === "ready") {
           stopSidecarPolling();
           try { await refreshVoiceProfiles(); } catch { /* ignore */ }
           renderSetup();
-          showBanner(`本地语音已就绪：Qwen3-ASR 识别 + ${meta.localVoice?.ttsEngine || "kokoro"} 合成，对话模型 ${meta.coachModel}。`, "ok", true);
-          return;
         }
       }
-    } catch { /* ignore */ }
-    if (sidecarPollCount >= 24) stopSidecarPolling();
-  }, 5000);
+    } catch { /* 临时失败（模型预热时 sidecar 可能短暂卡顿）继续轮询 */ }
+    finally { sidecarPollBusy = false; }
+  };
+  sidecarPollTimer = setInterval(tick, 3000);
+  void tick();
 }
