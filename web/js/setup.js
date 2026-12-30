@@ -1,6 +1,6 @@
 // LingoPal · 设置页渲染：语言切换 / 音色 / 文档选择 / sidecar 就绪轮询（ES module）
 import { state, $, esc, fillSelect, showBanner, updateUsagePill, persistSettingsDebounced } from "./core.js";
-import { renderVoiceControls, refreshVoiceProfiles } from "./tts.js";
+import { renderVoiceControls, refreshVoiceProfiles, ensureVoiceForLang } from "./tts.js";
 
 /** 与后端 LANG_DEFAULTS 保持一致：每个语言固定的默认评价体系与水平（不再对外配置）。 */
 const LANG_DEFAULTS = {
@@ -14,20 +14,16 @@ export function renderProviderInfo() {
   if (!m) return;
   const lv = m.localVoice || {};
   if (m.provider === "mock") {
-    el.innerHTML = '引擎：<b>模拟模式</b>（未检测到 API Key；在 <code>.env</code> 填入 OPENAI_API_KEY 或运行 <code>voice\\start_voice.cmd</code> 后重启）';
+    el.innerHTML = '引擎：<b>不可用</b>（未检测到本地语音或 API Key，请确认 voice\\start_voice.cmd 能启动并检查 .env）';
   } else if (m.provider === "local") {
     const st = sidecarStateOf(lv);
-    const statusText = st === "ready" ? "Qwen3-ASR + TTS 就绪"
-      : st === "warming" ? "模型预热中…"
-      : st === "starting" ? "正在启动 sidecar…"
-      : st === "error" ? "sidecar 自动启动失败（将回退文字模式）"
-      : "sidecar 未启动（将回退文字模式）";
-    const llm = lv.localLlm?.available ? `${lv.localLlm.model || m.model}（本地 · 超低延迟）` : `${m.model}（云端）`;
-    el.innerHTML = `引擎：<b>本地语音</b> · ${esc(statusText)} · TTS ${esc(lv.ttsEngine || "piper")} · 按住说话 · 对话模型 ${esc(llm)}`;
+    const statusText = st === "ready" ? "就绪" : st === "warming" ? "模型预热中…" : st === "starting" ? "正在启动…" : st === "error" ? "启动失败（将回退文字模式）" : "未启动（将回退文字模式）";
+    const llm = lv.localLlm?.available ? `本地 ${lv.localLlm.model || m.model}` : `云端 ${m.model}`;
+    el.innerHTML = `本地语音 · ${esc(statusText)} · 对话 ${esc(llm)} · 按住说话，松开即答`;
   } else if (m.provider === "text") {
-    el.innerHTML = `引擎：<b>文字模型语音</b>（浏览器识别 + 浏览器朗读）· 模型 ${esc(m.coachModel)} · 评估 ${esc(m.assessModel)}`;
+    el.innerHTML = "文字语音模式（浏览器识别 + 浏览器朗读）";
   } else {
-    el.innerHTML = `引擎：<b>OpenAI Realtime</b> · 模型 ${esc(m.model)} · 转写 ${esc(m.transcribeModel)} · 教练 ${esc(m.coachModel)} · 评估 ${esc(m.assessModel)} · <span style="color:var(--accent)">轮到才说，不打断</span>`;
+    el.innerHTML = `OpenAI Realtime 语音 · 模型 ${esc(m.model)}`;
   }
 }
 
@@ -52,8 +48,6 @@ export function renderSetup() {
   if (!m || !s) return;
   renderProviderInfo();
   renderLangSeg();
-  const voiceSel = $("selVoice");
-  if (voiceSel) fillSelect(voiceSel, (m.voices || []).map((v) => ({ value: v.id, label: v.label })), s.voice);
   renderVoiceControls();
   renderDocsPicker();
 }
@@ -90,6 +84,7 @@ export function onLangChange(lang) {
   state.settings.variant = m?.defaultVariant || d.variant;
   state.settings.evalSystem = d.evalSystem;
   state.settings.level = d.level;
+  ensureVoiceForLang(lang);
   renderSetup();
   persistSettingsDebounced();
 }
@@ -111,7 +106,7 @@ export function sidecarBanner(meta) {
   const lv = meta.localVoice || {};
   const st = sidecarStateOf(lv);
   if (st === "ready") {
-    return { state: st, tone: "ok", message: `本地语音已就绪：按住说话（松开即识别）+ ${lv.ttsEngine || "piper"} 合成，对话模型 ${meta.model}。` };
+    return { state: st, tone: "ok", message: "本地语音已就绪：按住说话，松开即答。" };
   }
   if (st === "warming") {
     return { state: st, tone: "", message: "本地语音引擎预热中：正在加载 Qwen3-ASR 与 TTS 模型（首次启动约 1–2 分钟）… 就绪后会自动启用语音对话。" };

@@ -80,7 +80,7 @@ export function updateLiveCaption(text) {
 
 /* ============================ 教练卡片 ============================ */
 export const TYPE_LABEL = { grammar: "语法", vocab: "用词", word_order: "语序", pronunciation_hint: "读音" };
-export const SIGNAL_LABEL = { on: "符合所选水平", above: "略高于所选水平", below: "低于所选水平" };
+export const SIGNAL_LABEL = { on: "符合目标水平", above: "略高于目标水平", below: "低于目标水平" };
 export function coachCardHtml(report, opts = {}) {
   const { youText, turnLabel, pending } = opts;
   const parts = [];
@@ -160,7 +160,7 @@ export function assessmentCardHtml(a, coverage) {
     `<div class="assess-head"><div class="assess-score">${esc(String(ov.score ?? "—"))}${max ? `<small>/${esc(String(max))}</small>` : ""}</div>` +
       `<div class="assess-meta"><div class="assess-level">${esc(ov.label || "")}</div>` +
       `<div class="assess-sub">${esc(sys ? systemLabel(sys) : "")}${sys ? ` · 达标线 ${esc(String(sys.passThreshold))}` : ""}${a.estimated_level ? ` · 估计水平 ${esc(profileLabel(a.estimated_level))}` : ""}</div>` +
-      `<div class="assess-badges"><span class="badge ${pass ? "pass" : "fail"}">${pass ? "达到所选水平" : "未达所选水平"}</span>` +
+      `<div class="assess-badges"><span class="badge ${pass ? "pass" : "fail"}">${pass ? "达到目标水平" : "未达目标水平"}</span>` +
       `<span class="badge">可信度：${esc(confidenceLabel(a.confidence))}</span></div></div></div>`,
   );
   const crit = (a.criteria || []).map((c) => {

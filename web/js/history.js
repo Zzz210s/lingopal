@@ -1,5 +1,5 @@
 // LingoPal · 练习记录 / 详情 / 生词本 / 搜索分页 / 备份导入导出（ES module）
-import { state, $, esc, showToast, langName, variantLabel, profileLabel, scenarioLabel, systemShort, modeLabel, fmtDate } from "./core.js";
+import { state, $, esc, showToast, langName, profileLabel, fmtDate } from "./core.js";
 import { assessmentCardHtml, coverageHtml, coachCardHtml } from "./chat.js";
 import { speakBtnHtml } from "./tts.js";
 import { renderSetup } from "./setup.js";
@@ -12,14 +12,15 @@ let histHasMore = false;
 let histSeq = 0;
 
 function historyItemHtml(s) {
-  const title = `${langName(s.target_lang)} · ${variantLabel(s.target_lang, s.variant)} · ${profileLabel(s.level)}${s.eval_system ? "（" + systemShort(s.eval_system) + "）" : ""} · ${scenarioLabel(s.scenario)}`;
+  const title = `${langName(s.target_lang)} · ${fmtDate(s.started_at)}`;
   const score = s.overall_score !== null && s.overall_score !== undefined
-    ? ` · 评估 ${s.overall_score}${s.estimated_level ? "（" + s.estimated_level + "）" : ""}`
+    ? ` · 评估 ${s.overall_score}${s.estimated_level ? "（" + profileLabel(s.estimated_level) + "）" : ""}`
     : "";
-  const meta = `${fmtDate(s.started_at)} · ${s.turn_count} 轮 · $${Number(s.cost_usd || 0).toFixed(4)}${score}${s.status === "ended" ? "" : " · " + esc(s.status)}`;
+  const cost = Number(s.cost_usd || 0) > 0 ? ` · ≈ $${Number(s.cost_usd).toFixed(4)}` : "";
+  const meta = `${s.turn_count} 轮${cost}${score}${s.status === "ended" ? "" : " · " + s.status}`;
   return `<div class="hist-item" data-id="${esc(s.id)}">
     <div><div><b>${esc(title)}</b></div><div class="meta">${esc(meta)}</div><div class="prev">${esc(s.preview || "（无文字）")}</div></div>
-    <div class="meta">${esc(modeLabel(s.mode))} ▸</div>
+    <div class="meta">详情 ▸</div>
   </div>`;
 }
 
@@ -142,7 +143,7 @@ export async function openDetail(id) {
     const res = await fetch(`/api/sessions/${encodeURIComponent(id)}`);
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const d = await res.json();
-    $("detailTitle").textContent = `${langName(d.target_lang)} · ${variantLabel(d.target_lang, d.variant)} · ${profileLabel(d.level)}${d.eval_system ? "（" + systemShort(d.eval_system) + "）" : ""} · ${scenarioLabel(d.scenario)} · ${fmtDate(d.started_at)}`;
+    $("detailTitle").textContent = `${langName(d.target_lang)} · ${fmtDate(d.started_at)}`;
     const blocks = [];
     let cur = null;
     for (const t of d.turns || []) {
@@ -156,7 +157,7 @@ export async function openDetail(id) {
         blocks.push(cur);
       }
     }
-    const head = `<p class="hint">费用 ≈ $${Number(d.cost_usd || 0).toFixed(4)} · 状态 ${esc(d.status)} · 模型 ${esc(d.model)} · 音色 ${esc(d.voice)}</p>`;
+    const head = `<p class="hint">${Number(d.cost_usd || 0) > 0 ? `费用 ≈ $${Number(d.cost_usd).toFixed(4)} · ` : ""}状态 ${esc(d.status)}</p>`;
     const assessHtml = d.assessment
       ? `<div class="detail-assess"><h4>水平评估</h4>${assessmentCardHtml(d.assessment, d.doc_coverage)}</div>`
       : d.doc_coverage

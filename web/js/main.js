@@ -3,7 +3,7 @@ import { $, state, showBanner, showToast, updateUsagePill, srSupported, persistS
 import { refreshMic, flushPlayback, playFiller } from "./audio.js";
 import {
   renderVoiceControls, refreshVoiceProfiles, renderVoicesDialog, openVoices,
-  uploadCloneVoice, addTrainedVoice, trainVoiceProfile, speakViaServer, ttsLang,
+  uploadCloneVoice, addTrainedVoice, trainVoiceProfile, speakViaServer, ttsLang, applyVoicePick,
 } from "./tts.js";
 import { startRecog, stopRecog } from "./recognition.js";
 import {
@@ -23,15 +23,14 @@ function bindSetupControls() {
     if (!b) return;
     onLangChange(b.dataset.lang);
   });
-  $("selVoice")?.addEventListener("change", persistSettingsDebounced);
-  $("selTtsEngine").addEventListener("change", () => { state.settings.ttsEngine = $("selTtsEngine").value; renderVoiceControls(); persistSettingsDebounced(); });
   $("selTtsVoice").addEventListener("change", () => {
-    const engine = $("selTtsEngine").value;
-    if (engine === "xtts") state.settings.voiceProfileId = $("selTtsVoice").value;
-    else state.settings.ttsVoice = $("selTtsVoice").value;
+    applyVoicePick($("selTtsVoice").value);
+    renderVoiceControls();
     persistSettingsDebounced();
   });
   $("btnTestTts").addEventListener("click", () => {
+    applyVoicePick($("selTtsVoice")?.value || "");
+    renderVoiceControls();
     const lang = state.settings?.targetLang || "es";
     const sample = lang === "es"
       ? "Hola, ¿cómo estás hoy? Vamos a practicar español."
@@ -59,7 +58,11 @@ function bindSetupControls() {
       const id = del.dataset.vpDel;
       if (!confirm("确定删除这个音色吗？")) return;
       fetch(`/api/voice-profiles/${encodeURIComponent(id)}`, { method: "DELETE" }).then(async () => {
-        if (state.settings.voiceProfileId === id) state.settings.voiceProfileId = "";
+        if (state.settings.voiceProfileId === id) {
+          state.settings.voiceProfileId = "";
+          if (state.settings.ttsEngine === "xtts") state.settings.ttsEngine = "piper";
+          persistSettingsDebounced();
+        }
         await refreshVoiceProfiles();
         renderVoicesDialog();
         renderVoiceControls();
@@ -71,7 +74,6 @@ function bindSetupControls() {
     if (use) {
       state.settings.voiceProfileId = use.dataset.vpUse;
       state.settings.ttsEngine = "xtts";
-      $("selTtsEngine").value = "xtts";
       persistSettingsDebounced();
       renderVoiceControls();
       showToast("已选中该音色（XTTS）");
@@ -93,13 +95,6 @@ function bindSetupControls() {
 
 function bindSessionControls() {
   $("btnStop").addEventListener("click", stopByUser);
-  $("btnDoneUtterance").addEventListener("pointerdown", (ev) => {
-    ev.preventDefault();
-    if (state.ws?.readyState === 1) {
-      try { state.ws.send(JSON.stringify({ type: "end_utterance" })); } catch { /* ignore */ }
-      showToast("已结束本句话，等待回答…");
-    }
-  });
   $("btnSetup").addEventListener("click", () => {
     if (!state.ended && state.session) stopByUser();
     else backToSetup();
@@ -230,11 +225,7 @@ async function init() {
   updateUsagePill(state.meta.today.minutes, state.meta.today.costUsd, !!state.meta.today.budgetExceeded);
   if ((state.meta.docs || []).some((d) => d.status === "pending" || d.status === "queued" || d.status === "extracting")) startDocsPolling();
   if (state.meta.provider === "mock") {
-    if (state.meta.hasKey) {
-      showBanner("未检测到实时语音 Key：语音为模拟模式（仅文字对话）；文字教练、评估、文档抽取已启用。在 .env 填入 OPENAI_API_KEY（或 REALTIME_API_KEY）并重启即可启用真实语音。", "", true);
-    } else {
-      showBanner("未检测到 OPENAI_API_KEY：当前为「模拟模式」，可体验文字对话流程；在项目根目录 .env 填入 OPENAI_API_KEY 并重启后，即可启用真实语音与逐轮纠错。", "", true);
-    }
+    showBanner("未检测到可用的对话/语音引擎：请确认 voice\\start_voice.cmd 能启动（本地模式），或在 .env 配置 OPENAI_API_KEY 后重启。当前为模拟模式，仅可体验文字对话流程。", "", true);
   } else if (state.meta.provider === "local") {
     const b = sidecarBanner(state.meta);
     if (b) showBanner(b.message, b.tone, true);

@@ -1,8 +1,7 @@
 // LingoPal · 会话生命周期 / WebSocket / 消息分发 / 结束面板（ES module）
 import {
   state, $, esc, showToast, showBanner, hideBanner, showView, fmtTime,
-  langName, variantLabel, flagOf, systemShort, scenarioLabel, profileLabel, modeLabel,
-  updateUsagePill, collectSettings,
+  langName, flagOf, updateUsagePill, collectSettings,
 } from "./core.js";
 import { setupAudio, teardownAudio, flushPlayback, sendInterrupt, refreshMic, playPcm, playPcmBytes, loadFillers } from "./audio.js";
 import { stopTts, stopServerTts, speakText } from "./tts.js";
@@ -180,12 +179,16 @@ export function handleServerMessage(msg) {
 
 function onUsage(msg) {
   state.costUsd = msg.costUsd || 0;
-  $("sessCost").textContent = `≈ $${state.costUsd.toFixed(4)}`;
+  const costEl = $("sessCost");
+  if (costEl) {
+    if (state.costUsd > 0) { costEl.textContent = `≈ $${state.costUsd.toFixed(4)}`; costEl.classList.remove("hidden"); }
+    else { costEl.textContent = ""; costEl.classList.add("hidden"); }
+  }
   updateUsagePill(msg.todayMinutes, msg.todayCostUsd, msg.budgetExceeded);
   if (msg.budgetExceeded) {
     const pill = $("usagePill");
-    if (pill) pill.title = "今日预算已用完，建议结束本次练习（可在设置中调高每日预算）";
-    showBanner("已超过今日预算上限：建议结束本次练习（可在记录里查看费用）。", "", true);
+    if (pill) pill.title = "今日预算已用完，建议结束本次练习";
+    showBanner("已超过今日预算上限：建议结束本次练习。", "", true);
   }
 }
 
@@ -204,10 +207,10 @@ function onReady(msg) {
   state.limitSec = msg.sessionLimitSec || 900;
   state.startedAt = Date.now();
   state.mock = !!msg.mock;
-  const sysShort = systemShort(msg.evalSystem);
-  const title = `${langName(msg.targetLang)} · ${scenarioLabel(msg.scenario)} · ${profileLabel(msg.level)}${sysShort ? "（" + sysShort + "）" : ""} · ${modeLabel(msg.mode)}`;
-  $("sessTitle").textContent = `${flagOf(msg.targetLang)}  ${title}`;
-  $("sessSub").textContent = `${variantLabel(msg.targetLang, msg.variant)} · ${msg.voice === "browser" ? "浏览器朗读" : (state.provider === "local" ? "本地语音 " : "音色 ") + msg.voice} · 模型 ${msg.model}`;
+  $("sessTitle").textContent = `${flagOf(msg.targetLang)}  ${langName(msg.targetLang)}`;
+  $("sessSub").textContent = state.provider === "local" ? "本地语音 · 按住说话，松开即答" : "语音对话";
+  const micBtn = $("btnMic");
+  if (micBtn) micBtn.title = state.pttMode ? "按住说话，松开即答" : "静音 / 取消静音";
   state.focus = msg.focus || [];
   state.docCoverage = msg.docCoverage || null;
   renderFocusBar();
@@ -218,21 +221,11 @@ function onReady(msg) {
   refreshMic();
   $("transcript").querySelector(".empty")?.remove();
   if (state.textVoice) {
-    showBanner("AI 语音模式：对话由文字模型生成，AI 回复会自动朗读；点麦克风按钮开启浏览器语音识别（也可直接打字）。", "", true);
+    showBanner("文字语音模式：点麦克风按钮开启浏览器语音识别（也可打字），AI 回复会自动朗读。", "", true);
   }
   if (state.provider === "local") {
-    showBanner(`本地语音模式（按住说话 · 松开即答）：Qwen3-ASR 识别 + ${state.settings?.ttsEngine || "piper"} 合成；对话由 ${msg.model} 生成。`, "", true);
-    $("btnDoneUtterance")?.classList.add("hidden");
+    showBanner("本地语音：按住说话，松开即答（Qwen3-ASR 识别；松开后先播接话词，再播放完整回答）。", "", true);
     loadFillers(msg.targetLang || state.settings?.targetLang || "es").catch(() => {});
-  } else {
-    $("btnDoneUtterance")?.classList.remove("hidden");
-  }
-  if (msg.mock) {
-    if (state.meta?.hasKey) {
-      showBanner("语音为模拟模式：未配置实时语音 Key（OPENAI_API_KEY / REALTIME_API_KEY），当前仅文字对话；文字教练、评估与文档抽取已启用。", "", true);
-    } else {
-      showBanner("模拟模式：未配置 OPENAI_API_KEY，当前仅文字对话演示（无语音、无纠错）。在项目根 .env 填入 Key 并重启即可启用完整功能。", "", true);
-    }
   }
 }
 function tickTimer() {
@@ -276,7 +269,8 @@ function resetSessionUI() {
   $("endPanel").innerHTML = "";
   $("controls").classList.remove("hidden");
   $("typeInput").disabled = false;
-  $("sessCost").textContent = "≈ $0.0000";
+  $("sessCost").textContent = "";
+  $("sessCost").classList.add("hidden");
   $("timer").textContent = fmtTime(state.limitSec || 900);
   state.drafts = [];
   state.draftSeq = 0;
@@ -461,7 +455,7 @@ function showEndPanel(reason) {
   el.innerHTML = `
     <h3>${esc(title)}</h3>
     ${budgetNote}
-    <p>时长约 ${mins.toFixed(1)} 分钟 · 已保存 ${state.turnCount} 轮 · 本次费用 ≈ $${state.costUsd.toFixed(4)}</p>
+    <p>时长约 ${mins.toFixed(1)} 分钟 · 已保存 ${state.turnCount} 轮${state.costUsd > 0 ? ` · 本次费用 ≈ $${state.costUsd.toFixed(4)}` : ""}</p>
     <p>对话记录与纠错已保存到本机，可在“练习记录”中回看。</p>
     ${assessHtml}
     <div class="actions">

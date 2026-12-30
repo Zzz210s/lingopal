@@ -79,10 +79,10 @@ export async function speakViaServer(text, opts = {}) {
     speed: opts.speed || Number(s.speed || 1),
     voiceProfileId: engine === "xtts" ? s.voiceProfileId || "" : "",
   };
+  stopServerTts();
   const ctrl = new AbortController();
   state.ttsAbort = ctrl;
   try {
-    stopServerTts();
     if ("speechSynthesis" in window) { try { window.speechSynthesis.cancel(); } catch { /* ignore */ } }
     const res = await fetch("/api/tts", {
       method: "POST",
@@ -122,63 +122,93 @@ export async function speakViaServer(text, opts = {}) {
     if (state.ttsAbort === ctrl) state.ttsAbort = null;
   }
 }
+export function applyVoicePick(value) {
+  if (!state.settings || !value) return;
+  const v = String(value);
+  const i = v.indexOf(":");
+  if (i <= 0) return;
+  const engine = v.slice(0, i);
+  const rest = v.slice(i + 1);
+  state.settings.ttsEngine = engine;
+  if (engine === "xtts") state.settings.voiceProfileId = rest;
+  else state.settings.ttsVoice = rest;
+}
+
+export function voiceItems() {
+  const s = state.settings || {};
+  const curLang = s.targetLang || "es";
+  const lv = localVoiceMeta();
+  const voices = lv?.voices || {};
+  const items = [];
+  for (const p of state.voiceProfiles || []) {
+    if (p.status !== "ready") continue;
+    const kind = p.kind === "trained" ? "微调" : "克隆";
+    items.push({ value: `xtts:${p.id}`, label: `${p.name} · XTTS ${kind}` });
+  }
+  for (const v of voices.piper?.[curLang] || []) items.push({ value: `piper:${v}`, label: `Piper · ${String(v).replace(/_/g, " ")}` });
+  for (const v of voices.edge?.[curLang] || []) items.push({ value: `edge:${v}`, label: `Edge · ${v}` });
+  for (const v of voices.kokoro?.[curLang] || []) items.push({ value: `kokoro:${v}`, label: `Kokoro · ${v}` });
+  if (!items.length && s.ttsEngine) {
+    const cur = s.ttsEngine === "xtts" ? s.voiceProfileId : s.ttsVoice;
+    if (cur) items.push({ value: `${s.ttsEngine}:${cur}`, label: s.ttsEngine === "xtts" ? "XTTS（模型未就绪）" : `${s.ttsEngine} · ${cur}` });
+  }
+  return items;
+}
+
+export function ensureVoiceForLang(lang) {
+  const s = state.settings;
+  if (!s) return;
+  const engine = s.ttsEngine || "piper";
+  if (engine === "xtts") {
+    const ready = (state.voiceProfiles || []).filter((p) => p.status === "ready");
+    const hay = (p) => `${p.id} ${p.name}`;
+    const isLang = (p) => lang === "es"
+      ? /(^|[-_\s])es([-_\s]|$)|西语|spanish|español/i.test(hay(p))
+      : /(^|[-_\s])en([-_\s]|$)|英语|english/i.test(hay(p));
+    const cur = ready.find((p) => p.id === s.voiceProfileId);
+    if (cur && isLang(cur)) return;
+    const match = ready.find(isLang);
+    if (match) s.voiceProfileId = match.id;
+    return;
+  }
+  const lv = localVoiceMeta();
+  const list = lv?.voices?.[engine]?.[lang] || [];
+  if (list.length && !list.includes(s.ttsVoice)) s.ttsVoice = list[0];
+}
+
 export function renderVoiceControls() {
   const m = state.meta;
   const s = state.settings;
   if (!m || !s) return;
   const lv = localVoiceMeta();
-  const engineSel = $("selTtsEngine");
-  if (engineSel) {
-    const curEngine = s.ttsEngine || lv?.ttsEngine || "piper";
-    if (engineSel.value !== curEngine) engineSel.value = curEngine;
-  }
-  const engine = engineSel ? engineSel.value : "piper";
-  const voices = lv?.voices || {};
-  const curLang = (s.variant || ttsLang() || "es-ES").slice(0, 2);
-  let items = [];
-  if (engine === "xtts") {
-    items = (state.voiceProfiles || []).map((p) => ({
-      value: p.id,
-      label: `${p.name}（${p.kind === "trained" ? "训练" : "克隆"} · ${p.status}）`,
-    }));
-    if (!items.length) items = [{ value: "", label: "（尚未创建音色 · 点“音色库”上传参考音频）" }];
-  } else if (engine === "edge") {
-    const list = voices.edge?.[curLang] || voices.edge?.en || [];
-    items = list.map((id) => ({ value: id, label: id }));
-  } else if (engine === "piper") {
-    const list = voices.piper?.[curLang] || voices.piper?.en || [];
-    items = list.map((id) => ({ value: id, label: id.replace(/_/g, " ").replace(/-/g, " · ") }));
-  } else {
-    const list = voices.kokoro?.[curLang] || voices.kokoro?.en || [];
-    items = list.map((id) => ({ value: id, label: id }));
-  }
+  const engine = s.ttsEngine || lv?.ttsEngine || "piper";
+  const items = voiceItems();
   const sel = $("selTtsVoice");
   if (sel) {
-    const cur = engine === "xtts" ? s.voiceProfileId || "" : s.ttsVoice || "";
-    fillSelect(sel, items, cur);
+    const curKey = engine === "xtts" ? (s.voiceProfileId ? `xtts:${s.voiceProfileId}` : "") : (s.ttsVoice ? `${engine}:${s.ttsVoice}` : "");
+    const cur = items.some((it) => it.value === curKey) ? curKey : (items[0]?.value || "");
+    fillSelect(sel, items.length ? items : [{ value: "", label: "（暂无可用音色）" }], cur);
     sel.disabled = !items.length;
+    if (items.length && cur && cur !== curKey) applyVoicePick(cur);
   }
-  const defaultModel = lv?.llmModelDefault || m.coachModel || "";
-  const localLlm = lv?.localLlm || null;
-  const fv = $("fieldVoiceOpenai");
-  if (fv) fv.style.display = m.provider === "openai" ? "" : "none";
   const hint = $("ttsHint");
   if (hint) {
     if (m.provider === "local") {
-      const llmNote = localLlm?.available
-        ? `本地对话模型 ${localLlm.model || m.model}（超低延迟）`
-        : `对话模型来自 OpenCode Go（${defaultModel}）`;
-      hint.textContent = lv?.ready
-        ? `本地语音就绪：按住说话，松开立刻识别（Qwen3-ASR）+ ${engine} 合成；${llmNote}。`
-        : lv?.available
-          ? "本地语音引擎正在预热（Qwen3-ASR + TTS），就绪后即可开始。"
-          : "本地语音 sidecar 未启动（运行 voice\\start_voice.cmd）。未启动时将自动回退为文字模式（浏览器朗读）。";
+      const active = s.ttsEngine || engine;
+      const prof = active === "xtts" ? (state.voiceProfiles || []).find((p) => p.id === s.voiceProfileId) : null;
+      const desc = active === "xtts"
+        ? `${prof ? prof.name : "XTTS"}（合成较慢，约 3–6 秒/句；松开说话后会先播接话词）`
+        : active === "piper" ? "Piper 本地快速音色（极低延迟）"
+        : active === "edge" ? "Edge 在线音色" : "Kokoro 本地音色";
+      const llm = lv?.localLlm?.available ? `本地对话模型 ${lv.localLlm.model || m.model}` : `云端对话模型 ${m.model || lv?.llmModelDefault || m.coachModel || ""}`;
+      const stateText = lv?.ready ? "本地语音已就绪" : lv?.available ? "本地语音模型预热中…" : "本地语音服务未就绪（将回退文字模式）";
+      hint.textContent = `${stateText} · ${desc} · ${llm}`;
     } else if (m.provider === "text") {
-      hint.textContent = "文字模型语音模式：浏览器语音识别 + 浏览器朗读。运行 voice\\start_voice.cmd 后可升级为本地 ASR + TTS。";
+      hint.textContent = "文字语音模式：浏览器语音识别 + 浏览器朗读。";
     } else if (m.provider === "openai") {
-      hint.textContent = "OpenAI Realtime 语音模式：上方 OpenAI 音色生效；本地 TTS 设置用于朗读与回退。";
+      hint.textContent = "OpenAI Realtime 语音模式。";
     } else {
-      hint.textContent = "模拟模式：请配置 OPENAI_API_KEY 或运行 voice\\start_voice.cmd 后使用本地语音。";
+      hint.textContent = "当前为模拟模式（未检测到本地模型或 API Key）。";
     }
   }
 }
@@ -257,7 +287,6 @@ export async function uploadCloneVoice(file) {
     if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
     state.settings.voiceProfileId = data.profile.id;
     state.settings.ttsEngine = "xtts";
-    $("selTtsEngine").value = "xtts";
     persistSettingsDebounced();
     await refreshVoiceProfiles();
     renderVoicesDialog();

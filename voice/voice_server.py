@@ -649,6 +649,31 @@ _xtts_models: dict[str, object] = {}
 _xtts_errors: dict[str, str] = {}
 
 
+def _patch_tts_audio_loader() -> None:
+    """Route XTTS reference-audio loading through soundfile (avoids torchcodec/FFmpeg DLL dependency on Windows)."""
+    try:
+        import numpy as _np
+        import soundfile as _sf
+        import torch as _torch
+        from math import gcd as _gcd
+        from scipy.signal import resample_poly as _resample_poly
+        import TTS.tts.models.xtts as _xtts_mod
+
+        def _load_audio_sf(audiopath, sampling_rate):
+            wav, lsr = _sf.read(str(audiopath), dtype="float32", always_2d=True)
+            y = wav.mean(axis=1) if wav.shape[1] > 1 else wav[:, 0]
+            lsr = int(lsr)
+            sampling_rate = int(sampling_rate)
+            if lsr != sampling_rate:
+                g = _gcd(lsr, sampling_rate)
+                y = _resample_poly(y, sampling_rate // g, lsr // g).astype("float32")
+            return _torch.from_numpy(_np.clip(y, -1.0, 1.0).astype("float32")).unsqueeze(0)
+
+        _xtts_mod.load_audio = _load_audio_sf
+    except Exception as e:  # leave TTS default behavior if patching fails
+        log("XTTS audio loader patch skipped:", e)
+
+
 def _load_xtts(model_dir: str = ""):
     global _xtts, _xtts_error
     key = model_dir or "default"
@@ -659,6 +684,7 @@ def _load_xtts(model_dir: str = ""):
             os.environ.setdefault("COQUI_TOS_AGREED", "1")
             import torch
             from TTS.api import TTS
+            _patch_tts_audio_loader()
 
             device = "cuda" if _cuda_available() else "cpu"
             if model_dir:

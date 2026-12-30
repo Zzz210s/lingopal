@@ -138,27 +138,23 @@ export function srSupported() {
 export function updateUsagePill(minutes, costUsd, budgetExceeded) {
   const pill = $("usagePill");
   if (!pill) return;
-  pill.textContent = `今日 ${Number(minutes || 0).toFixed(1)} 分钟 · ≈ $${Number(costUsd || 0).toFixed(4)}`;
+  const m = Number(minutes || 0), c = Number(costUsd || 0);
+  pill.textContent = c > 0 ? `今日 ${m.toFixed(1)} 分钟 · ≈ $${c.toFixed(4)}` : `今日 ${m.toFixed(1)} 分钟`;
   pill.classList.toggle("warn", !!budgetExceeded);
   pill.classList.toggle("bad", !!budgetExceeded);
-  pill.title = budgetExceeded
-    ? "今日预算已用完，建议结束本次练习（可在设置中调高每日预算）"
-    : "今日已用时长 / 费用估算";
+  pill.title = budgetExceeded ? "今日预算已用完，建议结束本次练习" : "今日练习时长";
 }
 
 /* ============================ 设置收集 / 保存 ============================ */
 export function collectSettings() {
-  const engine = $("selTtsEngine")?.value || state.settings.ttsEngine || "piper";
-  const picked = $("selTtsVoice")?.value || "";
+  const s = state.settings || {};
+  const engine = s.ttsEngine || "piper";
   return {
-    targetLang: state.settings.targetLang,
-    voice: $("selVoice")?.value || state.settings.voice || "marin",
-    activeDocId: state.settings.activeDocId || "",
+    targetLang: s.targetLang || "es",
+    activeDocId: s.activeDocId || "",
     ttsEngine: engine,
-    ttsVoice: engine === "xtts" ? state.settings.ttsVoice || "" : picked || state.settings.ttsVoice || "",
-    voiceProfileId: engine === "xtts" ? picked : state.settings.voiceProfileId || "",
-    dailyMinutes: state.settings.dailyMinutes,
-    dailyBudgetUsd: state.settings.dailyBudgetUsd,
+    ttsVoice: s.ttsVoice || "",
+    voiceProfileId: engine === "xtts" ? s.voiceProfileId || "" : "",
   };
 }
 export function persistSettingsDebounced() {

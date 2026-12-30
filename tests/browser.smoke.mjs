@@ -127,9 +127,10 @@ try {
     ]) {
       assert.equal(await page.locator("#" + id).count(), 0, `#${id} 应已移除`);
     }
-    assert.equal(await page.locator("#selTtsEngine").count(), 1, "应保留语音合成引擎");
+    assert.equal(await page.locator("#selTtsEngine").count(), 0, "语音引擎应合并进音色选择");
     assert.equal(await page.locator("#selTtsVoice").count(), 1, "应保留音色选择");
     assert.equal(await page.locator("#segLang").count(), 1, "应保留练习语言");
+    assert.equal(await page.locator("#btnDoneUtterance").count(), 0, "已完成改为按住说话，无需“说完了”按钮");
 
     // 切到西班牙语：设置自动套用 DELE A2
     await page.locator('#segLang button[data-lang="es"]').click();

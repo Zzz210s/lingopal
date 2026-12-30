@@ -122,7 +122,7 @@ test("e2e: mock voice session, settings, history, export, docs", async () => {
 
     const meta = await (await fetch(`${base}/api/meta`)).json();
     assert.equal(meta.provider, "mock");
-    assert.equal(meta.version, "0.10.0");
+    assert.equal(meta.version, "0.10.1");
     assert.deepEqual(
       meta.systems.map((s) => s.id).sort(),
       ["cambridge", "dele", "ielts", "siele", "toefl"],
