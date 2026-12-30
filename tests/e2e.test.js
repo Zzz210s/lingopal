@@ -92,6 +92,8 @@ test("e2e: mock voice session, settings, history, export, docs", async () => {
       LINGOPAL_DB: dbFile,
       VOICE_PROVIDER: "auto",
       OPENAI_API_KEY: "",
+      LOCAL_LLM_EXE: "__no_local_llm__.exe",
+      LOCAL_LLM_GGUF: "__no_local_llm__.gguf",
     },
     stdio: ["ignore", "pipe", "pipe"],
   });
@@ -120,7 +122,7 @@ test("e2e: mock voice session, settings, history, export, docs", async () => {
 
     const meta = await (await fetch(`${base}/api/meta`)).json();
     assert.equal(meta.provider, "mock");
-    assert.equal(meta.version, "0.9.0");
+    assert.equal(meta.version, "0.10.0");
     assert.deepEqual(
       meta.systems.map((s) => s.id).sort(),
       ["cambridge", "dele", "ielts", "siele", "toefl"],
@@ -391,6 +393,8 @@ test("e2e: daily budget hard limit returns 402 and budget 0 disables it", async 
       LINGOPAL_DB: dbFile,
       VOICE_PROVIDER: "auto",
       OPENAI_API_KEY: "",
+      LOCAL_LLM_EXE: "__no_local_llm__.exe",
+      LOCAL_LLM_GGUF: "__no_local_llm__.gguf",
     },
     stdio: ["ignore", "pipe", "pipe"],
   });

@@ -420,7 +420,7 @@ export function defaultSettings(cfgVoice: string, cfgSpeed: number): Settings {
     dailyMinutes: 30,
     dailyBudgetUsd: 3,
     activeDocId: "",
-    ttsEngine: "kokoro",
+    ttsEngine: "piper",
     ttsVoice: "",
     llmModel: "",
     voiceProfileId: "",
@@ -436,7 +436,7 @@ export function coerceSettings(s: Settings): Settings {
   if (!LANGS[out.targetLang]) out.targetLang = "es";
   const ld = LANG_DEFAULTS[out.targetLang] || LANG_DEFAULTS.es;
   if (typeof out.activeDocId !== "string") out.activeDocId = "";
-  if (!["kokoro", "edge", "xtts"].includes(out.ttsEngine)) out.ttsEngine = "kokoro";
+  if (!["piper", "kokoro", "edge", "xtts"].includes(out.ttsEngine)) out.ttsEngine = "piper";
   if (typeof out.ttsVoice !== "string") out.ttsVoice = "";
   if (typeof out.voiceProfileId !== "string") out.voiceProfileId = "";
   if (typeof out.voice !== "string" || !/^[a-zA-Z0-9_-]{2,30}$/.test(out.voice)) out.voice = "marin";
@@ -480,7 +480,7 @@ export function validateSettingsPatch(patch: Record<string, unknown>, base: Sett
   };
   if (typeof patch.targetLang === "string" && LANGS[patch.targetLang]) out.targetLang = patch.targetLang;
   if (typeof patch.voice === "string" && /^[a-zA-Z0-9_-]{2,30}$/.test(patch.voice)) out.voice = patch.voice;
-  if (typeof patch.ttsEngine === "string" && ["kokoro", "edge", "xtts"].includes(patch.ttsEngine)) {
+  if (typeof patch.ttsEngine === "string" && ["piper", "kokoro", "edge", "xtts"].includes(patch.ttsEngine)) {
     out.ttsEngine = patch.ttsEngine;
   }
   if (typeof patch.ttsVoice === "string" && patch.ttsVoice.length <= 80) out.ttsVoice = patch.ttsVoice.trim();

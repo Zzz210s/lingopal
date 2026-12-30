@@ -70,7 +70,7 @@ export async function speakViaServer(text, opts = {}) {
   const lv = localVoiceMeta();
   if (!lv || state.meta?.provider === "mock") { speakText(t); return; }
   const s = state.settings || {};
-  const engine = opts.engine || s.ttsEngine || lv.ttsEngine || "kokoro";
+  const engine = opts.engine || s.ttsEngine || lv.ttsEngine || "piper";
   const payload = {
     text: t,
     engine,
@@ -129,10 +129,10 @@ export function renderVoiceControls() {
   const lv = localVoiceMeta();
   const engineSel = $("selTtsEngine");
   if (engineSel) {
-    const curEngine = s.ttsEngine || lv?.ttsEngine || "kokoro";
+    const curEngine = s.ttsEngine || lv?.ttsEngine || "piper";
     if (engineSel.value !== curEngine) engineSel.value = curEngine;
   }
-  const engine = engineSel ? engineSel.value : "kokoro";
+  const engine = engineSel ? engineSel.value : "piper";
   const voices = lv?.voices || {};
   const curLang = (s.variant || ttsLang() || "es-ES").slice(0, 2);
   let items = [];
@@ -145,6 +145,9 @@ export function renderVoiceControls() {
   } else if (engine === "edge") {
     const list = voices.edge?.[curLang] || voices.edge?.en || [];
     items = list.map((id) => ({ value: id, label: id }));
+  } else if (engine === "piper") {
+    const list = voices.piper?.[curLang] || voices.piper?.en || [];
+    items = list.map((id) => ({ value: id, label: id.replace(/_/g, " ").replace(/-/g, " · ") }));
   } else {
     const list = voices.kokoro?.[curLang] || voices.kokoro?.en || [];
     items = list.map((id) => ({ value: id, label: id }));
@@ -156,14 +159,20 @@ export function renderVoiceControls() {
     sel.disabled = !items.length;
   }
   const defaultModel = lv?.llmModelDefault || m.coachModel || "";
+  const localLlm = lv?.localLlm || null;
   const fv = $("fieldVoiceOpenai");
   if (fv) fv.style.display = m.provider === "openai" ? "" : "none";
   const hint = $("ttsHint");
   if (hint) {
     if (m.provider === "local") {
-      hint.textContent = lv?.available
-        ? `本地语音就绪：Qwen3-ASR 识别 + ${engine} 合成；对话模型来自 OpenCode Go（${defaultModel}）。`
-        : "本地语音 sidecar 未启动（运行 voice\\start_voice.cmd）。未启动时将自动回退为文字模式（浏览器朗读）。";
+      const llmNote = localLlm?.available
+        ? `本地对话模型 ${localLlm.model || m.model}（超低延迟）`
+        : `对话模型来自 OpenCode Go（${defaultModel}）`;
+      hint.textContent = lv?.ready
+        ? `本地语音就绪：按住说话，松开立刻识别（Qwen3-ASR）+ ${engine} 合成；${llmNote}。`
+        : lv?.available
+          ? "本地语音引擎正在预热（Qwen3-ASR + TTS），就绪后即可开始。"
+          : "本地语音 sidecar 未启动（运行 voice\\start_voice.cmd）。未启动时将自动回退为文字模式（浏览器朗读）。";
     } else if (m.provider === "text") {
       hint.textContent = "文字模型语音模式：浏览器语音识别 + 浏览器朗读。运行 voice\\start_voice.cmd 后可升级为本地 ASR + TTS。";
     } else if (m.provider === "openai") {

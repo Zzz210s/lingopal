@@ -57,6 +57,13 @@ export interface AppConfig {
   embedModel: string;
   /** Auto-start the local voice sidecar (env VOICE_AUTOSTART). */
   sidecarAutostart: boolean;
+  /** Local llama.cpp server (OpenAI /responses compatible) for ultra-low-latency dialogue. */
+  localLlmUrl: string;
+  localLlmModel: string;
+  localLlmAutostart: boolean;
+  localLlmExe: string;
+  localLlmGguf: string;
+  localLlmCtx: number;
 }
 
 /** Document ingestion limits. */
@@ -95,11 +102,17 @@ export function loadConfig(): AppConfig {
     speed: Number(process.env.VOICE_SPEED || 1.0),
     providerPreference: (process.env.VOICE_PROVIDER || "auto").toLowerCase(),
     voiceSidecarUrl: (process.env.VOICE_SIDECAR_URL || "http://127.0.0.1:8178").replace(/\/$/, ""),
-    ttsEngine: (process.env.TTS_ENGINE || "kokoro").toLowerCase(),
+    ttsEngine: (process.env.TTS_ENGINE || "piper").toLowerCase(),
     ttsVoice: process.env.TTS_VOICE || "",
     logLevel: (process.env.LOG_LEVEL || "info").trim().toLowerCase() || "info",
     embedModel: (process.env.EMBED_MODEL || "").trim(),
     sidecarAutostart: !["0", "false"].includes((process.env.VOICE_AUTOSTART ?? "true").trim().toLowerCase()),
+    localLlmUrl: (process.env.LOCAL_LLM_URL || "http://127.0.0.1:8081/v1").replace(/\/$/, ""),
+    localLlmModel: (process.env.LOCAL_LLM_MODEL || "qwen3-local").trim(),
+    localLlmAutostart: !["0", "false"].includes((process.env.LOCAL_LLM_AUTOSTART ?? "true").trim().toLowerCase()),
+    localLlmExe: path.resolve(ROOT, process.env.LOCAL_LLM_EXE || "voice/llama/llama-server.exe"),
+    localLlmGguf: path.resolve(ROOT, process.env.LOCAL_LLM_GGUF || "voice/models/llm/Qwen3-4B-Instruct-2507-Q4_K_M.gguf"),
+    localLlmCtx: Number(process.env.LOCAL_LLM_CTX || 4096) || 4096,
   };
 }
 
@@ -108,11 +121,17 @@ export function resolveProvider(cfg: AppConfig): VoiceProviderName {
   if (pref === "mock") return "mock";
   if (pref === "openai") return cfg.realtimeApiKey ? "openai" : cfg.openaiApiKey ? "local" : "mock";
   if (pref === "text") return cfg.openaiApiKey ? "text" : "mock";
-  if (pref === "local") return cfg.openaiApiKey ? "local" : "mock";
-  // auto: prefer OpenAI Realtime when a realtime key exists, else the local voice pipeline,
-  // else plain text mode, else mock.
+  if (pref === "local") return "local";
+  // auto: prefer OpenAI Realtime when a realtime key exists, else the local voice pipeline
+  // (works fully offline with the local llama.cpp dialogue model), else mock.
   if (cfg.realtimeApiKey) return "openai";
-  return cfg.openaiApiKey ? "local" : "mock";
+  if (cfg.openaiApiKey) return "local";
+  return localLlmFilesPresent(cfg) ? "local" : "mock";
+}
+
+/** True when the local llama.cpp dialogue model files exist on disk. */
+export function localLlmFilesPresent(cfg: Pick<AppConfig, "localLlmExe" | "localLlmGguf">): boolean {
+  return fs.existsSync(cfg.localLlmExe) && fs.existsSync(cfg.localLlmGguf);
 }
 
 /** True when the text-layer base URL is the OpenCode Go gateway (needs its session header). */

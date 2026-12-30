@@ -81,7 +81,9 @@ test("config: transcription cost per minute", () => {
 
 test("config: provider resolution follows key & preference", () => {
   const saved = { ...process.env };
-  const keys = ["VOICE_PROVIDER", "OPENAI_API_KEY", "OPENAI_BASE_URL", "REALTIME_API_KEY"];
+  const keys = ["VOICE_PROVIDER", "OPENAI_API_KEY", "OPENAI_BASE_URL", "REALTIME_API_KEY", "LOCAL_LLM_EXE", "LOCAL_LLM_GGUF"];
+  process.env.LOCAL_LLM_EXE = "__no_local_llm__.exe";
+  process.env.LOCAL_LLM_GGUF = "__no_local_llm__.gguf";
   try {
     delete process.env.OPENAI_BASE_URL;
     delete process.env.REALTIME_API_KEY;

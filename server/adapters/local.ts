@@ -15,6 +15,7 @@ export interface LocalVoiceOptions extends AdapterOptions {
   apiKey: string;
   baseUrl: string;
   chatModel: string;
+  chatLocal?: boolean;
   sidecarUrl: string;
   ttsEngine: string; // kokoro | edge | xtts
   ttsVoice: string; // "" = engine default
@@ -25,6 +26,8 @@ export interface LocalVoiceOptions extends AdapterOptions {
   vadSilenceMs?: number; // ms of silence that ends the learner's utterance (default 350)
   ttsMode?: "whole" | "stream"; // whole (default): synthesize the full reply once (smooth); stream: sentence streaming
   bargeIn?: boolean; // true = strict automatic barge-in; false (default) = half-duplex while AI speaks
+  /** Push-to-talk mode (按住说话): no automatic VAD endpoint, the client sends ptt_start/ptt_end. */
+  ptt?: boolean;
 }
 
 interface ChatTurn {
@@ -159,16 +162,70 @@ export class LocalVoiceAdapter implements VoiceAdapter {
   private loudFrames = 0;
   private transcribing = false;
   private speechStartedAt = 0;
+  // push-to-talk state
+  private ptt: boolean;
+  private pttHeld = false;
+  private pttTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(opts: LocalVoiceOptions) {
     this.opts = opts;
+    this.ptt = opts.ptt === true;
     this.instructions = opts.instructions;
+  }
+
+  private clearPttTimer(): void {
+    if (this.pttTimer) clearTimeout(this.pttTimer);
+    this.pttTimer = null;
+  }
+
+  /** Push-to-talk: user pressed and started speaking. */
+  pttStart(): void {
+    if (this.closed) return;
+    if (this.transcribing) return;
+    if (this.pttHeld) return;
+    // barge-in: stop any audio/generation that is still in flight
+    if (this.ttsRunning || this.ttsQueue.length || this.current || this.speaking) this.abortCurrent("barge-in");
+    this.clearPttTimer();
+    this.pttHeld = true;
+    this.speaking = true;
+    this.speechItemId = `litem_${Date.now().toString(36)}_${++this.seq}`;
+    this.speechFrames = [];
+    this.speechFrameCount = 0;
+    this.silenceCount = 0;
+    this.loudFrames = 0;
+    this.preRoll = [];
+    this.speechStartedAt = Date.now();
+    this.opts.onEvent({ type: "speech_started", itemId: this.speechItemId });
+    this.pttTimer = setTimeout(() => {
+      if (this.pttHeld) this.pttEnd();
+    }, 30000);
+  }
+
+  /** Push-to-talk: user released the button → finish the utterance immediately (0 ms endpoint wait). */
+  pttEnd(): void {
+    this.clearPttTimer();
+    if (!this.pttHeld) return;
+    this.pttHeld = false;
+    if (!this.speaking) return;
+    if (this.transcribing) return;
+    if (this.speechFrameCount < MIN_SPEECH_FRAMES) {
+      const itemId = this.speechItemId;
+      this.speaking = false;
+      this.speechFrames = [];
+      this.speechFrameCount = 0;
+      this.opts.onEvent({ type: "speech_stopped", itemId });
+      this.opts.onEvent({ type: "transcript_failed", itemId, message: "说话时间太短" });
+      return;
+    }
+    this.endUtterance();
   }
 
   connect(): void {
     this.opts.onEvent({
       type: "notice",
-      message: `本地语音模式：Qwen3-ASR 识别 + ${this.opts.ttsEngine} 语音合成；对话由 ${this.opts.chatModel} 生成。`,
+      message: this.ptt
+        ? `本地语音模式：按住说话（松开立刻识别）· Qwen3-ASR + ${this.opts.ttsEngine} 语音合成 · 对话由 ${this.opts.chatModel} 生成。`
+        : `本地语音模式：Qwen3-ASR 识别 + ${this.opts.ttsEngine} 语音合成；对话由 ${this.opts.chatModel} 生成。`,
     });
     this.opts.onEvent({
       type: "ready",
@@ -221,6 +278,26 @@ export class LocalVoiceAdapter implements VoiceAdapter {
   }
 
   private feedSamples(chunk: Float32Array): void {
+    if (this.ptt) {
+      for (let off = 0; off < chunk.length; off += FRAME) {
+        const frame = chunk.subarray(off, Math.min(chunk.length, off + FRAME));
+        if (frame.length < FRAME) break;
+        if (this.pttHeld && this.speaking) {
+          this.speechFrames.push(frame.slice());
+          this.speechFrameCount += 1;
+          if (this.speechFrameCount >= MAX_UTTERANCE_FRAMES) {
+            this.clearPttTimer();
+            this.pttHeld = false;
+            this.endUtterance();
+            break;
+          }
+        } else if (!this.speaking) {
+          this.preRoll.push(frame.slice());
+          if (this.preRoll.length > PREROLL_FRAMES) this.preRoll.shift();
+        }
+      }
+      return;
+    }
     const ttsBusy = this.ttsRunning || this.ttsQueue.length > 0;
     for (let off = 0; off < chunk.length; off += FRAME) {
       const frame = chunk.subarray(off, Math.min(chunk.length, off + FRAME));
@@ -310,7 +387,10 @@ export class LocalVoiceAdapter implements VoiceAdapter {
     this.loudFrames = 0;
     this.preRoll = [];
     this.opts.onEvent({ type: "speech_stopped", itemId });
-    if (speechFrames < MIN_SPEECH_FRAMES || !frames.length) return;
+    if (speechFrames < MIN_SPEECH_FRAMES || !frames.length) {
+      if (this.ptt) this.opts.onEvent({ type: "transcript_failed", itemId, message: "说话时间太短" });
+      return;
+    }
     void this.transcribeAndReply(itemId, frames);
   }
 
@@ -389,6 +469,8 @@ export class LocalVoiceAdapter implements VoiceAdapter {
 
   close(): void {
     this.closed = true;
+    this.clearPttTimer();
+    this.pttHeld = false;
     this.abortCurrent("closed");
   }
 
@@ -441,6 +523,11 @@ export class LocalVoiceAdapter implements VoiceAdapter {
       : this.instructions;
     const input: ChatTurn[] = [...this.history];
     if (!input.length) input.push({ role: "user", content: "（请开始）" });
+    // llama.cpp /responses rejects assistant items without an explicit `type` field,
+    // so local-model mode sends the conversation as a plain transcript string.
+    const chatInput = this.opts.chatLocal
+      ? input.map((t) => `${t.role === "assistant" ? "Assistant" : "User"}: ${t.content}`).join("\n")
+      : input;
 
     let usage: { input_tokens?: number; output_tokens?: number } | null = null;
     let ttsBuf = "";
@@ -450,7 +537,7 @@ export class LocalVoiceAdapter implements VoiceAdapter {
     const chatBody: Record<string, unknown> = {
       model: this.opts.chatModel,
       instructions,
-      input,
+      input: chatInput,
       stream: true,
       max_output_tokens: 400,
     };
@@ -625,6 +712,11 @@ export class LocalVoiceAdapter implements VoiceAdapter {
       if (lang === "es") return variant.includes("-mx") ? "es-MX-DaliaNeural" : "es-ES-ElviraNeural";
       if (lang === "zh") return "zh-CN-XiaoxiaoNeural";
       return variant.includes("gb") ? "en-GB-SoniaNeural" : "en-US-AriaNeural";
+    }
+    if (this.opts.ttsEngine === "piper") {
+      if (lang === "es") return "es_MX-claude-high";
+      if (lang === "en") return "en_US-lessac-medium";
+      return "";
     }
     if (lang === "es") return "ef_dora";
     if (lang === "zh") return "zf_xiaoxiao";

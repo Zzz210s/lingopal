@@ -1,6 +1,6 @@
 // LingoPal · 入口：事件绑定与初始化（ES module）
 import { $, state, showBanner, showToast, updateUsagePill, srSupported, persistSettingsDebounced } from "./core.js";
-import { refreshMic } from "./audio.js";
+import { refreshMic, flushPlayback, playFiller } from "./audio.js";
 import {
   renderVoiceControls, refreshVoiceProfiles, renderVoicesDialog, openVoices,
   uploadCloneVoice, addTrainedVoice, trainVoiceProfile, speakViaServer, ttsLang,
@@ -104,7 +104,45 @@ function bindSessionControls() {
     if (!state.ended && state.session) stopByUser();
     else backToSetup();
   });
-  $("btnMic").addEventListener("click", () => {
+  // Push-to-talk (local voice mode): hold to talk, release to finish (0 ms endpoint).
+  const micBtn = $("btnMic");
+  const pttDown = (ev) => {
+    if (!state.pttMode || state.ended || state.stopping) return;
+    if (!state.micReady || state.mock) return;
+    ev.preventDefault();
+    try { micBtn.setPointerCapture(ev.pointerId); } catch { /* ignore */ }
+    if (state.pttHeld) return;
+    state.pttHeld = true;
+    state.micMuted = false;
+    state.pttHeldClean = false;
+    window.__lpPtt = { downAt: performance.now() };
+    flushPlayback();
+    if (state.ws?.readyState === 1) {
+      try { state.ws.send(JSON.stringify({ type: "ptt_start" })); } catch { /* ignore */ }
+    }
+    refreshMic();
+  };
+  const pttUp = (ev) => {
+    if (!state.pttMode || !state.pttHeld) return;
+    ev.preventDefault();
+    state.pttHeld = false;
+    const tUp = performance.now();
+    if (state.ws?.readyState === 1) {
+      try { state.ws.send(JSON.stringify({ type: "ptt_end" })); } catch { /* ignore */ }
+    }
+    // E: play a cached short filler immediately so the learner hears a response within ~0.1 s.
+    playFiller(state.settings?.targetLang || state.meta?.settings?.targetLang || "es");
+    const tFiller = performance.now();
+    window.__lpPtt = { ...(window.__lpPtt || {}), upAt: tUp, fillerAt: tFiller, fillerDelayMs: tFiller - tUp };
+    refreshMic();
+  };
+  micBtn.addEventListener("pointerdown", pttDown);
+  micBtn.addEventListener("pointerup", pttUp);
+  micBtn.addEventListener("pointercancel", pttUp);
+  micBtn.addEventListener("lostpointercapture", pttUp);
+  micBtn.addEventListener("contextmenu", (ev) => { if (state.pttMode) ev.preventDefault(); });
+  micBtn.addEventListener("click", () => {
+    if (state.pttMode) return;
     if (state.textVoice) {
       if (!srSupported()) { showToast(state.recogError || "此浏览器不支持语音识别，请用输入框打字"); return; }
       if (state.recogActive) stopRecog(); else startRecog();

@@ -1,6 +1,8 @@
 node_modules/
 .env
-data/
+data/*
+!data/fillers/
+!data/fillers/**
 *.log
 voice/.venv/
 voice/models/
@@ -12,3 +14,7 @@ __pycache__/
 *.pyc
 
 voice/ffmpeg/
+
+_dl/
+voice/llama/
+voice/piper/

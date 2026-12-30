@@ -40,6 +40,9 @@ export const state = {
   turnTexts: new Map(),
   currentAudioItemId: null,
   currentAudioResponseId: null,
+  pttMode: false,
+  pttHeld: false,
+  fillers: null,
   saveTimer: null,
   assessment: null,
   assessmentSystem: "",
@@ -145,7 +148,7 @@ export function updateUsagePill(minutes, costUsd, budgetExceeded) {
 
 /* ============================ 设置收集 / 保存 ============================ */
 export function collectSettings() {
-  const engine = $("selTtsEngine")?.value || state.settings.ttsEngine || "kokoro";
+  const engine = $("selTtsEngine")?.value || state.settings.ttsEngine || "piper";
   const picked = $("selTtsVoice")?.value || "";
   return {
     targetLang: state.settings.targetLang,

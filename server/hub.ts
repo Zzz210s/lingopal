@@ -8,7 +8,8 @@ import {
   estimateTranscribeCost,
   resolveProvider,
 } from "./config.ts";
-import { buildInstructions, resolveLevelProfile, LANGS, type LangCode } from "./prompt.ts";
+import { buildInstructions, buildCompactInstructions, resolveLevelProfile, LANGS, type LangCode } from "./prompt.ts";
+import { ensureLocalLlm } from "./localLlm.ts";
 import { log, logError } from "./logger.ts";
 import { isBudgetExceeded } from "./budget.ts";
 import { rankFocusKps } from "./retrieval.ts";
@@ -792,7 +793,20 @@ export function handleVoiceConnection(ws: WebSocket, sessionId: string, cfg: App
           chatModel: llmModel,
         });
       } else {
-        const ttsEngine = (settings.ttsEngine || cfg.ttsEngine || "kokoro").toLowerCase();
+        // Ultra-low-latency plan D: local llama.cpp dialogue model (小脑) first, cloud Go as fallback.
+        const localLlmOk = await ensureLocalLlm(cfg);
+        let chatModel = llmModel;
+        let chatBaseUrl = cfg.openaiBaseUrl;
+        let chatApiKey = cfg.openaiApiKey;
+        if (localLlmOk) {
+          chatModel = cfg.localLlmModel;
+          chatBaseUrl = cfg.localLlmUrl;
+          chatApiKey = "local";
+          opts.instructions = buildCompactInstructions(lang);
+        } else if (!cfg.openaiApiKey) {
+          send({ type: "notice", message: "本地对话模型未就绪，且未配置 OPENAI_API_KEY：无法生成回复。" });
+        }
+        const ttsEngine = (settings.ttsEngine || cfg.ttsEngine || "piper").toLowerCase();
         const ttsVoice = (settings.ttsVoice || cfg.ttsVoice || "").trim();
         let refWav: string | undefined;
         let modelDir: string | undefined;
@@ -813,9 +827,11 @@ export function handleVoiceConnection(ws: WebSocket, sessionId: string, cfg: App
         }
         adapter = new LocalVoiceAdapter({
           ...opts,
-          apiKey: cfg.openaiApiKey,
-          baseUrl: cfg.openaiBaseUrl,
-          chatModel: llmModel,
+          apiKey: chatApiKey,
+          baseUrl: chatBaseUrl,
+          chatModel,
+          chatLocal: localLlmOk,
+          ptt: true,
           sidecarUrl: cfg.voiceSidecarUrl,
           ttsEngine,
           ttsVoice,
@@ -840,6 +856,8 @@ export function handleVoiceConnection(ws: WebSocket, sessionId: string, cfg: App
     while (queuedMessages.length && adapter) {
       const m = queuedMessages.shift()!;
       if (m.type === "audio" && typeof m.b64 === "string") adapter.sendAudio(m.b64);
+      else if (m.type === "ptt_start" && typeof (adapter as any).pttStart === "function") (adapter as any).pttStart();
+      else if (m.type === "ptt_end" && typeof (adapter as any).pttEnd === "function") (adapter as any).pttEnd();
       else if (m.type === "user_text" && typeof m.text === "string") adapter.sendUserText(m.text);
       else if (m.type === "interrupt") {
         adapter.interrupt({
@@ -928,6 +946,17 @@ export function handleVoiceConnection(ws: WebSocket, sessionId: string, cfg: App
       case "end_utterance": {
         // "Done speaking" button: end the utterance without waiting for the silence timer.
         if (adapter && typeof (adapter as any).forceEndUtterance === "function") (adapter as any).forceEndUtterance();
+        return;
+      }
+      case "ptt_start":
+      case "ptt_end": {
+        if (!started) void startUpstream();
+        if (!adapter) {
+          if (queuedMessages.length < 200) queuedMessages.push({ type: msg.type });
+          return;
+        }
+        if (msg.type === "ptt_start" && typeof (adapter as any).pttStart === "function") (adapter as any).pttStart();
+        if (msg.type === "ptt_end" && typeof (adapter as any).pttEnd === "function") (adapter as any).pttEnd();
         return;
       }
       case "stop": {

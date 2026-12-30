@@ -4,7 +4,7 @@ import {
   langName, variantLabel, flagOf, systemShort, scenarioLabel, profileLabel, modeLabel,
   updateUsagePill, collectSettings,
 } from "./core.js";
-import { setupAudio, teardownAudio, flushPlayback, sendInterrupt, refreshMic, playPcm, playPcmBytes } from "./audio.js";
+import { setupAudio, teardownAudio, flushPlayback, sendInterrupt, refreshMic, playPcm, playPcmBytes, loadFillers } from "./audio.js";
 import { stopTts, stopServerTts, speakText } from "./tts.js";
 import {
   newDraft, findDraftByUserItem, findDraftByResponse, appendUserBubble, ensureAssistantBubble,
@@ -68,7 +68,8 @@ export function handleServerMessage(msg) {
         : undefined;
       // 本地语音默认半双工（bargeIn=off）：不向前端发送会取消当前回复的打断；
       // 仅当开启严格自动打断（bargeIn=auto）或非本地模式（realtime / 浏览器朗读）才主动 cancel。
-      const allowBarge = state.provider !== "local" || state.settings?.bargeIn === "auto";
+      // 本地 PTT 模式：pressed key 已由服务端 abortCurrent 处理，前端不再发 interrupt（避免取消新一轮回答）。
+      const allowBarge = !state.pttMode && (state.provider !== "local" || state.settings?.bargeIn === "auto");
       if (allowBarge) sendInterrupt(aid, playedMs);
       const d = findDraftByUserItem(msg.itemId) || newDraft({ userItemId: msg.itemId });
       appendUserBubble(d, "");
@@ -199,6 +200,7 @@ function onTiming(d) {
 }
 
 function onReady(msg) {
+  state.pttMode = state.provider === "local";
   state.limitSec = msg.sessionLimitSec || 900;
   state.startedAt = Date.now();
   state.mock = !!msg.mock;
@@ -219,7 +221,11 @@ function onReady(msg) {
     showBanner("AI 语音模式：对话由文字模型生成，AI 回复会自动朗读；点麦克风按钮开启浏览器语音识别（也可直接打字）。", "", true);
   }
   if (state.provider === "local") {
-    showBanner(`本地语音模式：Qwen3-ASR 识别 + ${state.settings?.ttsEngine || "kokoro"} 朗读；对话由 ${msg.model} 生成，直接开口说话即可。`, "", true);
+    showBanner(`本地语音模式（按住说话 · 松开即答）：Qwen3-ASR 识别 + ${state.settings?.ttsEngine || "piper"} 合成；对话由 ${msg.model} 生成。`, "", true);
+    $("btnDoneUtterance")?.classList.add("hidden");
+    loadFillers(msg.targetLang || state.settings?.targetLang || "es").catch(() => {});
+  } else {
+    $("btnDoneUtterance")?.classList.remove("hidden");
   }
   if (msg.mock) {
     if (state.meta?.hasKey) {
@@ -281,6 +287,8 @@ function resetSessionUI() {
   state.userSpeaking = false;
   state.currentAudioItemId = null;
   state.currentAudioResponseId = null;
+  state.pttMode = false;
+  state.pttHeld = false;
   $("latencyPill")?.classList.add("hidden");
   state.bargeChunks = 0;
   state.bargeGuardAt = 0;
@@ -374,6 +382,7 @@ function connectWs(sessionId) {
     if (state.ws !== ws) return;
     if (ev.data instanceof ArrayBuffer) {
       // A+B: server → browser audio is a raw binary PCM16 LE frame
+      if (window.__lpPtt && !window.__lpPtt.firstFrameAt) window.__lpPtt.firstFrameAt = performance.now();
       if (!state.ended && !state.stopping) playPcmBytes(new Uint8Array(ev.data), state.currentAudioResponseId);
       return;
     }

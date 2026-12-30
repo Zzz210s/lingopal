@@ -29,6 +29,7 @@ export interface SidecarHealth {
   models_loaded?: string[];
   asr: SidecarAsrHealth;
   tts: {
+    piper?: SidecarTtsEngineHealth;
     kokoro: SidecarTtsEngineHealth;
     edge: SidecarTtsEngineHealth;
     xtts: SidecarTtsEngineHealth;
@@ -124,7 +125,7 @@ export async function sidecarHealth(url: string, timeoutMs = 4000): Promise<Side
 
 export interface SidecarTtsRequest {
   text: string;
-  engine: string; // kokoro | edge | xtts
+  engine: string; // piper | kokoro | edge | xtts
   voice?: string;
   lang: string; // es | en | zh
   speed?: number;

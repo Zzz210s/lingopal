@@ -32,12 +32,13 @@ import {
   sidecarTrainStatus,
   type SidecarHealth,
 } from "./tts.ts";
-import { textHeaders } from "./config.ts";
+import { textHeaders, localLlmFilesPresent } from "./config.ts";
+import { ensureLocalLlm, stopLocalLlm, localLlmStatus } from "./localLlm.ts";
 
 const cfg = loadConfig();
 const provider = resolveProvider(cfg);
 const webDir = path.join(ROOT, "web");
-const VERSION = "0.9.0";
+const VERSION = "0.10.0";
 const DATA_DIR = path.join(ROOT, "data");
 const VOICES_DIR = path.join(DATA_DIR, "voices");
 const BACKUPS_DIR = path.join(DATA_DIR, "backups");
@@ -279,6 +280,9 @@ async function meta() {
   if (provider === "local" && cfg.sidecarAutostart && !sidecarOk) void maybeSpawnSidecar();
   const settings = db.getSettings(defaults);
   const voices = sidecarOk ? await getSidecarVoices() : null;
+  const llmFiles = localLlmFilesPresent(cfg);
+  const llmStatus = provider === "local" && llmFiles ? await localLlmStatus(cfg) : null;
+  const useLocalLlm = Boolean(llmStatus?.available);
   return {
     version: VERSION,
     provider,
@@ -290,7 +294,9 @@ async function meta() {
       provider === "openai"
         ? cfg.realtimeModel
         : provider === "local"
-          ? settings.llmModel || cfg.llmModel || cfg.coachModel
+          ? useLocalLlm
+            ? cfg.localLlmModel
+            : settings.llmModel || cfg.llmModel || cfg.coachModel
           : provider === "text"
             ? settings.llmModel || cfg.llmModel || cfg.coachModel
             : "mock",
@@ -311,10 +317,27 @@ async function meta() {
       ttsEngine: settings.ttsEngine || cfg.ttsEngine,
       ttsVoice: settings.ttsVoice || cfg.ttsVoice,
       voices: voices || null,
-      engines: ["kokoro", "edge", "xtts"],
+      engines: ["piper", "kokoro", "edge", "xtts"],
       llmModelDefault: cfg.llmModel,
+      localLlm: llmStatus
+        ? { files: llmFiles, available: llmStatus.available, model: cfg.localLlmModel, url: cfg.localLlmUrl, error: llmStatus.error }
+        : { files: llmFiles, available: false, model: cfg.localLlmModel, url: cfg.localLlmUrl, error: "" },
     },
     voices: VOICES,
+    fillers: (() => {
+      const out: Record<string, string[]> = { en: [], es: [] };
+      for (const l of ["en", "es"]) {
+        try {
+          const dir = path.join(DATA_DIR, "fillers", l);
+          for (const f of fs.readdirSync(dir).filter((x) => /^filler_\d+\.wav$/.test(x)).sort()) {
+            out[l].push(`/api/fillers/${l}/${f}`);
+          }
+        } catch {
+          /* no fillers yet */
+        }
+      }
+      return out;
+    })(),
     langs: Object.values(LANGS).map((l) => ({
       code: l.code,
       name: l.name,
@@ -361,8 +384,8 @@ const server = http.createServer(async (req, res) => {
         const text = String(body.text || "").trim().slice(0, 2000);
         if (!text) return sendJson(res, 400, { error: "text required" });
         const s = db.getSettings(defaults);
-        const engine = String(body.engine || s.ttsEngine || cfg.ttsEngine || "kokoro").toLowerCase();
-        if (!["kokoro", "edge", "xtts"].includes(engine)) {
+        const engine = String(body.engine || s.ttsEngine || cfg.ttsEngine || "piper").toLowerCase();
+        if (!["piper", "kokoro", "edge", "xtts"].includes(engine)) {
           return sendJson(res, 400, { error: "unsupported tts engine" });
         }
         let voice = String(body.voice ?? s.ttsVoice ?? cfg.ttsVoice ?? "").trim();
@@ -732,6 +755,15 @@ const server = http.createServer(async (req, res) => {
           return sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) });
         }
       }
+      if (method === "GET" && pathname.startsWith("/api/fillers/")) {
+        const rel = pathname.slice("/api/fillers/".length);
+        if (!/^(en|es)\/filler_\d+\.wav$/.test(rel)) return sendJson(res, 404, { error: "not found" });
+        const file = path.join(DATA_DIR, "fillers", rel);
+        if (!fs.existsSync(file)) return sendJson(res, 404, { error: "not found" });
+        res.writeHead(200, { "content-type": "audio/wav", "cache-control": "public, max-age=86400" });
+        fs.createReadStream(file).on("error", () => res.destroy()).pipe(res);
+        return;
+      }
       if (method === "GET" && pathname === "/api/export") {
         const data = JSON.stringify(db.exportAll(), null, 2);
         const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-");
@@ -835,11 +867,17 @@ server.listen(port, cfg.host, () => {
       : provider === "text"
         ? `  → 引擎: 文字模型语音模式 (${cfg.coachModel}) · AI 对话由模型生成，浏览器负责朗读与语音识别 · 评估 ${cfg.assessModel}`
         : provider === "local"
-          ? `  → 引擎: 本地语音模式 (${cfg.voiceSidecarUrl}) · 对话 ${cfg.llmModel} · ASR/TTS 由本机 sidecar 提供 · 评估 ${cfg.assessModel}`
+          ? `  → 引擎: 本地语音模式 (${cfg.voiceSidecarUrl}) · 对话 ${localLlmFilesPresent(cfg) ? `${cfg.localLlmModel}（本地 llama.cpp）` : cfg.llmModel} · ASR/TTS 由本机 sidecar 提供 · 评估 ${cfg.assessModel}`
           : "  → 引擎: 模拟模式（未检测到 OPENAI_API_KEY；在 .env 填入后重启即可启用真实语音）",
   );
   console.log("  按 Ctrl+C 退出\n");
   void maybeSpawnSidecar();
+  if (provider === "local" && localLlmFilesPresent(cfg)) {
+    void ensureLocalLlm(cfg).then((ok) => {
+      if (ok) console.log(`  → 本地对话模型已就绪: ${cfg.localLlmModel} (${cfg.localLlmUrl})`);
+      else console.log(`  → 本地对话模型未就绪：将回退云端模型（${cfg.llmModel || cfg.coachModel}）`);
+    });
+  }
   recoverStaleExtractions(cfg);
 });
 
@@ -868,6 +906,7 @@ async function shutdown(signal = "shutdown"): Promise<void> {
     }
     await closeAllVoiceSessionsGracefully(6000);
     await waitForPendingSessions(4000);
+    stopLocalLlm();
     await new Promise<void>((resolve) => {
       server.close(() => resolve());
     });

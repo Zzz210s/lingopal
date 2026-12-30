@@ -227,7 +227,7 @@ test("v0.6 settings: tts engine / voice / llm model / voice profile + voice_prof
   initDb(":memory:");
   const db = await import("../server/db.ts");
   const base = defaultSettings("marin", 1);
-  assert.equal(base.ttsEngine, "kokoro");
+  assert.equal(base.ttsEngine, "piper");
   assert.equal(base.llmModel, "");
   assert.equal(base.voiceProfileId, "");
   const v = validateSettingsPatch({ ttsEngine: "xtts", ttsVoice: "ef_dora", llmModel: "gpt-5.6-luna", voiceProfileId: "vp-abc" }, base);
@@ -236,7 +236,7 @@ test("v0.6 settings: tts engine / voice / llm model / voice profile + voice_prof
   assert.equal(v.llmModel, "", "对话模型不再可配置");
   assert.equal(v.voiceProfileId, "vp-abc");
   const bad = validateSettingsPatch({ ttsEngine: "nope" }, base);
-  assert.equal(bad.ttsEngine, "kokoro");
+  assert.equal(bad.ttsEngine, "piper");
   saveSettings({ ...base, ttsEngine: "xtts", ttsVoice: "ef_dora", llmModel: "gpt-5.6-luna", voiceProfileId: "vp-abc" });
   const s2 = getSettings(base);
   assert.equal(s2.ttsEngine, "xtts");

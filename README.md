@@ -1,4 +1,4 @@
-# LingoPal · 本地 AI 口语陪练（英语 / 西班牙语，v0.9.0）
+# LingoPal · 本地 AI 口语陪练（英语 / 西班牙语，v0.10.0）
 
 一个**本地运行**的实时语音口语陪练 Web 应用：浏览器开麦 → 你的电脑后端 → AI 实时语音对话。
 AI 以固定默认的**评价基准与水平**（英语：IELTS 6.0；西班牙语：DELE A2）扮演陪练，
@@ -8,6 +8,7 @@ AI 以固定默认的**评价基准与水平**（英语：IELTS 6.0；西班牙�
 > 设计评审文档：`PROPOSAL.md`（v0.2 基础方案）、`PROPOSAL-v0.3.md`（v0.4 评价体系 + 文档巩固方案）、`PROPOSAL-voice.md`（v0.6 本地语音方案）。
 > 评价体系中的 TOEFL iBT / SIELE 为模型内部可选基准，与 IELTS / DELE 一样均为**本地模拟评估，非官方成绩**。
 
+> **v0.10.0 重点（超低延迟 D+E：全本机对话 + 按住说话 + 接话词）**：本地语音会话改为 **按住说话（PTT）**：按住麦克风按钮说话、松开立即识别（0 ms 端点等待）；对话由**本机 llama.cpp + Qwen3-4B Instruct 2507（Q4_K_M，Vulkan）**生成（首字 ~50ms，完全离线、零费用，无需 OpenCode Go）；TTS 默认 **Piper**（单句合成 ~0.2s，es_MX-claude-high / en_US-lessac-medium）；松开按钮瞬间播放**缓存接话词**（Piper 预生成的「嗯/Claro/Bueno…」，8 条/语言）；实测 100 次真实对话（真实 ASR + 本地 LLM + Piper，无 mock）：**首声 100/100 ≤ 0.5s**（T1 实测 10ms 以内），实质回答首帧 p50 ≈ 1.14s（p90 1.48s，主要耗时在 Qwen3-ASR ~0.7s）。
 > **v0.9.0 重点（配置极简）**：界面只保留**练习语言**（English / Español）与**音色**（TTS 引擎 / 音色 / 音色库）两项配置；移除口音变体、评价体系、我的水平、教学模式、场景、单次时长、语速、对话模型、静音判定、流式模式、自动打断等选项，后端按语言强制默认（英语 → IELTS 6.0 · en-US；西班牙语 → DELE A2 · es-ES；场景自由对话、沉浸模式、单次 15 分钟、每日 30 分钟 / $3 预算）；同时移除法语/日语的界面、TTS 与文档解析支持。
 
 > **v0.8.0 重点（低延迟 A+B）**：回复默认改用快模型 `deepseek-v4.1-flash-fast`（支持 `/responses` 流式，可设置页切换）、端点静音判定 640→**350ms**（可在设置页调 300–640ms）、首句短句约束、**TTS 流式合成边收边播**（sidecar `/tts stream:true` + 子句级首块切分）、WS **二进制音频帧**双向传输、sidecar 启动后台预热 Kokoro/XTTS/ASR、新增「说完了」强制提交按钮与首响延迟胶囊 `⏱ 首响 x.xs`（`timing` 事件含 `asrMs/ttftMs/firstChunkMs/firstAudioMs/totalMs`）。
@@ -55,7 +56,7 @@ npm start                   # 启动 LingoPal 后端（也可直接双击项目�
 | `VOICE_PROVIDER` | `auto` | `auto`：有实时 Key 用 `openai`；只有文字 Key 用 `local`（本地语音：Qwen3-ASR + 本地 TTS，sidecar 未启动时自动回退文字模式）；都没有用 `mock`。可强制 `mock` / `text` / `local` / `openai` |
 | `VOICE_SIDECAR_URL` | `http://127.0.0.1:8178` | 本地语音 sidecar 地址（`voice/voice_server.py`） |
 | `VOICE_AUTOSTART` | `1` | 当 `VOICE_PROVIDER=local` 且 sidecar health 失败时自动拉起本地语音 sidecar（Windows 用 `voice/start_voice.cmd`）；`0` 关闭 |
-| `TTS_ENGINE` | `kokoro` | 默认语音合成引擎：`kokoro`（本地）/ `edge`（在线）/ `xtts`（克隆/训练音色） |
+| `TTS_ENGINE` | `piper` | 默认语音合成引擎：`piper`（本地超快，推荐）/ `kokoro`（本地）/ `edge`（在线）/ `xtts`（克隆/训练音色） |
 | `TTS_VOICE` | 空（自动） | 默认本地音色（留空按引擎与语言自动选） |
 | `REALTIME_MODEL` | `gpt-realtime-2.1-mini` | 实时语音模型；可换 `gpt-realtime-2.1`（更贵、更聪明） |
 | `TRANSCRIBE_MODEL` | `gpt-transcribe` | 用户语音转写模型（`gpt-live-transcribe` 更快但无 VAD；`gpt-realtime-whisper` 支持 delay） |
@@ -63,7 +64,13 @@ npm start                   # 启动 LingoPal 后端（也可直接双击项目�
 | `COACH_MODEL` | `gpt-4o-mini` | 文字教练模型（纠错 + 重述） |
 | `ASSESS_MODEL` | `gpt-5.4-mini` | 水平评估 / 定级模型（评估质量的关键） |
 | `EXTRACT_MODEL` | `gpt-5.4-mini` | 文档/音频知识点抽取模型 |
-| `LLM_MODEL` | `deepseek-v4.1-flash-fast` | 本地语音模式「对话」模型（界面不再提供切换） |
+| `LLM_MODEL` | `deepseek-v4.1-flash-fast` | 云端文字网关对话模型（本地对话模型文件不存在时使用） |
+| `LOCAL_LLM_AUTOSTART` | `1` | 检测到本地对话模型文件时自动拉起 llama-server（`voice/llama/llama-server.exe`） |
+| `LOCAL_LLM_URL` | `http://127.0.0.1:8081/v1` | 本地 llama.cpp 服务地址 |
+| `LOCAL_LLM_MODEL` | `qwen3-local` | 本地模型名称（仅标识） |
+| `LOCAL_LLM_EXE` | `voice/llama/llama-server.exe` | llama-server 可执行文件 |
+| `LOCAL_LLM_GGUF` | `voice/models/llm/Qwen3-4B-Instruct-2507-Q4_K_M.gguf` | 本地 GGUF 模型 |
+| `LOCAL_LLM_CTX` | `4096` | 本地模型上下文长度 |
 | `VOICE` | `marin` | 音色：`alloy ash ballad coral echo sage shimmer verse marin cedar`（推荐 `marin` / `cedar`） |
 | `VOICE_SPEED` | `1.0` | 0.25–1.5 |
 | `PORT` | `8787` | 只监听 `127.0.0.1`（或 `::1`），不对外暴露 |
@@ -105,7 +112,8 @@ EXTRACT_MODEL=gpt-5.6-luna
   - `kokoro`：Kokoro-82M ONNX 本地推理，零费用、低延迟，内置多语言音色（es / en / zh）。
   - `edge`：Microsoft Edge 神经网络音色（在线、免费、音质最自然，需联网；支持 es / en / zh）。
   - `xtts`：XTTS-v2 零样本克隆（上传 6–15 秒参考音频即可模仿音色）或语料微调（登记 `metadata.csv + wavs/` 目录，在 GPU 上训练专属音色，实验性，见 `voice/train_xtts.py`）。
-- **对话模型**：由 `.env` 的 `LLM_MODEL` 决定（默认 `deepseek-v4.1-flash-fast`，走 OpenCode Go `/responses` 流式；`gpt-5.*`/`gpt-6.*` 自动带 `reasoning: {effort:"none"}` 降首字延迟）。
+- **对话模型**：local 模式下若 `voice/llama/llama-server.exe` 与 `voice/models/llm/Qwen3-4B-Instruct-2507-Q4_K_M.gguf` 存在，自动启动本地 llama.cpp 并优先使用（首字 ~50ms，指令前缀缓存）；否则用 `.env` 的 `LLM_MODEL` 走 OpenCode Go `/responses` 流式（`gpt-5.*`/`gpt-6.*` 自动带 `reasoning: {effort:"none"}`）。
+- **按住说话 + 接话词（v0.10）**：本地模式 `#btnMic` 按住说话（WS `ptt_start` / `ptt_end`），松开立即结束本句话；松开瞬间前端播放预生成接话词（`data/fillers/<lang>/filler_N.wav`，`GET /api/fillers/...`），首声 ≤0.1s；Piper 生成脚本见 `scripts` 说明。
 - **朗读按钮**：教练纠错、生词、历史记录、生词本里的任意句子都可点 🔊 用当前引擎朗读。
 - **sidecar 接口**（`http://127.0.0.1:8178`，仅本机）：`GET /health`、`GET /voices`、`POST /asr?lang=es`、`POST /asr_file`（任意常见音频格式，≤25MB，自动解码识别）、`POST /tts`、`POST /train`、`GET /train/status`。
 - **health 字段**：`ok`、`port`、`pid`、`asr_ready`、`tts_ready`、`models_loaded`，以及 `asr{model,present,loaded,loading,error,device}`、`tts{kokoro,edge,xtts}`；可用的 TTS 引擎与语言列表见 `GET /api/meta` 的 `localVoice.engines` / `localVoice.langs`。
@@ -113,7 +121,15 @@ EXTRACT_MODEL=gpt-5.6-luna
 - **自动拉起**：`VOICE_AUTOSTART=1`（默认）时，后端起服务后若 provider=`local` 且 health 失败，会自动启动 sidecar（30 秒冷却、最多重试 3 次）；模型预热约 1 分钟，`/health` 的 `ready` 就绪前前端显示「预热中」并持续轮询，会话请求会等待最多 150 秒；`voice/start_voice.cmd` 支持 `--quiet`。
 - **模型位置**：`voice/models/Qwen3-ASR-0.6B`、`voice/models/kokoro`、`voice/models/xtts_v2`；克隆参考音频保存在 `data/voices/`。
 - **本机实测**（RTX 3060 Laptop 6GB）：Qwen3-ASR-0.6B 首句约 7 秒（含预热），之后 2.7 秒西语语音约 0.6 秒识别完成；Kokoro 西语一句约 1–3 秒合成；Edge TTS 约 3 秒。完整链路（识别 → gpt-5.6-luna 回复 → TTS 播放 → 教练 → 评估）已用真实 Go Key 跑通。
+- **v0.10.0 实测（100 次真实对话，PTT + Qwen3-4B 本地 + Piper + Qwen3-ASR）**：T1 首声（接话词）**100/100 ≤0.5s**（客户端调度 <10ms，浏览器实测 0.1–0.3ms）；实质回复首帧 p50 **1.14s** / p90 1.48s / p99 2.18s，其中 ASR p50 0.70s、LLM 首字 ~40–50ms（前缀缓存命中）、Piper 合成 ~0.2s；浏览器真机（Edge + 假麦克风）3 轮实测 T1 0.1–0.3ms、T2 1.24–1.27s。复现：`node scripts/latency-bench.mjs --base http://127.0.0.1:8787 --trials 100`、`node scripts/ptt-browser-check.mjs --base http://127.0.0.1:8787 --trials 3`。
 - **v0.8.0 实测（warm sidecar + deepseek-v4.1-flash-fast）**：WS 文字输入 → 本地语音，第 1 轮 `ttftMs 763 / firstChunkMs 764 / firstAudioMs 1350`，第 2 轮 `704 / 705 / 1272`（首响约 1.3s，较之前 3.5–6.5s 明显缩短）；`/tts stream:true` 首块：Kokoro ~1.4s（整句 4.2s 音频），Furina 克隆 warm 首块 **442ms** / 整句 2.4s，Furina 微调 warm 首块 2.4s / 整句 8.9s。
+
+### 本地对话模型与 Piper 语音（v0.10，方案 D+E）
+
+- **llama.cpp + Qwen3-4B（本地对话，D）**：解压 llama.cpp Vulkan 版到 `voice/llama/`（`llama-server.exe`），把 `Qwen3-4B-Instruct-2507-Q4_K_M.gguf`（2.5GB）放到 `voice/models/llm/`。模型文件存在时后端自动启动并优先使用；不存在则回退 `LLM_MODEL` 云端网关。可选 `LOCAL_LLM_*` 环境变量见上表。
+- **Piper（默认 TTS）**：解压 Piper Windows 版到 `voice/piper/`（`piper.exe`），音色 onnx+json 放到 `voice/models/piper/<音色名>/`（`es_MX-claude-high`、`en_US-lessac-medium`、`en_US-ryan-high`）。启动时自动预热，单句合成约 0.2s。
+- **接话词**：`data/fillers/<en|es>/filler_0..7.wav` 已随仓库提交；松开按钮瞬间播放，保证首声 <0.1s。
+- **按住说话**：会话页麦克风按钮按住说话、松开即答；`#btnDoneUtterance` 在本地 PTT 模式下隐藏。
 
 ### 芙宁娜（Furina）预置音色（v0.7.1）
 
@@ -305,9 +321,11 @@ EXTRACT_MODEL=gpt-5.6-luna
 npm test                  # node:test：单元 + 数据库 + 文档 + 检索 + 评估配置 + 运维/日志 + 恢复 + 端到端（mock 模式，不花 API 费用）
 npm run test:browser      # Playwright 冒烟（mock 模式端到端跑通页面；使用 playwright-core + 系统 Edge channel:"msedge"，无需下载浏览器）
 npm run eval-levels       # 真实 API 的评估质量自检（需 Key，约几分钱；验证不同级别区分度）
+node scripts/latency-bench.mjs --base http://127.0.0.1:8787 --trials 100   # 100 次真实对话延迟验收（真实 ASR+本地LLM+Piper，无 mock；结果写 latency-bench-result.json）
+node scripts/ptt-browser-check.mjs --base http://127.0.0.1:8787 --trials 3   # 真实浏览器 PTT + 接话词 + 首帧延迟实测（Edge headless + 假麦克风）
 ```
 
-- `npm test`（node:test，全部通过）：当前 53 个用例（以实际运行输出为准，后续可能增加），测试文件：
+- `npm test`（node:test，全部通过）：当前 54 个用例（以实际运行输出为准，后续可能增加），测试文件：
   - `tests/unit.test.js`：提示构建（水平契约、西语/英语变体、脚手架）、目录完整性、费用估算（含缓存音频 token）、provider 解析（含 OpenCode Go → 本地语音）、Go 请求头、教练价格/报告解析、设置校验。
   - `tests/db.test.js`：设置校验与跨体系等级映射、文档/知识点/掌握度规则/覆盖度、会话/评估/定级/导出/清空、SQLite 版本化迁移（user_version=2、旧库幂等升级）、导入导出/回滚、历史分页搜索、`kp_embeddings` 读写、v0.6 语音设置与音色档案。
   - `tests/docs.test.js`：等级归一化、评价体系元数据（含 IELTS 各级别通过线）、指令含水平契约与知识点、教练载荷与解析、评估解析与模拟评估（全体系）、文档类型识别（PDF/DOCX/EPUB/PPTX/TXT/MD/SRT/VTT/音频）、EPUB/PPTX 解析、切块、知识点抽取合并、全局串行抽取队列与 `queued` 状态、音频 `/asr_file` 转写。
@@ -317,7 +335,7 @@ npm run eval-levels       # 真实 API 的评估质量自检（需 Key，约几�
   - `tests/recovery.test.js`：WAL 下 `backupTo` 生成含刚提交数据的快照；`recoverStaleExtractions` 重跑中断文档并让无分块文档明确失败。
   - `tests/e2e.test.js`：预算判定纯函数、起真实 HTTP 服务（mock 引擎）跑完设置 → 上传文档 → 建会话 → WS 对话（问候、两轮文字对话、教练、ping）→ 结束（评估 + session_ended + 连接关闭）→ 详情/列表/导出 → 定级 400 → 清空；另有每日预算硬限制（402 + `dailyBudgetUsd=0` 不限）端到端用例。
   - `tests/browser.smoke.mjs`（由 `npm run test:browser` 运行）：Playwright（`playwright-core` + 系统 Edge `channel:"msedge"`）在 mock 模式跑通页面端到端。
-- 说明：`npm test` 统计以运行输出为准（当前 `tests/` 下 8 个 `*.test.js` 文件共 50 个 `node:test` 用例）；`tests/browser.smoke.mjs` 需系统安装 Edge，无需 `npx playwright install`。
+- 说明：`npm test` 统计以运行输出为准（当前 `tests/` 下 8 个 `*.test.js` 文件共 54 个 `node:test` 用例）；`tests/browser.smoke.mjs` 需系统安装 Edge，无需 `npx playwright install`。
 
 ---
 

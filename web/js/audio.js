@@ -26,6 +26,7 @@ export function ensurePlaybackCtx() {
     queueSamples: 0,
     startTimer: null,
     underruns: 0,
+    fillerSrc: null,
   };
   state.audioReady = true;
   ctx.resume().catch(() => {});
@@ -123,7 +124,8 @@ export function onMicBuffer(ab) {
   for (let i = 0; i < i16.length; i++) { const v = i16[i] / 32768; sum += v * v; }
   const rms = Math.sqrt(sum / i16.length);
   updateMicLevel(rms);
-  if (state.ws && state.ws.readyState === 1 && !state.micMuted) {
+  if (state.pttMode && !state.pttHeld) return; // push-to-talk: only stream audio while the button is held
+  if ((state.ws && state.ws.readyState === 1) && !state.micMuted) {
     // A+B: audio goes upstream as raw binary PCM16 LE frames (no base64/set JSON overhead)
     state.ws.send(new Uint8Array(i16.buffer, i16.byteOffset, i16.byteLength));
   }
@@ -157,6 +159,38 @@ export function playPcmBytes(bytes, rid) {
   playSamples(new Int16Array(copy.buffer, 0, Math.floor(copy.length / 2)), rid);
 }
 
+/* —— E: 本地接话词（预合成短词 wav）——在用户松开按键的瞬间给首声反馈 —— */
+export async function loadFillers(lang) {
+  const list = state.meta?.fillers?.[lang] || [];
+  const a = ensurePlaybackCtx();
+  const out = [];
+  for (const url of list) {
+    try {
+      const res = await fetch(url);
+      if (!res.ok) continue;
+      const buf = await res.arrayBuffer();
+      out.push(await a.ctx.decodeAudioData(buf));
+    } catch { /* ignore individual filler */ }
+  }
+  state.fillers = state.fillers || {};
+  state.fillers[lang] = out;
+  return out.length;
+}
+
+export function playFiller(lang) {
+  const a = state.audio;
+  const list = state.fillers?.[lang] || [];
+  if (!a || !list.length || a.ctx.state !== "running") return;
+  if (a.fillerSrc) { try { a.fillerSrc.stop(); } catch { /* ignore */ } a.fillerSrc = null; }
+  const buf = list[Math.floor(Math.random() * list.length)];
+  const src = a.ctx.createBufferSource();
+  src.buffer = buf;
+  src.connect(a.ctx.destination);
+  try { src.start(a.ctx.currentTime + 0.005); } catch { return; }
+  a.fillerSrc = src;
+  src.onended = () => { if (a.fillerSrc === src) a.fillerSrc = null; };
+}
+
 /* —— 播放调度（P+Q）：首包预缓冲 + 小碎块合并 + 晚到重锚，避免欠载/卡顿 —— */
 const PREBUFFER_SEC = 0.12; // 首包不足 120ms 时先攒一小会儿再起播（大首包立即起播，不增延迟）
 const MAX_PREBUFFER_WAIT_MS = 90;
@@ -174,6 +208,7 @@ function mergeI16(list) {
 }
 
 function stopSources(a) {
+  if (a.fillerSrc) { try { a.fillerSrc.stop(); } catch { /* ignore */ } a.fillerSrc = null; }
   for (const s of a.sources) {
     s.onended = null;
     try { s.stop(); } catch { /* ignore */ }
@@ -341,6 +376,13 @@ export function refreshMic() {
   btn.disabled = !state.micReady || state.mock;
   if (state.mock) { hint.textContent = "模拟模式 · 请用输入框打字"; return; }
   if (!state.micReady) { hint.textContent = state.audioError ? "麦克风不可用（可打字）" : "正在准备麦克风…"; return; }
+  btn.classList.toggle("holding", !!state.pttHeld);
+  if (state.pttMode) {
+    if (state.pttHeld) hint.textContent = "正在听你说…松开立刻回答";
+    else if (state.assistantPlaying) hint.textContent = "AI 在回答 · 按住说话可随时打断";
+    else hint.textContent = "按住说话 · 松开立刻回答（也可在下方打字）";
+    return;
+  }
   if (state.micMuted) hint.textContent = "已静音 · 点击恢复";
   else if (state.userSpeaking) hint.textContent = "正在听你说…";
   else if (state.assistantPlaying) hint.textContent = "AI 在说 · 直接开口可打断";

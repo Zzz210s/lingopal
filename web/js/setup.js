@@ -22,7 +22,8 @@ export function renderProviderInfo() {
       : st === "starting" ? "正在启动 sidecar…"
       : st === "error" ? "sidecar 自动启动失败（将回退文字模式）"
       : "sidecar 未启动（将回退文字模式）";
-    el.innerHTML = `引擎：<b>本地语音</b> · ${esc(statusText)} · TTS ${esc(lv.ttsEngine || "kokoro")} · 对话模型 ${esc(m.coachModel)} · 评估 ${esc(m.assessModel)} · <span style="color:var(--accent)">任一 Go 模型 → 语音</span>`;
+    const llm = lv.localLlm?.available ? `${lv.localLlm.model || m.model}（本地 · 超低延迟）` : `${m.model}（云端）`;
+    el.innerHTML = `引擎：<b>本地语音</b> · ${esc(statusText)} · TTS ${esc(lv.ttsEngine || "piper")} · 按住说话 · 对话模型 ${esc(llm)}`;
   } else if (m.provider === "text") {
     el.innerHTML = `引擎：<b>文字模型语音</b>（浏览器识别 + 浏览器朗读）· 模型 ${esc(m.coachModel)} · 评估 ${esc(m.assessModel)}`;
   } else {
@@ -110,7 +111,7 @@ export function sidecarBanner(meta) {
   const lv = meta.localVoice || {};
   const st = sidecarStateOf(lv);
   if (st === "ready") {
-    return { state: st, tone: "ok", message: `本地语音已就绪：Qwen3-ASR 识别 + ${lv.ttsEngine || "kokoro"} 合成，对话模型 ${meta.coachModel}。` };
+    return { state: st, tone: "ok", message: `本地语音已就绪：按住说话（松开即识别）+ ${lv.ttsEngine || "piper"} 合成，对话模型 ${meta.model}。` };
   }
   if (st === "warming") {
     return { state: st, tone: "", message: "本地语音引擎预热中：正在加载 Qwen3-ASR 与 TTS 模型（首次启动约 1–2 分钟）… 就绪后会自动启用语音对话。" };

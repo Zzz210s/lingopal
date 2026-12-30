@@ -62,6 +62,10 @@ OUT_SR = 24000
 ASR_DIR = Path(os.environ.get("QWEN_ASR_DIR", MODELS / "Qwen3-ASR-0.6B"))
 KOKORO_DIR = Path(os.environ.get("KOKORO_DIR", MODELS / "kokoro"))
 XTTS_DIR = Path(os.environ.get("XTTS_DIR", MODELS / "xtts_v2"))
+PIPER_DIR = Path(os.environ.get("PIPER_DIR", ROOT / "piper"))
+PIPER_VOICES_DIR = Path(os.environ.get("PIPER_VOICES_DIR", MODELS / "piper"))
+PIPER_DEFAULTS = {"en": "en_US-lessac-medium", "es": "es_MX-claude-high", "zh": ""}
+TTS_TMP_DIR = DATA_DIR / "voices" / "_tts_tmp"
 JOBS_DIR = MODELS / "train_jobs"
 VOICES_STORE = DATA_DIR / "voices"
 
@@ -75,7 +79,7 @@ MIN_ASR_SECONDS = 0.25
 PROFILE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 LANG_RE = re.compile(r"^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*$")
 VOICE_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
-ALLOWED_ENGINES = ("kokoro", "edge", "xtts")
+ALLOWED_ENGINES = ("piper", "kokoro", "edge", "xtts")
 # model_dir may live in the base XTTS drop, the jobs dir, or the server voice store
 _XTTS_MODEL_ROOTS = [
     XTTS_DIR.resolve(),
@@ -468,6 +472,179 @@ def edge_tts(text: str, voice: str, lang: str, speed: float) -> np.ndarray:
     return arr
 
 
+# ------------------------------------------------------------------ Piper TTS (fast local neural TTS)
+
+_piper_procs: dict[str, "_PiperProc"] = {}
+_piper_meta: dict[str, dict] | None = None
+_piper_proc_lock = threading.Lock()
+_piper_tmp_counter = 0
+
+
+def _piper_meta_map() -> dict[str, dict]:
+    """Scan the piper voices dir: {voice_name: {onnx, config, sr}}."""
+    global _piper_meta
+    if _piper_meta is not None:
+        return _piper_meta
+    out: dict[str, dict] = {}
+    try:
+        if PIPER_VOICES_DIR.is_dir():
+            for d in sorted(PIPER_VOICES_DIR.iterdir()):
+                if not d.is_dir():
+                    continue
+                onnx = d / f"{d.name}.onnx"
+                if not onnx.is_file():
+                    cands = sorted(d.glob("*.onnx"))
+                    onnx = cands[0] if cands else None
+                if onnx is None or not onnx.is_file():
+                    continue
+                cfg_path = Path(str(onnx) + ".json")
+                sr = 22050
+                try:
+                    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+                    sr = int((cfg.get("audio") or {}).get("sample_rate") or 22050)
+                except Exception:
+                    pass
+                out[d.name] = {"onnx": onnx, "config": cfg_path, "sr": sr}
+    except Exception:
+        pass
+    _piper_meta = out
+    return out
+
+
+# These espeak Spanish voices crash piper 1.3 on Windows ("aɪ" multi-codepoint phoneme).
+_PIPER_BROKEN = {"es_ES-davefx-medium", "es_ES-sharvard-medium"}
+
+
+def piper_voices_map() -> dict[str, list[str]]:
+    m: dict[str, list[str]] = {"en": [], "es": [], "zh": []}
+    for name in _piper_meta_map():
+        if name in _PIPER_BROKEN:
+            continue
+        lang = name.split("_")[0].lower()
+        if lang in m:
+            m[lang].append(name)
+    return m
+
+
+def _pick_piper_voice(voice: str, lang: str) -> str:
+    m = _piper_meta_map()
+    if voice in m and voice not in _PIPER_BROKEN:
+        return voice
+    lang_key = (lang or "en").split("-")[0].lower()
+    for cand in (PIPER_DEFAULTS.get(lang_key, ""), *piper_voices_map().get(lang_key, []), *sorted(m)):
+        if cand and cand in m:
+            return cand
+    raise RuntimeError("Piper voices not installed")
+
+
+class _PiperProc:
+    """Persistent piper.exe process; JSON lines in, one WAV file per utterance (~0.1-0.4 s)."""
+
+    def __init__(self, name: str, info: dict, speed: float = 1.0):
+        exe = PIPER_DIR / "piper.exe"
+        if not exe.is_file():
+            raise RuntimeError(f"piper.exe not found in {PIPER_DIR}")
+        self.name = name
+        self.info = info
+        self.lock = threading.Lock()
+        args = [str(exe), "-m", str(info["onnx"]), "--json-input", "--quiet", "--sentence_silence", "0.05"]
+        if abs(speed - 1.0) > 0.01:
+            args += ["--length_scale", f"{1.0 / max(0.5, min(2.0, speed)):.3f}"]
+        flags = 0x08000000 if os.name == "nt" else 0  # CREATE_NO_WINDOW
+        self.proc = subprocess.Popen(
+            args, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=flags
+        )
+
+    def alive(self) -> bool:
+        return self.proc.poll() is None
+
+    def synth(self, text: str) -> tuple[np.ndarray, int]:
+        global _piper_tmp_counter
+        TTS_TMP_DIR.mkdir(parents=True, exist_ok=True)
+        with self.lock:
+            _piper_tmp_counter += 1
+            out = TTS_TMP_DIR / f"p_{os.getpid()}_{_piper_tmp_counter}.wav"
+            try:
+                if not self.alive():
+                    raise RuntimeError("piper process is not running")
+                line = json.dumps({"text": text, "output_file": str(out)}) + "\n"
+                self.proc.stdin.write(line.encode("utf-8"))
+                self.proc.stdin.flush()
+                deadline = time.time() + 30.0
+                size = 0
+                done = False
+                while time.time() < deadline:
+                    if out.is_file():
+                        sz = out.stat().st_size
+                        if sz > 44:
+                            if sz == size:
+                                done = True
+                                break
+                            size = sz
+                    if not self.alive():
+                        raise RuntimeError("piper exited unexpectedly")
+                    time.sleep(0.004)
+                if not done:
+                    raise RuntimeError("piper synthesis timed out")
+                import soundfile as sf
+
+                arr, sr = sf.read(str(out), dtype="float32", always_2d=False)
+            finally:
+                try:
+                    out.unlink(missing_ok=True)
+                except Exception:
+                    pass
+        arr = np.asarray(arr, dtype=np.float32)
+        if arr.ndim > 1:
+            arr = arr.mean(axis=1)
+        return arr, int(sr)
+
+    def close(self) -> None:
+        try:
+            if self.proc.stdin:
+                self.proc.stdin.close()
+        except Exception:
+            pass
+        try:
+            self.proc.terminate()
+        except Exception:
+            pass
+
+
+def _get_piper_proc(name: str, speed: float = 1.0) -> "_PiperProc":
+    key = f"{name}|{round(float(speed), 2)}"
+    with _piper_proc_lock:
+        p = _piper_procs.get(key)
+        if p is None or not p.alive():
+            info = _piper_meta_map().get(name)
+            if not info:
+                raise RuntimeError(f"piper voice not found: {name}")
+            p = _PiperProc(name, info, speed)
+            _piper_procs[key] = p
+        return p
+
+
+def piper_tts(text: str, voice: str, lang: str, speed: float) -> np.ndarray:
+    name = _pick_piper_voice(voice, lang)
+    proc = _get_piper_proc(name, float(speed or 1.0))
+    arr, sr = proc.synth(text)
+    if arr.size == 0:
+        raise RuntimeError("piper returned empty audio")
+    if sr != OUT_SR:
+        arr = resample(arr, sr, OUT_SR)
+    return arr.astype(np.float32)
+
+
+def _warm_piper() -> None:
+    for lang in ("en", "es"):
+        try:
+            voices = piper_voices_map().get(lang) or []
+            if voices:
+                _get_piper_proc(voices[0])
+        except Exception as e:
+            log(f"warm piper {lang} failed:", e)
+
+
 _xtts_models: dict[str, object] = {}
 _xtts_errors: dict[str, str] = {}
 
@@ -647,7 +824,13 @@ def _xtts_stream(text: str, ref_wav: str, lang: str, speed: float, model_dir: st
 
 
 def _tts_stream(engine: str, text: str, voice: str, lang: str, speed: float, ref_wav: str, model_dir: str):
-    if engine == "edge":
+    if engine == "piper":
+        arr = piper_tts(text, voice, lang, speed)
+        arr = np.asarray(arr, dtype=np.float32).reshape(-1)
+        step = max(1, int(OUT_SR * 0.08))
+        for i in range(0, arr.size, step):
+            yield arr[i : i + step]
+    elif engine == "edge":
         arr = edge_tts(text, voice, lang, speed)
         arr = np.asarray(arr, dtype=np.float32).reshape(-1)
         step = max(1, int(OUT_SR * 0.08))
@@ -857,7 +1040,10 @@ class Handler(BaseHTTPRequestHandler):
                     models_loaded.append("kokoro")
                 if _xtts_models:
                     models_loaded.append("xtts")
-                tts_ready = [m for m in models_loaded if m in ("kokoro", "xtts")]
+                piper_avail = bool(piper_voices_map().get("en") or piper_voices_map().get("es"))
+                if piper_avail:
+                    models_loaded.append("piper")
+                tts_ready = [m for m in models_loaded if m in ("piper", "kokoro", "xtts")]
                 asr_ready = _asr_model is not None
                 return self._send_json(
                     200,
@@ -880,6 +1066,12 @@ class Handler(BaseHTTPRequestHandler):
                             "device": "cuda" if _cuda_ok else "cpu",
                         },
                         "tts": {
+                            "piper": {
+                                "present": piper_avail,
+                                "loaded": piper_avail,
+                                "error": None,
+                                "voices": piper_voices_map(),
+                            },
                             "kokoro": {
                                 "present": (KOKORO_DIR / "kokoro-v1.0.onnx").exists(),
                                 "loaded": _kokoro is not None,
@@ -899,6 +1091,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send_json(
                     200,
                     {
+                        "piper": piper_voices_map(),
                         "kokoro": {
                             "es": [v for v in kv if v.startswith("e")],
                             "en": [v for v in kv if v.startswith("a")],
@@ -973,7 +1166,7 @@ class Handler(BaseHTTPRequestHandler):
                     raise _HttpError(400, "text required")
                 if len(text) > MAX_TTS_TEXT:
                     raise _HttpError(400, f"text too long (> {MAX_TTS_TEXT} chars)")
-                engine = str(req.get("engine") or "kokoro").lower()
+                engine = str(req.get("engine") or "piper").lower()
                 if engine not in ALLOWED_ENGINES:
                     raise _HttpError(400, "unsupported engine")
                 voice = str(req.get("voice") or "")
@@ -1037,7 +1230,9 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 try:
                     with _tts_lock:
-                        if engine == "edge":
+                        if engine == "piper":
+                            arr = piper_tts(text, voice, lang, speed)
+                        elif engine == "edge":
                             arr = edge_tts(text, voice, lang, speed)
                         elif engine == "xtts":
                             arr = xtts_tts(text, ref_wav, lang, speed, model_dir)
@@ -1139,6 +1334,16 @@ def _release_resources() -> None:
     """Drop model references and release GPU memory (best effort)."""
     global _asr_model, _kokoro, _xtts
     try:
+        with _piper_proc_lock:
+            for p in _piper_procs.values():
+                try:
+                    p.close()
+                except Exception:
+                    pass
+            _piper_procs.clear()
+    except Exception:
+        pass
+    try:
         with _state_lock:
             _asr_model = None
             _kokoro = None
@@ -1210,6 +1415,20 @@ def _warm_xtts() -> None:
         _load_xtts("")
 
 
+def _warm_asr_infer() -> None:
+    """One throw-away transcription to warm up CUDA kernels (first ASR call is ~1.5s slower)."""
+    if _asr_model is None:
+        return
+    try:
+        arr = piper_tts("Hola, ¿qué tal?", "", "es", 1.0)
+        arr16 = resample(np.asarray(arr, dtype=np.float32), OUT_SR, 16000)
+        t0 = time.time()
+        _transcribe_array(arr16, "es")
+        log(f"asr warm-up inference {time.time() - t0:.2f}s")
+    except Exception as e:  # noqa: BLE001
+        log("asr warm-up skipped:", e)
+
+
 def _warm_models() -> None:
     """Warm-load models SEQUENTIALLY in one background thread.
 
@@ -1218,7 +1437,7 @@ def _warm_models() -> None:
     Windows: cold start took up to 3+ minutes instead of ~1 minute.
     """
     t0 = time.time()
-    for name, fn in (("kokoro", _load_kokoro), ("asr", _load_asr), ("xtts", _warm_xtts)):
+    for name, fn in (("piper", _warm_piper), ("asr", _load_asr), ("asr-infer", _warm_asr_infer), ("kokoro", _load_kokoro), ("xtts", _warm_xtts)):
         if _shutdown_started:
             return
         try:
