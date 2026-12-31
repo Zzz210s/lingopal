@@ -4,6 +4,7 @@ import { refreshMic } from "./audio.js";
 
 /* ============================ 文本模型语音模式（浏览器朗读） ============================ */
 const TTS_LANG_FALLBACK = { en: "en-US", es: "es-ES" };
+const MAX_REF_AUDIO_BYTES = 50_000_000;
 export function ttsLang() {
   const lang = state.settings?.targetLang || "es";
   return state.settings?.variant || TTS_LANG_FALLBACK[lang] || lang;
@@ -279,7 +280,8 @@ export function readFileB64(file) {
 export async function uploadCloneVoice(file) {
   if (!file) return;
   const name = ($("voiceName").value || "").trim() || file.name.replace(/\.[^.]+$/, "").slice(0, 30) || "我的音色";
-  if (file.size > 50_000_000) { showToast("参考音频过大（最大 50MB）"); return; }
+  if (!file.size) { showToast("参考音频为空"); return; }
+  if (file.size > MAX_REF_AUDIO_BYTES) { showToast("参考音频过大（最大 50MB）"); return; }
   try {
     showToast("正在上传参考音频…");
     const b64 = await readFileB64(file);
@@ -289,7 +291,10 @@ export async function uploadCloneVoice(file) {
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ name, kind: "clone", audio_b64: b64, ext }),
     });
-    const data = await res.json();
+    if (res.status === 413) throw new Error("参考音频过大（最大 50MB）");
+    const data = (res.headers.get("content-type") || "").includes("json")
+      ? await res.json().catch(() => ({}))
+      : { error: `HTTP ${res.status}` };
     if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
     state.settings.voiceProfileId = data.profile.id;
     state.settings.ttsEngine = "xtts";

@@ -22,6 +22,72 @@ function roundToStep(n: number, step: number): number {
   return Math.round(n / step) * step;
 }
 
+export interface RetryOptions {
+  /** Total attempts (including the first). Default 3. */
+  attempts?: number;
+  /** Initial backoff delay before retry #1. Default 800ms. */
+  baseDelayMs?: number;
+  /** Upper bound for any single delay. Default 5000ms. */
+  maxDelayMs?: number;
+  /** Decide whether an error may be retried. */
+  isRetryable?: (err: unknown) => boolean;
+  /** Called after a failure, before sleeping; attempt is the 1-based failed attempt number. */
+  onRetry?: (err: unknown, attempt: number, delayMs: number) => void;
+}
+
+/** Default retryability: network failures and transient HTTP statuses only. */
+export function isRetryableError(err: unknown): boolean {
+  if (!err) return false;
+  const e = err as { status?: unknown; name?: unknown; message?: unknown; code?: unknown };
+  if (typeof e.status === "number" && Number.isFinite(e.status) && e.status > 0) {
+    return e.status === 408 || e.status === 425 || e.status === 429 || (e.status >= 500 && e.status <= 599);
+  }
+  const name = typeof e.name === "string" ? e.name : "";
+  if (name === "AbortError" || name === "TimeoutError") return true;
+  const msg = typeof e.message === "string" ? e.message : String(err ?? "");
+  const code = typeof e.code === "string" ? e.code : "";
+  // Only network-ish messages (incl. fetch's TypeError("fetch failed")); plain TypeErrors must not retry.
+  return /fetch failed|failed to fetch|network|socket|timeout|timed out|aborted|ECONNRESET|ECONNREFUSED|ECONNABORTED|ETIMEDOUT|EAI_AGAIN|ENOTFOUND|EPIPE/i.test(
+    `${msg} ${code}`,
+  );
+}
+
+/**
+ * Run `fn` with bounded retries. Backoff is exponential (baseDelayMs * 2^(attempt-1),
+ * capped at maxDelayMs) plus up to 20% positive jitter, itself capped at maxDelayMs.
+ * Non-retryable errors (default: HTTP 4xx other than 408/425/429) throw immediately.
+ */
+export async function withRetries<T>(
+  fn: (attempt: number) => Promise<T>,
+  opts: RetryOptions = {},
+): Promise<T> {
+  const finite = (v: unknown, fallback: number): number =>
+    typeof v === "number" && Number.isFinite(v) ? v : fallback;
+  const attempts = Math.max(1, Math.floor(finite(opts.attempts, 3)));
+  const baseDelayMs = Math.max(0, finite(opts.baseDelayMs, 800));
+  const maxDelayMs = Math.max(0, finite(opts.maxDelayMs, 5000));
+  const isRetryable = opts.isRetryable ?? isRetryableError;
+  let lastErr: unknown;
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    try {
+      return await fn(attempt);
+    } catch (err) {
+      lastErr = err;
+      if (attempt >= attempts || !isRetryable(err)) throw err;
+      const exp = Math.min(maxDelayMs, baseDelayMs * 2 ** (attempt - 1));
+      const ra = (err as { retryAfterMs?: unknown })?.retryAfterMs;
+      const retryAfter = typeof ra === "number" && Number.isFinite(ra) && ra > 0 ? ra : null;
+      const delayMs = Math.min(
+        maxDelayMs,
+        retryAfter !== null ? Math.max(exp, retryAfter) : Math.round(exp * (1 + Math.random() * 0.2)),
+      );
+      try { opts.onRetry?.(err, attempt, delayMs); } catch { /* callback must not break retry */ }
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
+  }
+  throw lastErr;
+}
+
 function clamp(n: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, n));
 }
@@ -149,7 +215,7 @@ async function callStructured(
   schema: unknown,
   payload: Record<string, unknown>,
   cfg: AppConfig,
-  timeoutMs = 60000,
+  timeoutMs = 30000,
 ): Promise<{ data: any; costUsd: number; model: string }> {
   const tryModel = async (m: string) => {
     const body = {
@@ -159,23 +225,37 @@ async function callStructured(
       text: { format: { type: "json_schema", name: schemaName, strict: true, schema } },
       max_output_tokens: 2000,
     };
-    const res = await fetch(`${cfg.openaiBaseUrl}/responses`, {
-      method: "POST",
-      headers: textHeaders(cfg),
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(timeoutMs),
-    });
-    if (!res.ok) {
-      const errText = await res.text().catch(() => "");
-      const err = new Error(`assess HTTP ${res.status}: ${errText.slice(0, 300)}`) as Error & { status?: number };
-      err.status = res.status;
-      throw err;
-    }
-    const data = (await res.json()) as any;
-    const p = coachPrice(m);
-    const usage = data?.usage || {};
-    const costUsd = ((usage.input_tokens || 0) * p.in + (usage.output_tokens || 0) * p.out) / 1_000_000;
-    return { data, costUsd, model: m };
+    return await withRetries(
+      async () => {
+        const res = await fetch(`${cfg.openaiBaseUrl}/responses`, {
+          method: "POST",
+          headers: textHeaders(cfg),
+          body: JSON.stringify(body),
+          signal: AbortSignal.timeout(timeoutMs),
+        });
+        if (!res.ok) {
+          const errText = await res.text().catch(() => "");
+          const err = new Error(`assess HTTP ${res.status}: ${errText.slice(0, 300)}`) as Error & { status?: number; retryAfterMs?: number };
+          err.status = res.status;
+          const ra = Number(res.headers.get("retry-after"));
+          if (Number.isFinite(ra) && ra > 0) err.retryAfterMs = ra * 1000;
+          throw err;
+        }
+        const data = (await res.json()) as any;
+        const p = coachPrice(m);
+        const usage = data?.usage || {};
+        const costUsd = ((usage.input_tokens || 0) * p.in + (usage.output_tokens || 0) * p.out) / 1_000_000;
+        return { data, costUsd, model: m };
+      },
+      {
+        attempts: 2,
+        baseDelayMs: 800,
+        maxDelayMs: 2000,
+        onRetry: (err, attempt) => {
+          logError("assess", err, { stage: "retry", model: m, attempt });
+        },
+      },
+    );
   };
   try {
     return await tryModel(model);
@@ -248,7 +328,11 @@ export async function runAssessment(sessionId: string, cfg: AppConfig): Promise<
     cfg,
   );
   const parsed = parseAssessment(extractOutputText(data), profile);
-  if (!parsed) throw new Error("评估结果无法解析");
+  if (!parsed) {
+    const err = new Error("评估结果无法解析") as Error & { costUsd?: number };
+    err.costUsd = costUsd; // the model call succeeded and was billed
+    throw err;
+  }
   const assessmentId = db.addAssessment(sessionId, profile.system, profile.code, parsed);
   return { payload: parsed, costUsd, assessmentId };
 }

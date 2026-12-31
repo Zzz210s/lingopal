@@ -88,6 +88,11 @@ _XTTS_MODEL_ROOTS = [
     DATA_DIR.resolve(),
 ]
 _ALLOWED_ROOTS = [MODELS.resolve(), DATA_DIR.resolve()]
+# Training corpora must live strictly under voice/corpora or data/corpora
+CORPORA_DIR = ROOT / "corpora"
+CORPUS_ROOTS = [CORPORA_DIR.resolve(), (DATA_DIR / "corpora").resolve()]
+# XTTS reference clips may also come from a corpus dir (trained profile fallback).
+XTTS_REF_ROOTS = _ALLOWED_ROOTS + [VOICES_STORE.resolve()] + CORPUS_ROOTS
 
 
 def _resolve_under_roots(raw: str, roots: list[Path], what: str) -> Path:
@@ -97,10 +102,39 @@ def _resolve_under_roots(raw: str, roots: list[Path], what: str) -> Path:
     p = Path(raw)
     if not p.is_absolute():
         raise ValueError(f"{what} must be an absolute path")
-    rp = p.resolve()
+    try:
+        rp = p.resolve()
+    except OSError as e:
+        raise ValueError(f"{what} cannot be resolved: {e}")
     if not any(rp == r or r in rp.parents for r in roots):
         raise ValueError(f"{what} is outside the allowed directories")
     return rp
+
+
+def _require_corpus_dir(raw: str) -> Path:
+    """Validate a corpus dir: absolute, existing dir, strictly under a corpus root."""
+    hint = "corpus_dir 必须位于 voice/corpora 或 data/corpora 下的子目录"
+    if not raw:
+        raise _HttpError(400, hint)
+    p = Path(raw)
+    if not p.is_absolute():
+        raise _HttpError(400, hint)
+    try:
+        if not p.is_dir():
+            raise _HttpError(400, hint)
+        rp = p.resolve()
+    except OSError:
+        raise _HttpError(400, hint)
+    for root in CORPUS_ROOTS:
+        try:
+            if not root.is_dir():
+                continue
+            real_root = root.resolve()
+        except OSError:
+            continue
+        if real_root in rp.parents:
+            return rp
+    raise _HttpError(400, hint)
 
 
 def _cuda_available() -> bool:
@@ -721,7 +755,7 @@ def xtts_tts(text: str, ref_wav: str, lang: str, speed: float, model_dir: str = 
         raise RuntimeError(_xtts_errors.get(key) or "XTTS not available")
     if not ref_wav:
         raise ValueError("ref_wav required for XTTS")
-    rp = _resolve_under_roots(ref_wav, _ALLOWED_ROOTS + [VOICES_STORE.resolve()], "ref_wav")
+    rp = _resolve_under_roots(ref_wav, XTTS_REF_ROOTS, "ref_wav")
     if not rp.is_file():
         raise ValueError("ref_wav not found")
     lang_code = (lang or "en").split("-")[0].lower()
@@ -1286,11 +1320,7 @@ class Handler(BaseHTTPRequestHandler):
                     raise _HttpError(400, "invalid profile_id")
                 if not corpus_dir or not out_dir:
                     raise _HttpError(400, "profile_id, corpus_dir, out_dir required")
-                cpath = Path(corpus_dir)
-                if not cpath.is_absolute() or not cpath.is_dir():
-                    raise _HttpError(400, "corpus_dir must be an existing absolute directory")
-                if cpath.resolve() == cpath.resolve().parent:
-                    raise _HttpError(400, "corpus_dir cannot be a drive/filesystem root")
+                cpath = _require_corpus_dir(corpus_dir)
                 audio_exts = (".wav", ".mp3", ".flac", ".ogg", ".m4a")
                 try:
                     n_audio = sum(1 for x in cpath.rglob("*") if x.suffix.lower() in audio_exts and x.is_file())
@@ -1298,12 +1328,13 @@ class Handler(BaseHTTPRequestHandler):
                     n_audio = 0
                 if n_audio < 3:
                     raise _HttpError(400, "corpus_dir needs at least 3 audio files")
+                voices_root = VOICES_STORE.resolve()
                 try:
-                    out_path = _resolve_under_roots(out_dir, _ALLOWED_ROOTS, "out_dir")
-                except ValueError as e:
-                    raise _HttpError(400, str(e))
-                if out_path == DATA_DIR.resolve() or out_path == MODELS.resolve():
-                    raise _HttpError(400, "out_dir must be a subdirectory")
+                    out_path = _resolve_under_roots(out_dir, [voices_root], "out_dir")
+                except (ValueError, OSError):
+                    raise _HttpError(400, "out_dir 必须位于 data/voices 下的子目录")
+                if out_path == voices_root or (out_path.exists() and not out_path.is_dir()):
+                    raise _HttpError(400, "out_dir 必须是 data/voices 下的目录")
                 try:
                     epochs = int(req.get("epochs") if req.get("epochs") is not None else 4)
                 except (TypeError, ValueError):
@@ -1318,13 +1349,13 @@ class Handler(BaseHTTPRequestHandler):
                         "profile_id": pid,
                         "status": "queued",
                         "epochs": epochs,
-                        "corpus_dir": str(cpath.resolve()),
+                        "corpus_dir": str(cpath),
                         "out_dir": str(out_path),
                         "created_at": time.time(),
                     }
                     _jobs[pid] = job
                 save_job(job)
-                threading.Thread(target=_run_train, args=(pid, str(cpath.resolve()), str(out_path), epochs), daemon=True).start()
+                threading.Thread(target=_run_train, args=(pid, str(cpath), str(out_path), epochs), daemon=True).start()
                 return self._send_json(200, job)
             return self._send_json(404, {"error": "not found"})
         except _HttpError as e:

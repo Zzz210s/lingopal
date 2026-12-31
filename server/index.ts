@@ -34,6 +34,7 @@ import {
 } from "./tts.ts";
 import { textHeaders, localLlmFilesPresent } from "./config.ts";
 import { ensureLocalLlm, stopLocalLlm, localLlmStatus } from "./localLlm.ts";
+import { isAllowedCorpusDir, corpusDirHint } from "./voicepaths.ts";
 
 const cfg = loadConfig();
 const provider = resolveProvider(cfg);
@@ -42,6 +43,8 @@ const VERSION = "0.10.1";
 const DATA_DIR = path.join(ROOT, "data");
 const VOICES_DIR = path.join(DATA_DIR, "voices");
 const BACKUPS_DIR = path.join(DATA_DIR, "backups");
+const MAX_REF_AUDIO_BYTES = 50_000_000;
+const REF_AUDIO_JSON_LIMIT = 72_000_000;
 
 /* Cached sidecar health / voices / model list (refreshed lazily). */
 let healthCache: { at: number; value: SidecarHealth | null } = { at: 0, value: null };
@@ -173,7 +176,7 @@ async function readRaw(req: http.IncomingMessage, limit: number): Promise<Buffer
   const declared = Number(req.headers["content-length"] || "0");
   if (Number.isFinite(declared) && declared > limit) {
     req.resume();
-    const err = new Error("payload too large") as Error & { status?: number };
+    const err = new Error("请求体过大（超出大小限制）") as Error & { status?: number };
     err.status = 413;
     throw err;
   }
@@ -181,7 +184,7 @@ async function readRaw(req: http.IncomingMessage, limit: number): Promise<Buffer
     size += chunk.length;
     if (size > limit) {
       req.resume();
-      const err = new Error("payload too large") as Error & { status?: number };
+      const err = new Error("请求体过大（超出大小限制）") as Error & { status?: number };
       err.status = 413;
       throw err;
     }
@@ -441,7 +444,9 @@ const server = http.createServer(async (req, res) => {
           res.end(pcm);
           return;
         } catch (err) {
-          return sendJson(res, 502, { error: err instanceof Error ? err.message : String(err) });
+          const msg = err instanceof Error ? err.message : String(err);
+          const m4 = /^sidecar tts HTTP 4\d\d:/.test(msg);
+          return sendJson(res, m4 ? 400 : 502, { error: msg });
         }
       }
       /* ---------------- voice profiles (XTTS clone / corpus training) ---------------- */
@@ -458,7 +463,7 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 200, { profiles: db.listVoiceProfiles() });
       }
       if (method === "POST" && pathname === "/api/voice-profiles") {
-        const body = await readJson(req, 60_000_000);
+        const body = await readJson(req, REF_AUDIO_JSON_LIMIT);
         const name = String(body.name || "我的音色").trim().slice(0, 60) || "我的音色";
         const kind = body.kind === "trained" ? "trained" : "clone";
         const id = `vp-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
@@ -468,7 +473,7 @@ const server = http.createServer(async (req, res) => {
           const extRaw = String(body.ext || "wav").toLowerCase().replace(/[^a-z0-9]/g, "");
           const ext = ["wav", "mp3", "flac", "ogg", "m4a"].includes(extRaw) ? extRaw : "wav";
           const buf = Buffer.from(b64, "base64");
-          if (!buf.length || buf.length > 50_000_000) return sendJson(res, 400, { error: "参考音频为空或过大（最大 50MB）" });
+          if (!buf.length || buf.length > MAX_REF_AUDIO_BYTES) return sendJson(res, 400, { error: "参考音频为空或过大（最大 50MB）" });
           await fs.promises.mkdir(VOICES_DIR, { recursive: true });
           const file = path.join(VOICES_DIR, `${id}.${ext}`);
           await fs.promises.writeFile(file, buf);
@@ -488,6 +493,7 @@ const server = http.createServer(async (req, res) => {
         } catch {
           return sendJson(res, 400, { error: "corpus_dir 目录不存在" });
         }
+        if (!isAllowedCorpusDir(corpusDir)) return sendJson(res, 400, { error: corpusDirHint() });
         // Optional reference clip for the trained profile. Fine-tuned XTTS still
         // conditions on a reference wav; if omitted we fall back to a corpus clip
         // at synthesis time.
@@ -497,13 +503,18 @@ const server = http.createServer(async (req, res) => {
           const tExtRaw = String(body.ext || "wav").toLowerCase().replace(/[^a-z0-9]/g, "");
           const tExt = ["wav", "mp3", "flac", "ogg", "m4a"].includes(tExtRaw) ? tExtRaw : "wav";
           const tBuf = Buffer.from(tB64, "base64");
-          if (!tBuf.length || tBuf.length > 50_000_000) return sendJson(res, 400, { error: "参考音频为空或过大（最大 50MB）" });
+          if (!tBuf.length || tBuf.length > MAX_REF_AUDIO_BYTES) return sendJson(res, 400, { error: "参考音频为空或过大（最大 50MB）" });
           await fs.promises.mkdir(VOICES_DIR, { recursive: true });
           trainedRef = path.join(VOICES_DIR, `${id}-ref.${tExt}`);
           await fs.promises.writeFile(trainedRef, tBuf);
         }
-        const row = db.createVoiceProfile({ id, name, kind, ref_wav: trainedRef, corpus_dir: corpusDir, status: "draft" });
-        return sendJson(res, 201, { profile: row });
+        try {
+          const row = db.createVoiceProfile({ id, name, kind, ref_wav: trainedRef, corpus_dir: corpusDir, status: "draft" });
+          return sendJson(res, 201, { profile: row });
+        } catch (err) {
+          if (trainedRef) { try { fs.unlinkSync(trainedRef); } catch { /* ignore */ } }
+          throw err;
+        }
       }
       const mVp = pathname.match(/^\/api\/voice-profiles\/([A-Za-z0-9-]+)$/);
       if (mVp && method === "DELETE") {
@@ -540,6 +551,7 @@ const server = http.createServer(async (req, res) => {
         if (!p.corpus_dir || !fs.existsSync(p.corpus_dir)) {
           return sendJson(res, 400, { error: `语料目录不存在：${p.corpus_dir || "(未设置)"}` });
         }
+        if (!isAllowedCorpusDir(p.corpus_dir)) return sendJson(res, 400, { error: corpusDirHint() });
         const body = await readJson(req, 10_000);
         const epochs = Math.max(1, Math.min(20, Number(body.epochs) || 4));
         fs.mkdirSync(VOICES_DIR, { recursive: true });

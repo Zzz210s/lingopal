@@ -463,9 +463,16 @@ export function handleVoiceConnection(ws: WebSocket, sessionId: string, cfg: App
       db.addAssessment(sessionId, profile.system, profile.code, payload);
       return { data: payload };
     }
-    const res = await runAssessment(sessionId, cfg);
-    addCost(res.costUsd);
-    return { data: res.payload };
+    try {
+      const res = await runAssessment(sessionId, cfg);
+      addCost(res.costUsd);
+      return { data: res.payload };
+    } catch (err) {
+      // The model call may have been billed even though parsing failed.
+      const billed = (err as { costUsd?: number })?.costUsd;
+      if (typeof billed === "number" && billed > 0) addCost(billed);
+      throw err;
+    }
   }
 
   async function doFinish(reason: string): Promise<void> {
@@ -816,11 +823,14 @@ export function handleVoiceConnection(ws: WebSocket, sessionId: string, cfg: App
             if (vp.ref_wav) refWav = vp.ref_wav;
             if (vp.model_dir) modelDir = vp.model_dir;
             if (vp.kind === "trained" && !refWav && vp.corpus_dir) {
-              try {
-                const wavs = (await readdir(vp.corpus_dir)).filter((f) => /\.wav$/i.test(f)).sort();
-                if (wavs.length) refWav = join(vp.corpus_dir, wavs[0]);
-              } catch {
-                /* trained voice without readable reference: sidecar will report */
+              for (const sub of ["wavs", ""]) {
+                try {
+                  const dir = sub ? join(vp.corpus_dir, sub) : vp.corpus_dir;
+                  const wavs = (await readdir(dir)).filter((f) => /\.(wav|flac|mp3)$/i.test(f)).sort();
+                  if (wavs.length) { refWav = join(dir, wavs[0]); break; }
+                } catch {
+                  /* try next location */
+                }
               }
             }
           }
