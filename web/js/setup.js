@@ -58,13 +58,10 @@ export function renderDocsPicker() {
   if (!sel) return;
   const docs = state.meta?.docs || [];
   const items = [{ value: "", label: "不使用文档（自由对话）" }];
+  const pending = docs.filter((d) => d.status !== "ready");
   for (const d of docs) {
-    let label = d.title;
-    if (d.status === "ready") label += `（${d.kp_count} 个知识点）`;
-    else if (d.status === "failed") label += "（抽取失败）";
-    else if (d.status === "queued") label += "（等待中…）";
-    else label += "（处理中…）";
-    items.push({ value: d.id, label });
+    if (d.status !== "ready") continue; // 未解析完成的文档不可选
+    items.push({ value: d.id, label: `${d.title}（${d.kp_count} 个知识点）` });
   }
   fillSelect(sel, items, state.settings?.activeDocId || "");
   if (hint) {
@@ -73,7 +70,7 @@ export function renderDocsPicker() {
     else if (cur && cur.status === "ready") hint.textContent = `已选《${cur.title}》· ${cur.kp_count} 个知识点 · 已掌握 ${cur.coverage?.mastered || 0}/${cur.kp_count}。每轮最多带入 7 个未掌握知识点，AI 会自然融入对话。`;
     else if (cur && cur.status === "failed") hint.textContent = `《${cur.title}》抽取失败：${cur.error || "未知错误"}。可在“管理文档”中重试。`;
     else if (cur) hint.textContent = cur.status === "queued" ? `《${cur.title}》排队等待抽取…完成后会自动变为可选。` : `《${cur.title}》知识点抽取中…完成后会自动变为可选。`;
-    else hint.textContent = "未选择文档：将进行自由对话。可在上方选择或上传文档。";
+    else hint.textContent = "未选择文档：将进行自由对话。可在上方选择或上传文档。" + (pending.length ? `（另有 ${pending.length} 个文档解析中/失败，可在“管理文档”查看或重试）` : "");
   }
 }
 

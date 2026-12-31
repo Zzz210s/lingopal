@@ -400,8 +400,10 @@ const server = http.createServer(async (req, res) => {
         if (profileId && !/^[A-Za-z0-9-]{1,64}$/.test(profileId)) {
           return sendJson(res, 400, { error: "invalid voiceProfileId" });
         }
-        if (engine === "xtts" && profileId) {
+        if (engine === "xtts") {
+          if (!profileId) return sendJson(res, 400, { error: "xtts 需要先在「音色」中选择芙宁娜/克隆音色档案" });
           const vp = db.getVoiceProfile(profileId);
+          if (!vp) return sendJson(res, 400, { error: "音色档案不存在，请在「音色库」重新选择" });
           if (vp) {
             refWav = vp.ref_wav || undefined;
             modelDir = vp.model_dir || undefined;

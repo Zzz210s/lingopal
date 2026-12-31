@@ -105,8 +105,9 @@ function bindSessionControls() {
     if (!state.pttMode || state.ended || state.stopping) return;
     if (!state.micReady || state.mock) return;
     ev.preventDefault();
-    try { micBtn.setPointerCapture(ev.pointerId); } catch { /* ignore */ }
+    if (ev.pointerId !== undefined) { try { micBtn.setPointerCapture(ev.pointerId); } catch { /* ignore */ } }
     if (state.pttHeld) return;
+    micBtn.setAttribute("aria-pressed", "true");
     state.pttHeld = true;
     state.micMuted = false;
     state.pttHeldClean = false;
@@ -121,6 +122,7 @@ function bindSessionControls() {
     if (!state.pttMode || !state.pttHeld) return;
     ev.preventDefault();
     state.pttHeld = false;
+    micBtn.setAttribute("aria-pressed", "false");
     const tUp = performance.now();
     if (state.ws?.readyState === 1) {
       try { state.ws.send(JSON.stringify({ type: "ptt_end" })); } catch { /* ignore */ }
@@ -131,6 +133,22 @@ function bindSessionControls() {
     window.__lpPtt = { ...(window.__lpPtt || {}), upAt: tUp, fillerAt: tFiller, fillerDelayMs: tFiller - tUp };
     refreshMic();
   };
+  // 键盘支持：Space / Enter 按住说话（忽略输入框与其它按钮）
+  const isPttKey = (e) => e.code === "Space" || e.key === " " || e.key === "Enter";
+  window.addEventListener("keydown", (e) => {
+    if (!isPttKey(e) || e.repeat) return;
+    if (!state.pttMode || state.ended || state.stopping) return;
+    const tag = (e.target?.tagName || "").toLowerCase();
+    if (tag === "input" || tag === "textarea" || tag === "select") return;
+    if (tag === "button" && e.target !== micBtn) return;
+    e.preventDefault();
+    pttDown({ preventDefault: () => e.preventDefault(), pointerId: undefined });
+  });
+  window.addEventListener("keyup", (e) => {
+    if (!isPttKey(e) || !state.pttHeld) return;
+    e.preventDefault();
+    pttUp({ preventDefault: () => e.preventDefault(), pointerId: undefined });
+  });
   micBtn.addEventListener("pointerdown", pttDown);
   micBtn.addEventListener("pointerup", pttUp);
   micBtn.addEventListener("pointercancel", pttUp);

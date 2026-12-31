@@ -193,8 +193,8 @@ test("e2e: mock voice session, settings, history, export, docs", async () => {
       ws.send({ type: "start" });
       const ready = await ws.waitFor("ready");
       assert.equal(ready.mock, true);
-      assert.equal(ready.evalSystem, "dele");
-      assert.equal(ready.level, "dele-a2");
+      assert.equal(ready.effectiveProvider, "mock");
+      assert.equal(ready.voiceMode, "browser");
       // Greeting turn (assistant only)
       await ws.waitFor((m) => m.type === "turn_saved" && m.userTurnId === null);
       await ws.waitFor("assistant_transcript_done");

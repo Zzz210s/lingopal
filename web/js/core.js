@@ -80,12 +80,7 @@ export function langName(code) {
   const l = state.meta?.langs?.find((x) => x.code === code);
   return l ? (l.native || l.name || LANG_NAME_FALLBACK[code] || code) : (LANG_NAME_FALLBACK[code] || code);
 }
-export function variantLabel(lang, code) {
-  const l = state.meta?.langs?.find((x) => x.code === lang);
-  return l?.variants?.find((v) => v.code === code)?.label || code;
-}
 export function systemInfo(id) { return state.meta?.systems?.find((s) => s.id === id); }
-export function systemShort(id) { return systemInfo(id)?.name || id || ""; }
 export function systemLabel(sys) {
   if (!sys) return "";
   if (!sys.nameZh) return sys.name || "";
@@ -93,10 +88,6 @@ export function systemLabel(sys) {
 }
 export function profileOf(code) { return state.meta?.levelProfiles?.[code]; }
 export function profileLabel(code) { return profileOf(code)?.labelZh || code; }
-export function scenarioLabel(id) {
-  return state.meta?.scenarios?.find((s) => s.id === id)?.labelZh || id;
-}
-export function modeLabel(m) { return m === "scaffold" ? "支架" : "沉浸"; }
 export function fmtTime(sec) {
   sec = Math.max(0, Math.round(sec));
   const m = Math.floor(sec / 60), s = sec % 60;
@@ -162,13 +153,18 @@ export function persistSettingsDebounced() {
   state.saveTimer = setTimeout(async () => {
     const payload = collectSettings();
     state.settings = { ...state.settings, ...payload };
+    const seq = (state.saveSeq = (state.saveSeq || 0) + 1);
     try {
       const res = await fetch("/api/settings", {
         method: "PUT",
         headers: { "content-type": "application/json" },
         body: JSON.stringify(payload),
       });
-      if (res.ok) state.settings = await res.json();
-    } catch { /* ignore */ }
+      if (!res.ok) { if (seq === state.saveSeq) showToast("设置保存失败"); return; }
+      const data = await res.json();
+      if (seq === state.saveSeq) state.settings = data;
+    } catch {
+      if (seq === state.saveSeq) showToast("设置保存失败（无法连接后端）");
+    }
   }, 400);
 }

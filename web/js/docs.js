@@ -29,18 +29,20 @@ export function startDocsPolling() {
 }
 
 export async function setActiveDoc(id) {
+  const seq = (state.saveSeq = (state.saveSeq || 0) + 1);
   try {
     const res = await fetch("/api/settings", {
       method: "PUT",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ activeDocId: id || "" }),
     });
-    if (res.ok) {
-      state.settings = await res.json();
-      renderDocsPicker();
-      if ($("dlgDocs").open) renderDocsDialog();
-      showToast(id ? "已设为本次巩固文档" : "已取消文档选择");
-    }
+    if (!res.ok) { showToast("设置保存失败"); return; }
+    const data = await res.json();
+    if (seq !== state.saveSeq) return;
+    state.settings = data;
+    renderDocsPicker();
+    if ($("dlgDocs").open) renderDocsDialog();
+    showToast(id ? "已设为本次巩固文档" : "已取消文档选择");
   } catch (e) { showToast("设置失败：" + (e?.message || e)); }
 }
 
@@ -57,7 +59,8 @@ export async function uploadDocFile(file) {
     if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
     showToast(`已上传：${data.doc.title}（${data.chunk_count} 个分段），正在抽取知识点…`, 3500);
     await refreshMeta({ quiet: true });
-    if (data.doc?.id) await setActiveDoc(data.doc.id);
+    if (data.doc?.id && data.doc.status === "ready") await setActiveDoc(data.doc.id);
+    else showToast("文档正在解析知识点，完成后可在上方下拉框选择", 3000);
     renderSetup();
     if ($("dlgDocs").open) renderDocsDialog();
     startDocsPolling();

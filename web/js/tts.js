@@ -168,7 +168,13 @@ export function ensureVoiceForLang(lang) {
     const cur = ready.find((p) => p.id === s.voiceProfileId);
     if (cur && isLang(cur)) return;
     const match = ready.find(isLang);
-    if (match) s.voiceProfileId = match.id;
+    if (match) { s.voiceProfileId = match.id; return; }
+    // 没有可用 XTTS 档案时回退到 Piper，避免 /api/tts 400
+    if (!cur) {
+      const lv = localVoiceMeta();
+      const piper = lv?.voices?.piper?.[lang] || [];
+      if (piper.length) { s.ttsEngine = "piper"; s.ttsVoice = piper[0]; return; }
+    }
     return;
   }
   const lv = localVoiceMeta();

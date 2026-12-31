@@ -980,8 +980,13 @@ class Handler(BaseHTTPRequestHandler):
             return False
         origin = str(self.headers.get("Origin") or "").strip().lower()
         if origin:
-            ok = any(origin.startswith(p) for p in ("http://127.0.0.1", "http://localhost", "http://[::1]"))
-            if not ok:
+            # Strict parse: 127.0.0.1.evil.com / localhost.evil.com must NOT pass.
+            try:
+                u = urlparse(origin)
+            except ValueError:
+                self._send_json(403, {"error": "forbidden origin"})
+                return False
+            if u.scheme != "http" or u.hostname not in ("127.0.0.1", "localhost", "::1"):
                 self._send_json(403, {"error": "forbidden origin"})
                 return False
         return True

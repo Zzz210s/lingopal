@@ -136,6 +136,7 @@ export function handleVoiceConnection(ws: WebSocket, sessionId: string, cfg: App
   }
   const settings = db.getSettings(db.defaultSettings(cfg.voice, cfg.speed));
   let adapter: VoiceAdapter | null = null;
+  let effectiveProvider: "mock" | "text" | "local" | "openai" = "text";
   let started = false;
   let closed = false;
   let finishing = false;
@@ -519,11 +520,8 @@ export function handleVoiceConnection(ws: WebSocket, sessionId: string, cfg: App
           voice: ev.voice,
           sessionId,
           targetLang: session.target_lang,
-          variant: session.variant,
-          level: session.level,
-          evalSystem: profile.system,
-          scenario: session.scenario,
-          mode: session.mode,
+          effectiveProvider,
+          voiceMode: effectiveProvider === "local" ? "ptt" : effectiveProvider === "openai" ? "realtime" : "browser",
           sessionLimitSec: Math.round(sessionLimitMs / 1000),
           docId: docId || null,
           focus: focusPayload(),
@@ -729,6 +727,7 @@ export function handleVoiceConnection(ws: WebSocket, sessionId: string, cfg: App
   async function startUpstream(): Promise<void> {
     if (started || closed || finishing) return;
     started = true;
+    effectiveProvider = provider;
     if (docId && focusKps.length) {
       db.markKpIntroduced(focusKps.map((k) => k.id));
     }
@@ -786,6 +785,7 @@ export function handleVoiceConnection(ws: WebSocket, sessionId: string, cfg: App
               ? `语音识别模型未下载（${health.asr?.model || "Qwen3-ASR"}）`
               : "本地语音引擎预热超时";
         send({ type: "notice", message: `${reason}，已回退为文字模式（浏览器朗读）。运行 voice\\start_voice.cmd 可启用本地语音。` });
+        effectiveProvider = "text";
         adapter = new TextChatAdapter({
           ...opts,
           apiKey: cfg.openaiApiKey,

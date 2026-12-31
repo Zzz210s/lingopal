@@ -22,6 +22,7 @@ export function ensurePlaybackCtx() {
     playing: false,
     pending: [],
     pendingTimer: null,
+    cancelledRespId: null,
     queue: [], // 起播前的小块合并队列（抖动缓冲）
     queueSamples: 0,
     startTimer: null,
@@ -285,8 +286,10 @@ function playSamples(i16, rid) {
     return;
   }
   if (!i16.length) return;
+  if (rid && rid === a.cancelledRespId) return;
   if (rid && rid !== a.respId) {
     // 新的回复：停掉上一段尚在排程的残留音频，避免两段语音叠在一起
+    a.cancelledRespId = null;
     if (a.playing || a.sources.size) stopSources(a);
     if (a.startTimer) { clearTimeout(a.startTimer); a.startTimer = null; }
     a.respId = rid;
@@ -317,8 +320,14 @@ export function flushPlayback() {
   let playedMs = 0;
   if (a) {
     if (a.startTimer) { clearTimeout(a.startTimer); a.startTimer = null; }
+    if (a.pendingTimer) { clearTimeout(a.pendingTimer); a.pendingTimer = null; }
     a.queue = [];
     a.queueSamples = 0;
+    a.pending = [];
+    // 记住被取消的 responseId：服务端晚到的同一回复音频帧必须丢弃
+    if (a.respId) a.cancelledRespId = a.respId;
+    a.respId = null;
+    a.nextTime = 0;
   }
   if (a && a.playing) {
     const T = a.ctx.currentTime;

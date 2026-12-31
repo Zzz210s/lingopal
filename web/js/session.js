@@ -161,7 +161,7 @@ export function handleServerMessage(msg) {
     case "budget_exceeded": {
       const today = Number(msg.todayCostUsd || 0).toFixed(2);
       const budget = Number(msg.dailyBudgetUsd || 0).toFixed(2);
-      const text = `今日预算已用完（$${today} / $${budget}），对话将自动结束。可在设置中调高每日预算。`;
+      const text = `今日预算已用完（$${today} / $${budget}），对话将自动结束。`;
       showBanner(text, "error", true);
       showToast(text);
       return;
@@ -203,14 +203,26 @@ function onTiming(d) {
 }
 
 function onReady(msg) {
+  if (msg.effectiveProvider && msg.effectiveProvider !== state.provider) {
+    state.provider = msg.effectiveProvider;
+    if (state.provider === "text") {
+      // 本地 sidecar 不可用时后端已回退为文字模式：切到浏览器语音输入 + 朗读
+      teardownAudio();
+      state.pttMode = false;
+      setupTextVoice();
+    }
+  }
   state.pttMode = state.provider === "local";
   state.limitSec = msg.sessionLimitSec || 900;
   state.startedAt = Date.now();
   state.mock = !!msg.mock;
   $("sessTitle").textContent = `${flagOf(msg.targetLang)}  ${langName(msg.targetLang)}`;
-  $("sessSub").textContent = state.provider === "local" ? "本地语音 · 按住说话，松开即答" : "语音对话";
+  $("sessSub").textContent = state.pttMode ? "本地语音 · 按住说话，松开即答" : state.provider === "text" ? "文字语音模式 · 浏览器识别与朗读" : state.provider === "openai" ? "实时语音" : "语音对话";
   const micBtn = $("btnMic");
-  if (micBtn) micBtn.title = state.pttMode ? "按住说话，松开即答" : "静音 / 取消静音";
+  if (micBtn) {
+    micBtn.title = state.pttMode ? "按住说话，松开即答" : state.provider === "text" ? "开启 / 关闭浏览器语音识别" : "静音 / 取消静音";
+    micBtn.setAttribute("aria-pressed", state.pttMode ? "false" : String(!!state.recogActive));
+  }
   state.focus = msg.focus || [];
   state.docCoverage = msg.docCoverage || null;
   renderFocusBar();
@@ -222,10 +234,11 @@ function onReady(msg) {
   $("transcript").querySelector(".empty")?.remove();
   if (state.textVoice) {
     showBanner("文字语音模式：点麦克风按钮开启浏览器语音识别（也可打字），AI 回复会自动朗读。", "", true);
-  }
-  if (state.provider === "local") {
+  } else if (state.provider === "local") {
     showBanner("本地语音：按住说话，松开即答（Qwen3-ASR 识别；松开后先播接话词，再播放完整回答）。", "", true);
     loadFillers(msg.targetLang || state.settings?.targetLang || "es").catch(() => {});
+  } else if (state.provider === "mock") {
+    showBanner("模拟模式：仅文字对话，不会朗读。", "", true);
   }
 }
 function tickTimer() {
@@ -247,14 +260,14 @@ function onTimeUp() {
   state.stopping = true;
   state.pendingEndReason = "time_up";
   showBanner("本次练习时间到，正在生成水平评估并保存记录…", "ok", true);
-  armEndFallback("time_up", 25000);
+  armEndFallback("time_up", 90000);
 }
 function onUpstreamClosed(msg) {
   if (state.ended) return;
   state.stopping = true;
   state.pendingEndReason = "upstream";
   showBanner(`语音连接已断开${msg.code ? ` (${msg.code})` : ""}${msg.reason ? "：" + msg.reason : ""}，正在生成评估并保存记录…`, "error", true);
-  armEndFallback("upstream", 25000);
+  armEndFallback("upstream", 90000);
 }
 
 /* ============================ 会话生命周期 ============================ */
@@ -422,7 +435,7 @@ export function stopByUser() {
   if (state.ws?.readyState === 1) {
     try { state.ws.send(JSON.stringify({ type: "stop" })); } catch { /* ignore */ }
   }
-  armEndFallback("user", 25000);
+  armEndFallback("user", 90000);
 }
 
 function finalizeEnd(reason) {
