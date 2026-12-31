@@ -5,6 +5,7 @@ HTTP service (127.0.0.1:8178 by default) providing:
   GET  /health              -> engine + model status
   GET  /voices              -> available TTS voices per engine/language
   POST /asr?lang=es         -> body: WAV (16k mono s16le)  => { text, language }
+  POST /asr_pcm?lang=es&sr=24000 -> body: raw PCM s16le mono => { text, language } (no WAV wrapper)
   POST /tts                 -> JSON { text, engine, voice, lang, speed, ref_wav? }
                                => raw PCM s16le 24 kHz mono
   POST /train               -> JSON { profile_id, corpus_dir, out_dir, epochs?, steps? }
@@ -400,6 +401,22 @@ def asr_transcribe(wav_bytes: bytes, lang: str | None) -> dict:
     if _asr_model is None:
         raise RuntimeError(_asr_error or "ASR model not loaded")
     arr, sr = decode_audio(wav_bytes, target_sr=16000)
+    return _transcribe_array(arr, lang)
+
+
+def asr_pcm_transcribe(pcm_bytes: bytes, sample_rate: int, lang: str | None) -> dict:
+    """Raw PCM s16le mono -> Qwen3-ASR directly (no WAV/container decode step)."""
+    if not (8000 <= sample_rate <= 96000):
+        raise ValueError(f"invalid sample rate ({sample_rate})")
+    if not pcm_bytes or len(pcm_bytes) % 2:
+        raise ValueError("invalid pcm16 data")
+    arr = pcm16_to_float(pcm_bytes)
+    if sample_rate != 16000:
+        arr = resample(arr, sample_rate, 16000)
+    if _asr_model is None and _asr_error is None:
+        _load_asr()
+    if _asr_model is None:
+        raise RuntimeError(_asr_error or "ASR model not loaded")
     return _transcribe_array(arr, lang)
 
 
@@ -1199,6 +1216,30 @@ class Handler(BaseHTTPRequestHandler):
                 t0 = time.time()
                 try:
                     res = asr_file_transcribe(body, lang)
+                except ValueError as e:
+                    raise _HttpError(400, str(e))
+                except RuntimeError as e:
+                    log("ASR unavailable:", e)
+                    raise _HttpError(503, "ASR model not ready")
+                res["ms"] = int((time.time() - t0) * 1000)
+                return self._send_json(200, res)
+            if u.path == "/asr_pcm":
+                body = self._read_body(MAX_ASR_BODY)
+                if not body:
+                    raise _HttpError(400, "audio body required")
+                ct = str(self.headers.get("Content-Type") or "").strip().lower()
+                if ct and not (ct.startswith("audio/") or ct.startswith("application/octet-stream")):
+                    raise _HttpError(415, "Content-Type must be audio/* or application/octet-stream")
+                lang = (qs.get("lang") or [""])[0]
+                if lang and not LANG_RE.match(lang):
+                    raise _HttpError(400, "invalid lang")
+                try:
+                    sr = int((qs.get("sr") or ["24000"])[0])
+                except (TypeError, ValueError):
+                    raise _HttpError(400, "invalid sr")
+                t0 = time.time()
+                try:
+                    res = asr_pcm_transcribe(body, sr, lang)
                 except ValueError as e:
                     raise _HttpError(400, str(e))
                 except RuntimeError as e:

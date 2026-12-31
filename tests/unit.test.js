@@ -262,3 +262,31 @@ test("tts: sidecarReady only true when ASR and at least one TTS engine are loade
   assert.equal(sidecarReady({ ok: true, asr_ready: true, tts_ready: [] }), false);
   assert.equal(sidecarReady({ ok: true }), false);
 });
+
+test("tts: sidecarAsrPcm sends raw PCM to /asr_pcm without WAV wrapper", async () => {
+  const http = await import("node:http");
+  const { sidecarAsrPcm } = await import("../server/tts.ts");
+  const pcm = Buffer.from([0x00, 0x01, 0xff, 0x7f, 0x10, 0x00]);
+  let seen = null;
+  const srv = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      seen = { url: req.url, ct: req.headers["content-type"], body: Buffer.concat(chunks) };
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ text: "hola", language: "Spanish", ms: 5 }));
+    });
+  });
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  const port = srv.address().port;
+  try {
+    const out = await sidecarAsrPcm(`http://127.0.0.1:${port}`, pcm, "es", 24000);
+    assert.equal(out.text, "hola");
+    assert.equal(seen.url, "/asr_pcm?lang=es&sr=24000");
+    assert.equal(seen.ct, "application/octet-stream");
+    assert.ok(seen.body.equals(pcm));
+    assert.ok(!seen.body.subarray(0, 4).equals(Buffer.from("RIFF")));
+  } finally {
+    srv.close();
+  }
+});

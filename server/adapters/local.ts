@@ -1,5 +1,5 @@
 import { coachPrice, textHeaders } from "../config.ts";
-import { b64PcmToFloat, floatToPcm16, pcmToWav, sidecarAsr, sidecarTts, sidecarTtsStream } from "../tts.ts";
+import { b64PcmToFloat, floatToPcm16, sidecarAsrPcm, sidecarTts, sidecarTtsStream } from "../tts.ts";
 import type { AdapterEvent, AdapterOptions, VoiceAdapter } from "./types.ts";
 import type { LangCode } from "../prompt.ts";
 
@@ -405,12 +405,13 @@ export class LocalVoiceAdapter implements VoiceAdapter {
         all.set(f, off);
         off += f.length;
       }
-      const wav = pcmToWav(floatToPcm16(all), SR);
+      // Send the raw PCM samples straight to the sidecar — no WAV wrapper, no re-encoding.
+      const pcm = floatToPcm16(all);
       const lang = this.opts.langCode || "en";
       let text = "";
       const asrT0 = Date.now();
       try {
-        const res = await sidecarAsr(this.opts.sidecarUrl, wav, lang);
+        const res = await sidecarAsrPcm(this.opts.sidecarUrl, pcm, lang, SR);
         text = res.text;
         this.turnAsrMs = Date.now() - asrT0;
       } catch (err) {

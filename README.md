@@ -1,4 +1,4 @@
-# LingoPal · 本地 AI 口语陪练（英语 / 西班牙语，v0.10.1）
+# LingoPal · 本地 AI 口语陪练（英语 / 西班牙语，v0.10.2）
 
 一个**本地运行**的实时语音口语陪练 Web 应用：浏览器开麦 → 你的电脑后端 → AI 实时语音对话。
 AI 以固定默认的**评价基准与水平**（英语：IELTS 6.0；西班牙语：DELE A2）扮演陪练，
@@ -484,6 +484,10 @@ D:\_APP\_program-LingoPal\
 - 全部关键路径有 `node --check` + `python -m py_compile` + `npm test`（node:test，当前 53 个用例）+ `npm run test:browser`（Playwright + 系统 Edge）覆盖。
 
 ## 11. 更新日志
+
+### v0.10.2（直接音频识别：去掉 WAV 封装）
+- **不再经过 WAV 封装**：本地适配器把语音识别的原始 PCM（16 位 24kHz 单声道）直接通过 `POST /asr_pcm?lang=..&sr=24000` 发给本机语音服务，Qwen3-ASR 原生音频输入直接输出文本（sidecar 内部 `np.frombuffer(int16)` → 重采样 16k → `transcribe(audio=(arr,16000))`），省掉 `pcmToWav` 打包与 soundfile 解析；旧 `/asr`（WAV）与 `/asr_file`（文档音频）保留兼容。
+- **测试**：54 个用例全部通过（新增 `sidecarAsrPcm` 直发 PCM 用例）。
 
 ### v0.10.1（音色选择修复 + 前端配置合理化）
 - **修复无法选中芙宁娜音色 / 音色变成 Piper 男声**：音色设置重置后默认了 `piper + en_US-ryan-high`，且旧界面里「音色」只列当前引擎的音色，XTTS 档案（furina-en / furina-es）被藏在引擎切换之后；现在**音色下拉合并显示所有可用音色**（XTTS 克隆/训练档案排在最前），切换语言时自动匹配对应语言的芙宁娜档案（furina-es / furina-en），当前默认恢复为 `xtts + furina-es`。

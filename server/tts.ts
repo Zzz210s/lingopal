@@ -247,6 +247,38 @@ export async function sidecarAsr(url: string, wav: Buffer, lang: string): Promis
   };
 }
 
+/**
+ * Transcribe raw PCM s16le mono audio directly through the sidecar's native audio
+ * endpoint (/asr_pcm). No WAV/container header is added: Qwen3-ASR consumes the
+ * waveform itself.
+ */
+export async function sidecarAsrPcm(
+  url: string,
+  pcm: Buffer,
+  lang: string,
+  sampleRate = 24000,
+): Promise<SidecarAsrResult> {
+  const r = await fetchBody(
+    `${base(url)}/asr_pcm?lang=${encodeURIComponent(lang)}&sr=${encodeURIComponent(String(sampleRate))}`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/octet-stream" },
+      body: new Uint8Array(pcm),
+    },
+    SIDECAR_ASR_TIMEOUT_MS,
+    MAX_JSON_BYTES,
+  );
+  if (!r.ok) {
+    throw new Error(`sidecar asr HTTP ${r.status}: ${r.body.toString("utf-8").slice(0, 200)}`);
+  }
+  const data = JSON.parse(r.body.toString("utf-8")) as SidecarAsrResult;
+  return {
+    text: String(data?.text || "").trim(),
+    language: String(data?.language || ""),
+    ms: data?.ms,
+  };
+}
+
 /** Max size for document audio uploads to the sidecar (/asr_file). */
 export const MAX_ASR_FILE_BYTES = 25 * 1024 * 1024;
 
